@@ -14,7 +14,9 @@ Phases 1 to 3 are written: `blood check` passes, `blood lint` has no findings an
 | 1 One worker that serves HTTP | coded and reviewed, findings fixed. Acceptance 1 to 4 pass. Item 5, the benchmark, ran before the fixes |
 | 2 Routes, handlers that do I/O, lasting connections | done and reviewed, findings fixed. Measured before the fixes |
 | 3 JSON and large replies | done, measured and reviewed, findings fixed. Measured before the fixes |
-| 4 to 7 | outlined in PLAN.md |
+| 4 Several workers | in progress |
+| 5 Handlers that wait | in progress |
+| 5b, 6, 7 | outlined in PLAN.md |
 
 ## Done
 
@@ -28,7 +30,9 @@ Phases 1 to 3 are written: `blood check` passes, `blood lint` has no findings an
 
 ## Next
 
-1. Phase 4, several workers. Then phase 5.
+1. Phase 4 (sharded rival, benchmark tools) and phase 5 (`Res.later`) are being coded at the same time.
+2. Measure both, and `/` and `/big` again after the phase 3 review fixes (the rival got faster on `/big`).
+3. Review, then phase 5b.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 

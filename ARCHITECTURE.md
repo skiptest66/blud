@@ -1,7 +1,8 @@
 # Blud architecture
 
-Written against Blood v0.0.30 and checked with it. Phases 1 and 2 are in the code, phase 1 is also measured
-(PROGRESS.md). What is still open is marked **UNVERIFIED** and listed at the end.
+Written against Blood v0.0.30 and checked with it. Phases 1 to 3 are in the code and measured (PROGRESS.md). What
+belongs to phase 5 is designed and ran as a prototype, but is not in the code yet. What is still open is marked
+**UNVERIFIED** and listed at the end.
 Paths without a prefix are in the Blood repository.
 
 ## 1. What we are up against
@@ -65,7 +66,8 @@ at 256, where the ranges overlap. It is within about 6% of the C floor at 16 and
 What this means:
 
 - **For small fixed replies the work is done.** What remains is the kernel's TCP path, and no pattern we have is clearly
-  cheaper. The remaining gains are where the reply takes work to make: JSON, large bodies, several cores.
+  cheaper. Phase 3 took the gains in replies that take work to make: about 30% below `pkg/http` for JSON at depth 16 and
+  20% for 100 KB bodies. The largest one left is a handler that waits (section 7).
 - Multishot receive, the usual "fast io_uring" advice and the first draft of this design, lost at three of four
   loads. At 256 connections every pattern lies inside the others' ranges.
 
@@ -85,15 +87,26 @@ is no atomic on the request path.
 
 | Alternative | Why it loses |
 |---|---|
-| `fork` on `std.tasks.PoolTasks` (what `pkg/grpc` and sharded `pkg/http` do) | Inside a live task scope every ring wait is sliced, with two more clock reads, and an empty `recv` costs an extra `fcntl`. Dedicated threads take the short path in both functions. |
-| One acceptor handing sockets to workers | A cross-thread hand-over per connection and a shared queue. It balances better with few connections. Phase 4 looks at that. |
-| One reactor plus a worker pool | Two thread hops per request. |
+| `fork` on `std.tasks.PoolTasks` (what `pkg/grpc` and sharded `pkg/http` do) | Inside a live task scope every ring wait is sliced, with two more clock reads, and an empty `recv` costs an extra `fcntl` (read from the source). Dedicated threads take the short path in both functions. For `pkg/http` itself the choice made no difference that six rounds could show. |
+| One acceptor handing sockets to workers | A cross-thread hand-over per connection and a shared queue, for a balance that the kernel nearly gives already (next table). |
+| One reactor plus a worker pool for every request | Two thread hops per request, about 3 us of CPU (screening). Only requests that wait take that way (section 7). |
+
+**How even `SO_REUSEPORT` is.** The connections of the busiest worker over its fair share, 60 sets of connections
+each, counted through the `/worker` route of `bench/app` (median, and what 9 of 10 sets stay below):
+
+| Workers | 16 connections | 64 connections | 256 connections |
+|---|---|---|---|
+| 2 | 1.12, 1.50 | 1.09, 1.22 | 1.05, 1.12 |
+| 4 | 1.50, 2.00 | 1.25, 1.44 | 1.14, 1.20 |
+
+That is what a random hash gives. It is poor only for a few connections on many workers, such as a proxy with a small
+pool in front: then the answer is fewer workers or more connections in that pool.
 
 The ring must be opened on the thread that uses it: `std.sys.Uring.open` sets `IORING_SETUP_SINGLE_ISSUER`.
 
 Limits that follow from `Thread.spawn`: `entry` captures nothing, not even a callback, and may only use shareable
-services with stateless layers. So `serve` forwards the application's own worker function as the entry, and that function
-builds the worker's state (section 7).
+services with stateless layers. So `serve` forwards the application's own worker function as the entry, and that
+function builds the worker's state (section 7). The helper threads of phase 5 start the same way.
 
 ## 3. Event loop and I/O pattern
 
@@ -106,6 +119,7 @@ pub fn std.sys.Uring.push_accept(mut u, listen_fd: NativeSocketFd, user_data: u6
 pub fn std.sys.Uring.push_poll_mshot(mut u, fd: NativeSocketFd, user_data: u64) -> bool needs { std.sys.Net }
 pub fn std.sys.Uring.push_send(mut u, fd: NativeSocketFd, move tx: std.bytes.Bytes, from: u64, user_data: u64) -> std.sys.UringSendPush needs { std.sys.Net }
 pub fn std.sys.Uring.push_cancel_raw(mut u, target_user_data: u64, user_data: u64) -> bool
+pub fn std.sys.Uring.push_poll_wake(mut u, w: std.sys.UringWake, user_data: u64) -> bool      // phase 5
 pub fn std.sys.Uring.submit_and_wait(mut u, min_complete: u32) -> i32
 pub fn std.sys.Uring.pop_cqe(mut u) -> std.sys.UringCqe
 pub fn std.sys.Uring.take_send_buf(mut u) -> std.bytes.Bytes
@@ -215,12 +229,13 @@ blud.serve(blud.Options { workers: 4 }, routes, worker)?
 ```
 
 The application has one function per worker thread. It opens what the worker needs (a database connection, a cache, a
-scratch buffer), calls `run` with the handler, and closes it afterwards. The handler is a closure over those locals, gets
-a borrowed request and writes the reply into the buffer that goes to the socket. No lock, no type parameter, no trait.
+scratch buffer), calls `run` with the handler, and closes it afterwards. The handler is a closure over those locals,
+gets a borrowed request and writes the reply into the buffer that goes to the socket. No lock, no type parameter, no
+trait.
 
-**Why this and not the trait of phase 1.** Trait methods in Blood are pure: a method of an `impl` cannot declare `needs`
-(`docs/guide/effects.md`), so a handler could not read a file or query a database. A callback literal inherits the `needs`
-of the function around it, so this handler can. What was checked with 0.0.30:
+**Why this and not the trait of phase 1.** Trait methods in Blood are pure: a method of an `impl` cannot declare
+`needs` (`docs/guide/effects.md`), so a handler could not read a file or query a database. A callback literal inherits
+the `needs` of the function around it, so this handler can. What was checked with 0.0.30:
 
 - **It costs nothing measurable.** `GET /` at depth 16: trait 272 and 267 ns (the same binary twice), closure 269 ns (10
   rounds). The handler becomes one well-predicted indirect call. `@inline(always)` down the chain removes the call and
@@ -230,8 +245,38 @@ of the function around it, so this handler can. What was checked with 0.0.30:
 - **Layers with state work too**, with a `provide` around `run` inside the worker function (tried with a service of our
   own). `sql.Db` is a service of this kind. Providing one in `main` is refused, because a thread cannot reach it.
 
-**Known cost: a handler that blocks stops its worker.** All other connections of that worker wait for the query. Until
-phase 5 the answer is more workers than cores.
+**A handler that blocks stops its worker**, and all its other connections wait. More workers than cores do not solve
+that: beside a 5 ms route, `/` needed about 70% more CPU per request with 16 workers on two cores, and 99% of its
+throughput was gone with 4 (screening, table in PLAN.md, phase 5).
+
+**Helper threads** (phase 5). The handler decides per request: `res.later()` hands it to a helper, another function of
+the application on another thread, which answers it with a handler of the same type and with state of its own, such as
+a database connection.
+
+```blood
+ITEM => if cached(req) { res.json(..) } else { res.later() }
+// in main: blud.serve_with(blud.Options { workers: 2, helpers: 16 }, routes, worker, helper)?
+```
+
+- The worker copies the request into a buffer of its pool and sends it through one `std.sync.Channel` that all helpers
+  share, so a free helper takes the next job whichever worker it came from. The reply comes back through the worker's
+  own channel, and a `std.sys.UringWake` ends its wait.
+- To the event loop a parked connection looks exactly like one with a `SEND` in flight: busy, so it is not read, not
+  closed and its slot not reused. That is why no new state and no generation check is needed.
+- A request that is not parked should pay nothing: the branch that stops parsing for `Connection: close` also covers
+  `later`. A short screening showed no difference, phase 5 measures it.
+- Handing over costs about 3 us of CPU (screening), so what takes less than about 10 us belongs in the worker.
+- At most 1024 requests wait. One more gets a 503, as do all when no helper could start.
+
+| Alternative | Why it loses |
+|---|---|
+| A closure given to `later`, with what the handler already knows | A closure that captures can neither be stored nor sent to another thread. |
+| Helpers of each worker's own | No shared queue, but the slow requests of one worker wait while the helpers of another are idle. |
+| Marking routes as slow in the route table | Less: a handler could not answer from a cache first. |
+| `fork` inside the handler, or fibers | A scope joins before the handler returns, so the worker waits anyway. Native Blood has no fibers. |
+| `pkg/http`'s `WorkerPool` | It moves an owned `Request` and an `Outcome` per job and needs the task pool. |
+
+For the handler API itself:
 
 | Alternative | Why it loses |
 |---|---|
@@ -248,11 +293,11 @@ phase 5 the answer is more workers than cores.
 - **One buffer, one `SEND` per turn and connection**, also for pipelined requests.
 - **Framing is the writer's job.** The application passes a body and cannot set `Content-Length`. Each request gets
   exactly one reply: a second call is ignored, a missing one becomes a 500.
-- **Own headers** (phase 2) are collected as finished lines in one reused buffer. Control bytes in a value become spaces,
-  so a value cannot start a new header.
-- **Generated bodies** (phase 3) are written straight behind the head, and the length is filled in afterwards. JSON goes
-  through `std.Json.to_json` into the reply buffer, which the spike found 30% cheaper at depth 16 than `std.json.encode`
-  and a copy.
+- **Own headers** (phase 2) are collected as finished lines in one reused buffer. Control bytes in a value become
+  spaces, so a value cannot start a new header.
+- **Generated bodies** (phase 3) are written straight behind the head, and the length is filled in afterwards. JSON
+  goes through `std.Json.to_json` into the reply buffer. At depth 16 that took about 1400 ns per request,
+  `std.json.encode` and a copy 1808 ns (14 rounds, PROGRESS.md).
 
 | Alternative | Why it loses |
 |---|---|
@@ -267,26 +312,30 @@ buffer are answered before the send. Once 256 KiB of replies are queued, parsing
 
 Limits: head 16 KiB (431), body `max_body` 1 MiB (413), `max_conns` per worker, idle timeout from phase 2. Idle
 connections are swept on the first turn of a new second, after its completions: a worker with no traffic sleeps and
-sweeps at its next event, and sweeping first would reset the client whose request woke it. Without a timer a quiet
-connection on a quiet server is closed late.
+sweeps at its next event, and sweeping first would reset the client whose request woke it. After a silence of
+more than a second the sweep waits for the next tick, woken by a half second `TIMEOUT`, because the requests that end
+the silence are still arriving. An expired connection is read once more before it is closed. A connection that waits for a helper is never idle.
 
 ## 10. Failures
 
 - **A trap kills the process.** A standalone Blood binary aborts on a trap in any thread (`std/sys/thread.blood`).
   So nothing a client sends may reach an unchecked index, subtraction or conversion: lengths are checked once at
-  the boundary and the padding covers the rest. A bug in a handler takes the server down.
+  the boundary and the padding covers the rest. A bug in a handler takes the server down, also in a helper.
 - **Containing that** needs no code of ours: run several processes with one worker each and `reuse_port`, under a
   supervisor. Workers share nothing, so this should cost no speed (unmeasured). It needs one option, setting
   `reuse_port` with a single worker, to be added when someone wants it.
 - **Socket errors** close one connection. Running out of descriptors pauses accepting. A failing
   `io_uring_enter` ends the worker, and `serve` returns the error once the others end.
+- **A helper that cannot start** leaves the rest running: what needs it gets a 503. Its error comes out of
+  `serve_with` only once the workers end, so the application's function should print it.
 - **No io_uring** (blocked by a container, or an old kernel): `serve` fails at start with a clear message.
 
 ## 11. Allocations in the steady state: none
 
-Receive buffer, reply pool, templates, router and slots are allocated at start or when a connection count is
-reached for the first time. `std.sys.Uring` moves our buffers and reuses its slot vectors. Checked with
-`std.perf.heap_allocs()`, which counts per thread.
+Receive buffer, reply pool, templates, router and slots are allocated at start or when a connection count is reached
+for the first time. `std.sys.Uring` moves our buffers and reuses its slot vectors. Checked with
+`std.perf.heap_allocs()`, which counts per thread. A parked request (phase 5) borrows two buffers of the pool, and
+both come back with its reply.
 
 ## 12. Assumptions checked with Blood 0.0.30
 
@@ -303,12 +352,16 @@ reached for the first time. `std.sys.Uring` moves our buffers and reuses its slo
 | 9 | `.` can be a workspace member beside nested members | Holds |
 | 10 | On dedicated threads `submit_and_wait` and `recv_upto` take their short paths | Holds (`strace`) |
 | 11 | No allocation per request | Holds: 0 over 100,000 requests |
-| 12 | Blud beats `pkg/http` | Holds for `GET /` with one worker, weakly at 256 connections |
+| 12 | Blud beats `pkg/http` | Holds for `GET /` with one worker, weakly at 256 connections, and for JSON and 100 KB replies |
+| 13 | More workers than cores is good enough for handlers that block | Does not hold, see section 7 |
+| 14 | `Job`, with its `Shared` port and two `Bytes`, can cross threads, and `UringWake` wakes `submit_and_wait` | Holds in the prototype of phase 5 |
+| 15 | `SO_REUSEPORT` balances well enough | Holds, see section 2 |
+| 16 | An application in another repository can depend on Blud and on `bsqlite` | Holds: by Git revision or tag, and with `source: .Blood`. Tried with a local Git repository |
 
 Still **UNVERIFIED**:
 
 | Assumption | How to check | If it is wrong |
 |---|---|---|
-| More workers than cores is good enough for handlers that block | Phase 5: a route that sleeps 5 ms beside a cheap one | Park the connection and run the slow part on other threads |
-| `pg` works inside a worker function. It needs `crypto` and `tls` layers, which the worker function would provide | Write the phase 5 example | One connection thread behind a channel |
-| `SO_REUSEPORT` balances well enough, and the lead over `pkg/http` holds with several workers | Phase 4 | One acceptor that hands sockets out |
+| The lead over `pkg/http` holds with several workers | Phase 4. Screening says yes: 3592 against 5022 ns at 64 connections | Look for what the workers share |
+| Helper threads cost the direct path nothing | Phase 5, 14 rounds against the phase before | Test for `later` only where a connection is about to close |
+| `pg` works inside a worker or helper function. It needs `crypto` and `tls` layers, which that function would provide | When someone needs it, with a PostgreSQL server at hand | One connection thread behind a channel |
