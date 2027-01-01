@@ -3,6 +3,101 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Everything ran over loopback, and but for
 phase 12 on one shared 4-CPU virtual machine: it compares servers with each other and says nothing absolute.
 
+### Phase 13: quiet servers and short connections
+
+`prev` is `origin/main` at `85137c2`, `one` adds the direct send after a quiet turn, `two` adds the read of a new
+connection before its poll, `rival` is `pkg/http`, `noring` is `two` on `epoll`. All built with
+`blood build bench_app.main --release`. The counts below are this machine's; the stop rules of PLAN.md are decided on
+the GitHub runners, which repeat to about 1% where this machine is within 20%. Table A was not run here.
+
+**System calls of one worker per request**, `strace -f`, 1000 requests one after another after 2 s of traffic. The kept
+connection waits 1 ms before each request, so that the read after a `SEND` finds nothing:
+
+| | `prev` | `one` | `two` |
+|---|---|---|---|
+| Kept, ring | 2 `io_uring_enter`, 2 `recvfrom` | 1 `io_uring_enter`, 1 `recvfrom`, 1 `sendto` | the same as `one` |
+| `Connection: close`, ring | 4 `io_uring_enter`, 1 `recvfrom`, 1 `close` | 3 `io_uring_enter`, 1 `recvfrom`, 1 `sendto`, 1 `close` | 1 `io_uring_enter`, 1 `recvfrom`, 1 `sendto`, 1 `close` |
+| Kept, `epoll` | 1 `epoll_wait`, 1 `recvfrom`, 1 `sendto` | the same | the same |
+
+On `epoll` a closing request counts by how far the client is ahead of the slowed server. With a script that does not
+pause, `epoll_wait` was 1.00 on `prev` and 0.26 and 0.57 on `two` (two runs), `accept4` 1.29 and 1.65 against 1.23 and
+1.36. With 1 ms pauses both were 2.00 on all three builds. The five other calls of such a request are the same on all.
+
+**Instructions per request**, callgrind, `GET /` at depth 16, one connection and one batch in flight with 2 ms between
+batches, three runs each. Without the pause the same build gave 865 to 917: under callgrind the read after a `SEND`
+sometimes finds the next batch.
+
+| `prev` | commit 1 | `one` | `two` |
+|---|---|---|---|
+| 908.4, 908.5, 908.4 | 908.6, 908.4, 909.0 | 836.1, 836.1, 836.1 | 836.1, 836.2, 839.1 |
+
+With 8 connections and no pause (two runs each): 852.0 and 850.5, 851.5 and 852.9, 818.2 and 819.4, 818.3 and 817.9.
+
+**Q and S, one run each,** as a sanity check only, and neither decides anything. By these medians `one` is within 4% of
+both `prev` at both loads of Q, short of the 8% of its rule, and `two` is 4 to 16% below `prev` at 5000 connections a
+second, around the 15% of its rule.
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+# LOAD_PATH=/ bench/run.sh 14 0.7 "1 1 1;3 64 1 20000" ...
+load         name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+1 1 1        prev         14  19088 [17008-21328]      26834 [23590-30935]              76      0.52  103         34      62-85           112      0.0
+1 1 1        one          14  18526 [16176-21496]      26822 [24951-32220]              73      0.51  103         34      59-82           94       0.0
+1 1 1        two          14  18076 [16112-21578]      27794 [23253-32329]              70      0.52  103         31      58-84           100      0.0
+1 1 1        prev-again   14  18399 [16933-21248]      27517 [24600-31631]              70      0.52  103         33      60-90           104      0.0
+1 1 1        two-again    14  17374 [16182-20247]      28422 [24738-32304]              70      0.51  103         32      59-81           106      0.0
+1 1 1        rival        14  20625 [18625-24829]      26620 [21815-30275]              76      0.56  103         34      60-104          105      0.0
+1 1 1        noring       14  16928 [15996-20434]      28359 [24811-30968]              68      0.49  103         32      61-83           102      0.0
+3 64 1 20000 prev         14  9442 [8282-10509]        20314 [20286-20335]              139     0.19  103         24      74-764          981      0.0
+3 64 1 20000 one          14  9095 [8062-9595]         20306 [20295-20340]              145     0.18  103         24      74-1007         978      1.4
+3 64 1 20000 two          14  8782 [7948-9827]         20324 [20299-20337]              128     0.18  103         24      60-4011         883      0.7
+3 64 1 20000 prev-again   14  9204 [8176-10180]        20326 [20294-20350]              122     0.19  103         24      80-3862         1073     0.0
+3 64 1 20000 two-again    14  8614 [7831-10367]        20318 [20291-20347]              108     0.17  103         23      74-1530         564      1.4
+3 64 1 20000 rival        14  10935 [9507-12467]       20308 [20290-20333]              150     0.22  103         25      63-1036         1189     0.7
+3 64 1 20000 noring       14  7889 [7440-9469]         20314 [20298-20349]              119     0.16  103         23      63-3340         908      0.0
+3 64 1 20000 prev         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+3 64 1 20000 one          rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+3 64 1 20000 two          rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+3 64 1 20000 prev-again   rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+3 64 1 20000 two-again    rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+3 64 1 20000 rival        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+3 64 1 20000 noring       rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+
+# LOAD_PATH=/ bench/run.sh 14 0.7 "1 64 1 5000 close;1 64 1 10000 close" ...
+load               name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+1 64 1 10000 close prev         14  19091 [15487-23208]      10006 [10005-10008]              366     0.19  122         54      170-20992       1439     1.4
+1 64 1 10000 close one          14  18976 [15353-21193]      10006 [10005-10013]              286     0.19  122         55      178-20736       786      0.0
+1 64 1 10000 close two          14  17279 [15570-19977]      10006 [10002-10388]              524     0.17  122         48      199-45824       2157     0.7
+1 64 1 10000 close prev-again   14  19465 [15400-20566]      10007 [10005-10009]              301     0.20  122         54      221-1076        1182     1.4
+1 64 1 10000 close two-again    14  17367 [14733-20669]      10007 [9989-10015]               420     0.17  122         47      169-2209        1390     1.4
+1 64 1 10000 close rival        14  25488 [22296-34503]      10006 [10005-10017]              368     0.26  122         60      181-17664       2438     1.4
+1 64 1 10000 close noring       14  17679 [14604-22103]      10006 [10005-10015]              320     0.17  122         45      181-1952        1398     1.4
+1 64 1 5000 close  prev         14  23304 [16666-32035]      5030 [5009-5032]                 390     0.12  122         58      181-4096        1544     1.4
+1 64 1 5000 close  one          14  21439 [14841-32201]      5030 [5029-5035]                 372     0.11  122         51      137-1917        1898     1.4
+1 64 1 5000 close  two          14  20870 [15713-27562]      5030 [5028-5032]                 324     0.11  122         49      194-2475        1806     1.4
+1 64 1 5000 close  prev-again   14  21648 [16733-30478]      5030 [5029-5032]                 276     0.11  122         52      202-1130        1812     0.7
+1 64 1 5000 close  two-again    14  19604 [13609-26114]      5029 [5012-5031]                 237     0.10  122         44      126-1298        732      0.0
+1 64 1 5000 close  rival        14  29996 [26149-33532]      5030 [5028-5032]                 322     0.15  122         59      217-920         1548     1.4
+1 64 1 5000 close  noring       14  20788 [16914-24869]      5028 [5026-5030]                 246     0.11  122         46      158-871         832      1.4
+1 64 1 10000 close prev         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+1 64 1 10000 close one          rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+1 64 1 10000 close two          rate missed by over 2% in 1 of 14 rounds, lag p99 over 200 us in 3
+1 64 1 10000 close prev-again   rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+1 64 1 10000 close two-again    rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 2
+1 64 1 10000 close rival        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 2
+1 64 1 10000 close noring       rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 2
+1 64 1 5000 close  prev         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 3
+1 64 1 5000 close  one          rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 3
+1 64 1 5000 close  two          rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 2
+1 64 1 5000 close  prev-again   rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 4
+1 64 1 5000 close  two-again    rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+1 64 1 5000 close  rival        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+1 64 1 5000 close  noring       rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+```
+
+**Beside 1000 busy connections** (`bench/accept busy`, six interleaved rounds of `prev`, `one`, `two`): `/pass` within 38
+to 68, 45 to 68 and 30 to 56 ms, a new connection within 39 to 76, 39 to 53 and 17 to 29 ms.
+
 ### Phase 12: two other machines
 
 GitHub's runners for private repositories, 2 CPUs each, Linux 7.0.0-1020-azure, commit `d071809`, run 53213561853 of
