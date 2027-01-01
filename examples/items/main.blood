@@ -58,7 +58,7 @@ priv fn add(mut db: bsqlite.Database, name: str) -> Item needs { std.sys.Fs } fa
 }
 
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    needs { blud.Io }
 {
     let db = match move open_db(false) {
         .Some(opened) => opened

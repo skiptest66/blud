@@ -15,7 +15,7 @@ priv fn host(mut res: blud.Res) needs { std.sys.Fs } {
 
 /// Runs on each worker's thread. Its locals are the worker's own state.
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    needs { blud.Io }
 {
     let hits: u64 = 0
     w.run() { req, mut res =>

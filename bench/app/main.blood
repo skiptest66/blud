@@ -103,7 +103,7 @@ priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError> needs { std.s
 }
 
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    needs { blud.Io }
 {
     let id = w.id()
     let out = std.bytes.Bytes.with_capacity(256)

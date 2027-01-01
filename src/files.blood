@@ -266,7 +266,7 @@ pub fn Res.file(mut r: Res, req: Req, name: [u8]) {
 /// Sends `out` and the file behind it, as far as the socket takes them now. The file's length when both
 /// are out and the connection goes on. What is left goes through the ring, and its completion calls
 /// `send_part`.
-priv fn send_with_file(mut w: Loop, slot: u64, move out: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net, std.sys.Fs } {
+priv fn send_with_file(mut w: Loop, slot: u64, move out: std.bytes.Bytes) -> Option<u64> needs { Io } {
     w.conns[slot].part = std.mem.replace(mut w.res.part, Part {})
     let len = w.conns[slot].part.end
     // The head does not wait for a turn of the ring.
@@ -285,7 +285,7 @@ priv fn send_with_file(mut w: Loop, slot: u64, move out: std.bytes.Bytes) -> Opt
 
 /// Moves the next piece of the file of `slot` into the socket. True when the file is out. Otherwise a
 /// `SEND` is queued that comes back here, or the slot is closing.
-priv fn send_part(mut w: Loop, slot: u64) -> bool needs { std.sys.Net, std.sys.Fs } {
+priv fn send_part(mut w: Loop, slot: u64) -> bool needs { Io } {
     let part = w.conns[slot].part
     // Nothing is left when the last piece went through the ring.
     if part.at < part.end {
@@ -305,7 +305,7 @@ priv fn send_part(mut w: Loop, slot: u64) -> bool needs { std.sys.Net, std.sys.F
 
 /// One `sendfile` of what is left of `part`, 1 MiB at most. The bytes moved, 0 if the socket is full.
 /// None if the connection is lost or the file has become shorter.
-priv fn send_once(w: Loop, slot: u64, part: Part) -> Option<u64> needs { std.sys.Net, std.sys.Fs } {
+priv fn send_once(w: Loop, slot: u64, part: Part) -> Option<u64> needs { Io } {
     let want = std.num.min(part.end - part.at, FILE_STEP)
     std.sync.Shared.with<Opened, Option<u64>>(w.opened) { o =>
         if w.conns[slot].fd is .Some(fd) {
@@ -322,7 +322,7 @@ priv fn send_once(w: Loop, slot: u64, part: Part) -> Option<u64> needs { std.sys
 
 /// Reads the next 16 KB of `part` into a reply buffer and queues it. The ring's `SEND` waits for room
 /// in the socket, and the other connections get their turn meanwhile.
-priv fn send_piece(mut w: Loop, slot: u64, part: Part) needs { std.sys.Net, std.sys.Fs } {
+priv fn send_piece(mut w: Loop, slot: u64, part: Part) needs { Io } {
     let buf = pool_take(mut w.pool)
     let want = std.num.min(part.end - part.at, FILE_PIECE)
     let got = std.sync.Shared.with<Opened, u64>(w.opened) { o =>

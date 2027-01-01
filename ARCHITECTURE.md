@@ -272,7 +272,7 @@ about 30 ns of the 425 that a request costs at depth 16.
 ```blood
 /// Runs on each worker's thread. Its locals are the worker's own state.
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    needs { blud.Io }
 {
     let hits: u64 = 0
     w.run() { req, mut res =>

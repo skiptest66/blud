@@ -116,3 +116,36 @@ priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
     w.live -= 1
     if !w.accepting { arm_accept(mut w) }
 }
+
+/// Whether `slot` holds an open connection that has been quiet for too long. While draining, one
+/// without a request may be quiet for a second: its client may be about to send the next one, and
+/// learns from that reply that the connection ends. A lingering one has one to two seconds in all, and
+/// one that a file is being sent to 8 times `idle_secs`.
+priv fn expired(w: Loop, slot: u64) -> bool {
+    if w.conns[slot].fd is .None || w.conns[slot].closing { return false }
+    let quiet = w.res.second - w.conns[slot].seen
+    if w.conns[slot].lingering { return quiet > 1 }
+    let idle = w.options.idle_secs
+    // While a file is sent, `seen` moves only when a piece has gone through the ring, and on a fast link
+    // `sendfile` moves about 1.2 MB between two pieces. A slow reader takes long for that.
+    let sending = w.conns[slot].busy && w.conns[slot].part.fd != NO_FILE
+    (idle > 0 && quiet > if sending { std.num.min(idle, 1_000_000_000) * 8 } else { idle })
+        || (w.res.draining && quiet > 1 && !w.conns[slot].busy && w.conns[slot].tail.is_empty())
+}
+
+/// Closes the connections that have been quiet for too long. One with a `SEND` in flight is shut
+/// down, and the failed `SEND` closes it.
+priv fn sweep(mut w: Loop, handle: (Req, mut Res) -> ()) needs { Io } {
+    if w.options.idle_secs <= 0 && !w.res.draining && w.lingering == 0 { return }
+    for slot in 0..w.conns.len() {
+        if !expired(w, slot) { continue }
+        if !w.conns[slot].busy {
+            // Its request may be here while the completion that says so is not, so read before
+            // judging. The read answers the request, or closes the slot, or finds nothing.
+            pump(mut w, slot, handle)
+            if expired(w, slot) && !w.conns[slot].busy { start_close(mut w, slot) }
+        } else if w.conns[slot].fd is .Some(fd) {
+            if std.sys.Net.native_fd(fd) is .Some(native) { w.ring.shutdown_rdwr(native) }
+        }
+    }
+}

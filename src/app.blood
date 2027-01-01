@@ -1,5 +1,9 @@
 namespace blud
 
+/// The services a worker function needs. One that Blud starts to use is added here, so that
+/// `needs { blud.Io }` stays true.
+pub layer Io = { std.sys.Net, std.sys.Clock, std.sys.Fs }
+
 /// How `serve` listens and what it accepts.
 @derive(Copy)
 pub struct Options {
@@ -38,7 +42,7 @@ pub fn Worker.id(w: Worker) -> u64 { w.id }
 /// Serves on the calling thread. Returns when `serve` has told the worker to stop, or the ring
 /// fails.
 pub fn Worker.run(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    needs { Io }
 {
     worker_main(move w, handle)
 }
@@ -228,7 +232,7 @@ pub fn serve_with(
     worker: (move Worker) -> Result<(), std.sys.IoError>,
     helper: (move Helper) -> Result<(), std.sys.IoError>,
 )
-    needs { std.sys.Net, std.sys.Threads, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError }
+    needs { Io, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError }
 {
     if routes.bad is .Some(pattern) { fail std.sys.IoError { kind: .Invalid, path: pattern.clone() } }
     let site = load_site(routes.dir)?
@@ -282,7 +286,7 @@ pub fn serve_with(
 /// SIGTERM or SIGINT, once the workers have drained, or when all have ended. There are no helpers:
 /// `Res.later` does nothing.
 pub fn serve(options: Options, routes: Routes, worker: (move Worker) -> Result<(), std.sys.IoError>)
-    needs { std.sys.Net, std.sys.Threads, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError }
+    needs { Io, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError }
 {
     let alone = options
     alone.helpers = 0
