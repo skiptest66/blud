@@ -23,6 +23,8 @@ priv linear struct Loop {
     free: Vec<u32>
     live: u64 = 0
     accepting: bool = false
+    /// The sweep of the last tick was put off.
+    late: bool = false
 }
 
 priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
@@ -74,12 +76,13 @@ priv fn shut_down(move w: Loop) needs { std.sys.Net } {
 priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs { std.sys.Net, std.sys.Clock } {
     arm_accept(mut w)
     loop {
-        // A worker that stopped accepting may have no connection left to wake it.
-        if !w.accepting { let _ = w.ring.push_timeout(1_000_000_000, user_data(OP_TIMER, 0, 0)) }
+        // A paused accept and a late sweep wait for the next second, and nothing else may wake the worker.
+        if !w.accepting || w.late { let _ = w.ring.push_timeout(500_000_000, user_data(OP_TIMER, 0, 0)) }
         let rc = w.ring.submit_and_wait(1)
         if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
             return std.sys.io_of(-rc, "io_uring_enter")
         }
+        let before = w.res.second
         let ticked = res_tick(mut w.res, std.sys.Clock.wall())
         if ticked && !w.accepting { arm_accept(mut w) }
         loop {
@@ -102,8 +105,11 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs 
             }
         }
         w.ring.commit_cq()
-        // After the completions, so that a request which has arrived counts before its age does.
-        if ticked { sweep(mut w) }
+        if ticked {
+            // After a silence the requests that end it are still arriving: sweep a second later.
+            w.late = w.res.second - before > 1
+            if !w.late { sweep(mut w, handle) }
+        }
     }
 }
 
@@ -191,15 +197,23 @@ priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
     if !w.accepting { arm_accept(mut w) }
 }
 
+/// Whether `slot` holds an open connection that had no traffic since before `oldest`.
+priv fn expired(w: Loop, slot: u64, oldest: i64) -> bool {
+    w.conns[slot].fd is .Some(_) && !w.conns[slot].closing && w.conns[slot].seen < oldest
+}
+
 /// Closes the connections that have been quiet for longer than `idle_secs`. One with a `SEND` in
 /// flight is shut down, and the failed `SEND` closes it.
-priv fn sweep(mut w: Loop) needs { std.sys.Net } {
+priv fn sweep(mut w: Loop, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
     if w.options.idle_secs <= 0 { return }
     let oldest = w.res.second - w.options.idle_secs
     for slot in 0..w.conns.len() {
-        if w.conns[slot].fd is .None || w.conns[slot].closing || w.conns[slot].seen >= oldest { continue }
+        if !expired(w, slot, oldest) { continue }
         if !w.conns[slot].busy {
-            start_close(mut w, slot)
+            // Its request may be here while the completion that says so is not, so read before
+            // judging. The read answers the request, or closes the slot, or finds nothing.
+            pump(mut w, slot, handle)
+            if expired(w, slot, oldest) && !w.conns[slot].busy { start_close(mut w, slot) }
         } else if w.conns[slot].fd is .Some(fd) {
             if std.sys.Net.native_fd(fd) is .Some(native) { w.ring.shutdown_rdwr(native) }
         }
@@ -295,6 +309,7 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
     let had = !w.conns[slot].tail.is_empty()
     if had { std.mem.swap(mut w.conns[slot].tail, mut w.rx) } else { w.rx.clear() }
     let ready = w.conns[slot].ready
+    let heard = false
     let eof = false
     let last = false
     loop {
@@ -305,6 +320,7 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
                 eof = got < 0
                 break
             }
+            heard = true
         }
         let to = w.rx.len()
         w.rx.resize(to + 32, 0)
@@ -325,7 +341,7 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
     }
     w.conns[slot].ready = ready
     // A request that starts or is answered counts as traffic; more bytes of an unfinished one do not.
-    if !had || !w.res.out.is_empty() { w.conns[slot].seen = w.res.second }
+    if (heard && !had) || !w.res.out.is_empty() { w.conns[slot].seen = w.res.second }
     if !w.res.out.is_empty() {
         w.conns[slot].last = last
         let fresh = pool_take(mut w.pool)

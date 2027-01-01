@@ -13,7 +13,7 @@ Phases 1 to 3 are written: `blood check` passes, `blood lint` has no findings an
 | 0 Toolchain and target number | done |
 | 1 One worker that serves HTTP | coded and reviewed, findings fixed. Acceptance 1 to 4 pass. Item 5, the benchmark, ran before the fixes |
 | 2 Routes, handlers that do I/O, lasting connections | done and reviewed, findings fixed. Measured before the fixes |
-| 3 JSON and large replies | coded, functional acceptance passes. The four candidates are unmeasured, not reviewed |
+| 3 JSON and large replies | done, measured and reviewed, findings fixed. Measured before the fixes |
 | 4 to 7 | outlined in PLAN.md |
 
 ## Done
@@ -28,8 +28,7 @@ Phases 1 to 3 are written: `blood check` passes, `blood lint` has no findings an
 
 ## Next
 
-1. Review of phase 3 and fixes.
-2. Phase 4, several workers. Then phase 5.
+1. Phase 4, several workers. Then phase 5.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
@@ -50,11 +49,13 @@ Blood 0.0.30. Items 2 to 6 and 9 of phase 1 were tried in throwaway programs fir
 
 ## Phase 3 acceptance
 
-Run by the coder on Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, on an uncommitted tree.
-Build: `blood build bench_app.main --release -o /tmp/blud/app`. Then `/tmp/blud/app PORT 1`, `/tmp/blud/rival PORT2`,
-`python3 -I bench/accept.py PORT` and `python3 -I bench/accept.py PORT rival PORT2`:
+Run by the coder after the phase 3 review fixes, on Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, on an
+uncommitted tree. Build: `blood build bench_app.main --release -o /tmp/blud/app`, and
+`bench/rival/stage.sh /tmp/blood /tmp/blud/rival`.
 
 ```text
+$ app 32301 1; rival 32302
+$ accept.py 32301
 ok  one request
 ok  two pipelined requests in one write
 ok  one request, a byte at a time
@@ -70,42 +71,51 @@ ok  all 40 routes give their id and parameters
 ok  10 misses give 404 and keep the connection
 ok  5 wrong methods give 405 with Allow and keep the connection
 ok  a header value with CR LF stays one line, Content-Length cannot be set
-ok  /allocs rose by 1 over 100000 requests
+ok  /allocs rose by 0 over 100000 requests
 ok  /allocs rose by 0 over 100000 requests with parameters, 404 and 405
 ok  /allocs rose by 0 over 2000 /big requests
-ok  /allocs rose by 1500000 over 100000 /json requests, 1500000 over 100000 that only build the object
+ok  /allocs rose by 1500001 over 100000 /json requests, 1500000 over 100000 that only build the object
 ok  HEAD /json has the length of GET and no body
 ok  30 pipelined /, /json and /big come back whole and in order
 ok  POST /json takes the object, refuses bad JSON and bad UTF-8, and keeps the connection
+exit 0
+$ accept.py 32301 rival 32302
 ok  /json equals the rival's body, 1151 bytes
-```
-
-`accept.py PORT idle` against `app PORT 1 2` and `accept.py PORT workers` against `app PORT 2` on CPUs 0-1:
-
-```text
-ok  a lone client's request after 5 s of silence is answered
-ok  idle connection closed after 2.7 s, half-sent request after 2.7 s
+exit 0
+$ taskset -c 0,1 app 32303 2; accept.py 32303 workers
 ok  /worker shows workers 0 and 1 over 50 connections
+exit 0
+$ app 32304 1 2; accept.py 32304 idle PID
+ok  a lone client's request after 5 s of silence is answered
+ok  100 connections quiet for 5 s whose requests have arrived when the server wakes: 100 of 100 answered
+ok  100 connections that send while a handler blocks for 5 s: 100 of 100 answered
+ok  idle connection closed after 2.9 s, half-sent request after 2.9 s
+exit 0
 ```
 
 The 1,500,000 allocations over 100,000 `/json` requests are the object's own, 15 per request: `json_of` adds none.
-Also tried once on a throwaway copy of the app: `write` with 404, 204, `HEAD`, `Connection: close` and a closure
-that clears the buffer (one 500, then close), `json_of` with 201, 204 and `HEAD`, and 800 KB JSON replies between
-3-byte ones. `blood lint` has no findings.
+Also tried once on a throwaway copy of the app: `write` with 404, 204 and `HEAD`, and closures that clear the buffer,
+or clear it and append more than was there (one 500, then close), and 800 KB JSON replies between 3-byte ones.
+`blood lint` has no findings.
 
-## Phase 3 candidates: unmeasured
+## Phase 3 review
+
+- The idle sweep still closed connections whose request had arrived but whose poll completion had not. It now reads
+  an expired connection before it closes it, and closes it only if that finds no request (`sweep` in `worker.blood`).
+  An empty read does not count as traffic.
+- That alone left a race: the first request after a silence woke the worker, which swept the others before their
+  requests arrived (100, 1, 1, 38 and 26 of 100 answered in five runs). A tick after a gap of more than a second now
+  puts the sweep off to the next tick (`late` in `worker.blood`).
+- `json_of` drops `room` to what the last value needed, once that is under a quarter of it, not to half.
+- `write` also answers 500 when the buffer comes back without its first reply or without the end of the head.
+- `bench/rival` sends `/big` as bytes, which skips a UTF-8 check. Its reply bytes are the same.
+- `bench/load.c` reports p99 above 4 ms, in steps of 256 us up to 1 s. Earlier tables cap it at 4095.
+
+## Phase 3 candidates
 
 One binary per step in `/tmp/blud`, each with its patch (`c1.patch` to `c4.patch`). `c0` is phase 2's library with
-the new bench (`/json` through `std.json.encode`, `/big` through `res.text`). None of `c0` to `c4base` has the phase 2
-review fixes, so that they compare like with like. Each binary completed 2 short rounds on its path, which is no
-result. `drop-c2.patch` and `drop-c3.patch` remove candidate 2 or 3 from the final tree.
-
-| # | Change | Before | After | Result |
-|---|---|---|---|---|
-| 1 | `json_of` | `c0` | `c1` | unmeasured |
-| 2 | `KEEP_MAX` 1 MiB, pool limit 16 MiB | `c1` | `c2` | unmeasured. `/allocs` per `/big` request: 2 before, 0 after |
-| 3 | `write` | `c2` | `c3` | unmeasured |
-| 4 | `Req.json` | `c4base` | `c4` | unmeasured |
+the new bench (`/json` through `std.json.encode`, `/big` through `res.text`). The numbers are under "Measured
+numbers". They were taken with these commands:
 
 ```sh
 B=/tmp/blud
@@ -377,7 +387,7 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 - If a thread cannot be spawned, `serve` starts no more, waits for the started ones and then fails, so the error
   shows only when they end (`app.blood`).
 - `bench/accept.py` also checks item 3.
-- A worker that stopped accepting queues a one second `TIMEOUT` before each wait, although ARCHITECTURE.md has no
+- A worker that stopped accepting or put a sweep off queues a half second `TIMEOUT` before each wait, although ARCHITECTURE.md has no
   ring timer: without connections nothing else would wake it (`run` in `worker.blood`).
 - A framing header name followed by anything but `:`, a letter, a digit, `-`, `_` or the line end gets 400
   (`note_header` in `head.blood`).
@@ -388,8 +398,13 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 - `bench/app` takes an optional `IDLE_SECS`, and `POST /?echo` puts the body into `X-Echo` so that `accept.py` can
   send CR LF into a header value. `accept.py` takes `workers` or `idle` for items 3 and 4.
 - `bench/run.sh` also prints the reply size, which PLAN.md asks to compare.
-- Phase 3: `json_of` does not keep `room` for good. A value under a quarter of it halves it, down to 256 bytes,
-  because the room is zeroed for every reply and one large value would cost every later one (`res.blood`).
+- Phase 3: `json_of` does not keep `room` for good. After a value under a quarter of it, it is what that value
+  needed, at least 256 bytes, because the room is zeroed for every reply and one large value would cost every later
+  one (`body.blood`).
+- `json_of`, `write` and the two helpers of their heads are in `src/body.blood`, to keep `res.blood` under 400
+  lines.
+- `bench/accept.py idle` takes the server's process id and stops it while the 100 quiet connections send, so that
+  their requests have arrived when it wakes.
 - `KEEP_MAX` of 1 MiB is for reply buffers only. A connection's request buffer is still dropped above 64 KiB
   (`TAIL_KEEP`), because every connection may hold one. The pool moved to `src/pool.blood`.
 - `answer_all` closes on `res.close`, which is `!head.keep_alive` unless `write` found the buffer shortened.
@@ -402,7 +417,8 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 
 - The idle sweep ran before the completions of its turn and reset connections whose request had arrived, also a
   lone client's next request after a quiet spell. It now runs after them, and a request that starts or is answered
-  sets the connection's time (`worker.blood`). `accept.py idle` covers the lone client.
+  sets the connection's time (`worker.blood`). `accept.py idle` covers the lone client. This was not enough: a
+  completion can arrive after its turn, see "Phase 3 review".
 - `idle_secs` of 0 or less means no timeout. Before, 0 reset live clients and `i64.MIN` trapped.
 - The automatic 500 no longer carries the headers the handler added.
 - Routes refuse `HEAD`, and patterns with a byte up to 32, `?` or `#`.
@@ -422,8 +438,10 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
   client takes that long to read one `SEND`.
 - Idle time is wall-clock time: a forward step of the clock closes quiet connections, a backward step delays the
   timeout.
-- `json_of` and `write` pad `Content-Length` with up to 9 spaces, and `write` trusts its closure to only append:
-  overwriting earlier bytes without shortening the buffer is not noticed.
+- A quiet server closes expired connections about a second after its next event, not on time.
+- `json_of` and `write` pad `Content-Length` with up to 9 spaces. `write` trusts its closure to only append: it
+  notices a buffer that came back shorter, without its first reply or without the end of the head, and no other
+  overwrite of earlier bytes.
 - `header` does not filter `Content-Type`, `Date` or `Connection`: setting one writes a second line, and
   `Connection: close` set this way does not close. Use `send` for the content type and not these two.
 

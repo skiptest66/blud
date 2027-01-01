@@ -3,8 +3,8 @@
 /// worker's heap allocation count, `/worker` its id, and every other route its id and parameters.
 /// `/json` answers the object of `bench/table`, `POST /json` decodes it, and `/big` answers its
 /// 100 KB of text. For `bench/accept.py`,
-/// `POST /?echo` puts the request body into the header `X-Echo` and `POST /?build` only builds the
-/// object, to tell its allocations from those of writing it.
+/// `POST /?echo` puts the request body into the header `X-Echo`, `POST /?build` only builds the
+/// object, to tell its allocations from those of writing it, and `POST /?sleep` blocks for 5 s.
 ///
 /// Run: `app PORT WORKERS [IDLE_SECS]`, listening on 127.0.0.1.
 namespace bench_app
@@ -51,6 +51,9 @@ priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
                 if req.method() == blud.Method.Post && std.bytes.eq(req.query(), "build") {
                     let page = table.page()
                     if page.items.len() != page.total { return res.status(500) }
+                }
+                if req.method() == blud.Method.Post && std.bytes.eq(req.query(), "sleep") {
+                    std.time.sleep(std.time.seconds(5))
                 }
                 res.text("ok")
             }

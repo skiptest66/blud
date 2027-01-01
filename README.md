@@ -4,7 +4,7 @@ An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). On
 request than Blood's own `pkg/http`.
 
 **State: phase 3. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
-out and large replies run. Phase 2 is measured against `pkg/http`, the phase 3 changes are not yet.** See
+out and large replies run. Phases 2 and 3 are measured against `pkg/http`.** See
 [PROGRESS.md](PROGRESS.md).
 
 ## Example
@@ -74,7 +74,8 @@ res.write(200, "text/plain") { mut out =>
 }
 ```
 
-The closure must only append to `out`: if the buffer comes back shorter, Blud answers 500 and closes. The length of a
+The closure must only append to `out`: if the buffer comes back shorter or without the reply's head, Blud answers 500
+and closes. The length of a
 `json_of` or `write` reply is written after the body, so `Content-Length` has spaces before the number, which HTTP
 allows.
 

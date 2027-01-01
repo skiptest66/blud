@@ -43,7 +43,8 @@ priv layer App.Ok: http.App {
         } else if id == ROUTE_BIG {
             let out = std.bytes.Bytes.with_capacity(table.BIG_LEN)
             table.push_big(mut out)
-            http.Response.text(200, out.into_str_lossy())
+            // Not `Response.text`: a `str` would cost a UTF-8 check of the 100 KB.
+            http.Response { status: 200, content_type: "text/plain", headers: "", body: http.Body.Bytes(out.into_vec()) }
         } else if id == http.NO_ROUTE {
             http.unmatched_response(req) ?? http.Response.status(404)
         } else {

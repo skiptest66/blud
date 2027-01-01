@@ -17,7 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define BUCKETS 4096 // 1 us each up to 4 ms, the last holds the rest
+#define BUCKETS 8192 // 1 us each below 4096 us, then 256 us each up to 1 s; the last holds the rest
 struct conn { int fd; long want, got; unsigned long t0; };
 struct worker { pthread_t th; int conns; unsigned long reqs; unsigned hist[BUCKETS]; };
 
@@ -27,6 +27,11 @@ static char req[65536];
 static int req_len;
 static volatile int phase; // 0 warm-up, 1 measuring, 2 stop
 
+static int bucket(unsigned long us) {
+    unsigned long b = us < 4096 ? us : 4096 + (us - 4096) / 256;
+    return b < BUCKETS ? b : BUCKETS - 1;
+}
+static long bucket_us(int b) { return b < 4096 ? b : 4096 + (b - 4096) * 256L; }
 static void die(const char *w) { perror(w); exit(1); }
 static unsigned long now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ul + t.tv_nsec; }
 
@@ -65,7 +70,7 @@ static void *run(void *arg) {
             if (memcmp(buf, "HTTP/1.1 200", 12) && r == c->want) { fprintf(stderr, "bad reply\n"); exit(1); }
             if (phase == 1) {
                 unsigned long us = (now() - c->t0) / 1000;
-                w->reqs += pipe_; w->hist[us < BUCKETS ? us : BUCKETS - 1]++;
+                w->reqs += pipe_; w->hist[bucket(us)]++;
             }
             fire(c);
         }
@@ -116,5 +121,5 @@ int main(int argc, char **argv) {
     unsigned long acc = 0; int p50 = -1, p99 = -1;
     for (int b = 0; b < BUCKETS; b++) { acc += h[b]; if (p50 < 0 && acc * 2 >= batches) p50 = b; if (p99 < 0 && acc * 100 >= batches * 99) p99 = b; }
     double el = (t1 - t0) / 1e9, cpu = (c1 - c0) / (double)sysconf(_SC_CLK_TCK);
-    printf("rps=%.0f cpu_ns_per_req=%.0f server_cores=%.2f p50_us=%d p99_us=%d reply_bytes=%ld\n", reqs / el, cpu * 1e9 / reqs, cpu / el, p50, p99, reply_len);
+    printf("rps=%.0f cpu_ns_per_req=%.0f server_cores=%.2f p50_us=%ld p99_us=%ld reply_bytes=%ld\n", reqs / el, cpu * 1e9 / reqs, cpu / el, bucket_us(p50), bucket_us(p99), reply_len);
 }

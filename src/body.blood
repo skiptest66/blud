@@ -1,0 +1,92 @@
+/// Bodies written straight behind their head, whose length is filled in afterwards.
+namespace blud
+
+/// Writes a head whose length is still blank, for a body that is then appended to `out`. A 200 of
+/// `kind` comes from its template. Returns where the blank ends (0 if the status has no body) and
+/// where the body starts.
+priv fn open_body(mut r: Res, code: u16, kind: Option<Kind>, content_type: str) -> (u64, u64) {
+    if code == 200 && kind is .Some(k) {
+        push_template(mut r, k)
+    } else {
+        let status = final_status(code)
+        let bare = status == 204 || status == 304
+        push_status(mut r, status, if bare { "" } else { content_type })
+        if bare {
+            end_headers(mut r)
+            return (0, r.out.len())
+        }
+        r.out.push_str("Content-Length: ")
+    }
+    // Spaces before a header value are legal (RFC 9112, section 5), so the body never moves.
+    r.out.push_str("          ")
+    let field = r.out.len()
+    end_length_line(mut r)
+    (field, r.out.len())
+}
+
+/// Writes the length of the body into the blank that ends at `field`, and drops a body that is not
+/// sent: the one of `HEAD`, 204 and 304.
+priv fn close_body(mut r: Res, field: u64, start: u64) {
+    if field != 0 {
+        let n = r.out.len() - start
+        loop (at: u64 = field - 1) {
+            r.out.set(at, '0' + (n % 10).to_u8())
+            n /= 10
+            if n == 0 { break }
+            continue(at - 1)
+        }
+    }
+    if field == 0 || r.head_only { r.out.truncate(start) }
+}
+
+/// Whether `out` still begins with a reply and still has the blank line that ends the head before
+/// `start`. A closure that cleared the buffer and appended again fails one of the two.
+priv fn head_intact(out: [u8], start: u64) -> bool {
+    out.len() >= start && std.bytes.load_u64_le(out, 0) == 0x312e_312f_5054_5448u64
+        && std.bytes.load_u32_le(out, start - 4) == 0x0a0d_0a0du32
+}
+
+/// The handler of `write` removed bytes that were queued: nothing of the buffer can be sent any more.
+@cold
+priv fn write_broken(mut r: Res) {
+    r.out.clear()
+    r.close = true
+    write_other(mut r, 500, "", "")
+}
+
+/// Replies `code` with what `body` appends to the reply buffer, so a large reply is not copied.
+/// `body` must only append: if it comes back without the head, shorter or rewritten, the answer is
+/// 500 and a close.
+pub fn Res.write(mut r: Res, code: u16, content_type: str, body: (mut std.bytes.Bytes) -> ()) {
+    if r.done { return }
+    r.done = true
+    let (field, start) = open_body(mut r, code, template_of(content_type), content_type)
+    body(mut r.out)
+    if !head_intact(r.out.view_of(), start) {
+        write_broken(mut r)
+        return
+    }
+    close_body(mut r, field, start)
+}
+
+/// Replies `code` with `value` as JSON, written straight into the reply buffer.
+pub fn Res.json_of<T: std.Json>(mut r: Res, code: u16, value: T) {
+    if r.done { return }
+    r.done = true
+    let (field, start) = open_body(mut r, code, .Some(.Json), "application/json")
+    let room = r.room
+    let need: u64 = 0
+    loop {
+        r.out.resize(start + room, 0)
+        need = 0
+        let into: [u8] = r.out.slice_mut(start, start + room)
+        // Counts what does not fit, so one more pass with that much room holds it all.
+        std.Json.to_json(value, mut into, mut need)
+        if need <= room { break }
+        room = need + need / 8
+    }
+    r.out.truncate(start + need)
+    // The room is zeroed for every reply: after one large value it shrinks back at once.
+    r.room = if need < room / 4 { std.num.max(need + need / 8, MIN_ROOM) } else { room }
+    close_body(mut r, field, start)
+}

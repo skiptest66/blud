@@ -81,14 +81,48 @@ def check_workers():
     print("ok  /worker shows workers 0 and 1 over 50 connections")
 
 
+def check_burst(name, before):
+    """100 warm connections, `before`, one request on each: all must be answered."""
+    conns = [dial() for _ in range(100)]
+    files = [s.makefile("rb") for s in conns]
+    for s, f in zip(conns, files):
+        assert ask(s, f, "GET", "/")[2] == b"ok"
+    before()
+    for s in conns:
+        try:
+            s.sendall(GET)
+        except ConnectionError:
+            pass  # counted below as unanswered
+    answered = 0
+    for s, f in zip(conns, files):
+        s.settimeout(10)
+        try:
+            answered += reply(f)[0] == 200
+        except (AssertionError, ConnectionError):
+            pass
+        f.close()
+        s.close()
+    assert answered == 100, f"{name}: {answered} of 100 answered"
+    print(f"ok  {name}: {answered} of 100 answered")
+
+
 def check_idle():
     """With `idle_secs` 2: a silent connection and a half-sent request go, a busy one stays. A request
-    that arrives late on a server with nothing else to wake it is still answered."""
+    that has arrived is answered, however late the server gets to it."""
     with dial() as s, s.makefile("rb") as f:
         assert ask(s, f, "GET", "/")[2] == b"ok"
         time.sleep(5)
         assert ask(s, f, "GET", "/")[2] == b"ok"
     print("ok  a lone client's request after 5 s of silence is answered")
+
+    for _ in range(3):
+        check_burst("100 connections quiet for 5 s, then all send", lambda: time.sleep(5))
+    with dial() as slow:
+        def block():
+            slow.sendall(b"POST /?sleep HTTP/1.1\r\n\r\n")
+            time.sleep(0.5)  # the handler is blocking the worker by now
+
+        check_burst("100 connections that send while a handler blocks for 5 s", block)
     with dial() as idle, dial() as half, dial() as busy, busy.makefile("rb") as f:
         half.sendall(GET[:20])
         start = time.monotonic()
@@ -118,7 +152,7 @@ if sys.argv[2:3] == ["rival"]:
 if sys.argv[2:] == ["workers"]:
     check_workers()
     sys.exit()
-if sys.argv[2:] == ["idle"]:
+if sys.argv[2:3] == ["idle"]:
     check_idle()
     sys.exit()
 
