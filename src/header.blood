@@ -1,0 +1,55 @@
+/// The headers a handler adds to its reply, and the redirect, which is one.
+namespace blud
+
+/// Appends `value` with every control byte but tab as a space, so that it stays one line.
+priv fn push_clean(mut out: std.bytes.Bytes, value: [u8]) {
+    for i in 0..value.len() {
+        let c = value[i]
+        out.push_byte(if (c < 32 && c != '\t') || c == 127 { ' ' } else { c })
+    }
+}
+
+/// Whether `name` is `known`, in any case. The lengths are equal.
+priv fn is_header(name: str, known: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(name, 0, name.len(), known)
+}
+
+/// Adds the header line `name: value` to the reply; call it before the finishing call. Control bytes
+/// in `value` become spaces. `Content-Type` replaces the type of whatever reply follows, and
+/// `Connection: close` closes after it. Ignored: `Date`, `Content-Length`, `Transfer-Encoding`, and a
+/// `name` that is empty or has a byte other than a letter, a digit, `-` or `_`.
+pub fn Res.header(mut r: Res, name: str, value: [u8]) {
+    if r.state == WRITTEN || name.is_empty() { return }
+    for i in 0..name.len() {
+        if !is_name_byte(name.byte(i)) { return }
+    }
+    // By length first: most names need no compare.
+    match name.len() {
+        4 => if is_header(name, "date") { return }
+        10 => if is_header(name, "connection") && has_close(value, 0, value.len()) {
+            r.close = true
+            // The client may not expect the close, and may be sending still.
+            r.rejected = true
+            return
+        }
+        12 => if is_header(name, "content-type") {
+            r.content_type.clear()
+            push_clean(mut r.content_type, value)
+            r.state = if r.content_type.is_empty() { FRESH } else { TYPED }
+            return
+        }
+        14 => if is_header(name, "content-length") { return }
+        17 => if is_header(name, "transfer-encoding") { return }
+        _ => ()
+    }
+    r.extra.push_str(name)
+    r.extra.push_str(": ")
+    push_clean(mut r.extra, value)
+    r.extra.push_str("\r\n")
+}
+
+/// Replies `code`, such as 301, 302, 303, 307 or 308, with `Location: url` and an empty body.
+pub fn Res.redirect(mut r: Res, code: u16, url: [u8]) {
+    r.header("Location", url)
+    r.status(code)
+}

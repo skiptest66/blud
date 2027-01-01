@@ -17,11 +17,15 @@ priv fn answer_all(routes: Routes, buf: [u8], to: u64, max_body: u64, mut res: R
         if res.out.len() >= REPLY_LIMIT { return (at, false, true) }
         match scan_head(buf, at, to, max_body) {
             .More => {
+                // A lone CR LF behind an answered request is no request that has started. Only then:
+                // without a reply to send, the caller has to keep on reading.
+                if at > 0 && to - at == 2 && std.bytes.load_u16_le(buf, at) == 0x0a0du16 { return (to, false, false) }
                 if to - at < MAX_HEAD { break }
                 res_reject(mut res, 431)
                 return (to, true, false)
             }
             .Bad { status } => {
+                if status == ASTERISK { return answer_asterisk(routes, buf, at, to, max_body, mut res) }
                 res_reject(mut res, status)
                 return (to, true, false)
             }
@@ -38,7 +42,7 @@ priv fn answer_all(routes: Routes, buf: [u8], to: u64, max_body: u64, mut res: R
                 if m.id != NO_ID {
                     handle(Req { buf, head, body_at: end, route: m.id, params: params[0..m.params] }, mut res)
                 } else {
-                    res_unmatched(mut res, routes, m.leaf)
+                    unmatched(routes, m.leaf, buf, head, end, mut res, handle)
                 }
                 res_finish(mut res)
                 // The request asked for the close, `Res.write` broke the queued replies, a helper
@@ -54,4 +58,83 @@ priv fn answer_all(routes: Routes, buf: [u8], to: u64, max_body: u64, mut res: R
         }
     }
     (at, false, false)
+}
+
+/// Answers a request whose best pattern, `leaf`, has no route for its method: with the best of the
+/// patterns that have one, else 404 for an unknown path and 405 for a known one.
+@cold
+priv fn unmatched(routes: Routes, leaf: u32, buf: [u8], head: Head, body_at: u64, mut res: Res, handle: (Req, mut Res) -> ()) {
+    let at = head.target.off.to_u64()
+    let end = at + head.path_len.to_u64()
+    if leaf != 0 {
+        let params: [std.bytes.Span; 8] = [std.bytes.Span { off: 0, len: 0 }; 8]
+        let m = method_index(head.method)
+        let (found, n) = walk_for(routes, m, buf, 0, at + 1, end, mut params, 0)
+        if found != 0 {
+            let route = routes.ids[found.to_u64() * METHODS + m]
+            handle(Req { buf, head, body_at, route, params: params[0..n] }, mut res)
+            return
+        }
+    }
+    res_unmatched(mut res, routes, leaf, buf, at, end)
+}
+
+/// Answers the `OPTIONS *` at `at`, and returns as `answer_all` does. Its head is checked as any
+/// other, in a copy with a path in place of the `*`.
+@cold
+priv fn answer_asterisk(routes: Routes, buf: [u8], at: u64, to: u64, max_body: u64, mut res: Res) -> (u64, bool, bool) {
+    let len = to - at
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(buf[at..to])
+    copy.resize(len + 32, 0)
+    copy.set(std.bytes.find_byte(copy.view_of(), 0, len, '*'), '/')
+    let status: u16 = match scan_head(copy.view_of(), 0, len, max_body) {
+        .More => if len < MAX_HEAD { return (at, false, false) } else { 431 }
+        .Bad { status: refused } => refused
+        .Done { head, end } => if end > MAX_HEAD {
+            431
+        } else {
+            // A body is not waited for: the connection closes behind the reply.
+            let close = !head.keep_alive || res.draining || head.body_len > 0
+            res_begin(mut res, false, close)
+            res.rejected = head.body_len > 0
+            res.extra.push_str("Allow: ")
+            push_methods(routes, mut res.extra)
+            res.extra.push_str("\r\n")
+            res.status(204)
+            return (at + end, close, at + end < to)
+        }
+    }
+    res_reject(mut res, status)
+    (to, true, false)
+}
+
+/// The bytes a server would send for `request`, to test a handler without a socket. `request` holds
+/// one request or several, each whole and with a `Content-Length` if it has a body. `later` does
+/// nothing here, `file` finds nothing, and the `Date` is that of 1970.
+///
+///     let routes = blud.Routes.new()
+///     routes.get("/users/{id}", USER)
+///     let sent = blud.answer(routes, "GET /users/7 HTTP/1.1\r\nHost: x\r\n\r\n") { req, mut res =>
+///         res.text(req.param(0))
+///     }
+///     assert (sent.to_str() ?? "").ends_with("\r\n\r\n7")
+pub fn answer(routes: Routes, request: [u8], handle: (Req, mut Res) -> ()) -> std.bytes.Bytes {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(request)
+    let res = res_new(false)
+    let sent = std.bytes.Bytes.new()
+    loop {
+        let to = rx.len()
+        rx.resize(to + 32, 0)
+        let (used, close, more) = answer_all(routes, rx.view_of(), to, Options {}.max_body, mut res, handle)
+        // Taken away, as the worker does: over `REPLY_LIMIT` the next pass would not begin.
+        sent.push_bytes(res.out.view_of())
+        res.out.clear()
+        // `more` with nothing used: a body that is not whole.
+        if close || !more || used == 0 { break }
+        rx.truncate(to)
+        rx.consume(used)
+    }
+    sent
 }

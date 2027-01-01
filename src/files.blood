@@ -86,6 +86,8 @@ priv fn add_file(path: str, name: str, st: std.sys.Stat, mut files: Vec<File>, m
     }
     let etag = "\"$len-${st.modified.ns}\""
     let lines = head_lines(media_type(name), len, etag)
+    // Not on the replies for a variant: ranges are served of a file as it is.
+    lines.push_str("Accept-Ranges: bytes\r\n")
     files.push(File { name: name.clone(), etag, lines, len, body: move body, fd, br: Variant {}, gz: Variant {} })
 }
 
@@ -229,14 +231,25 @@ priv fn choose(files: Vec<File>, i: u64, req: Req) -> (u64, [u8]) from { files }
     (i, files[i].lines.view_of())
 }
 
+/// The head of the 200 for a file whose `Content-Type` was replaced with `header`.
+@cold
+priv fn write_retyped(mut r: Res, lines: [u8]) {
+    r.out.push_str("Content-Type: ")
+    r.out.push_bytes(r.content_type.view_of())
+    r.out.push_str("\r\n")
+    r.content_type.clear()
+    r.out.push_bytes(lines[std.bytes.find_byte(lines, 0, lines.len(), '\n') + 1..lines.len()])
+}
+
 /// Replies with the file called `name`, a path below the directory of `Routes.files` without a leading
 /// slash. 404 if there is none, 304 if `req` says that the client has it. A `.br` or `.gz` file beside
-/// it goes to a client that accepts that coding. Headers such as `Cache-Control` are added before, with
-/// `header`.
+/// it goes to a client that accepts that coding. A `GET` with one `Range` gets 206 with those bytes of
+/// the file itself. Headers such as `Cache-Control` are added before, with `header`.
 pub fn Res.file(mut r: Res, req: Req, name: [u8]) {
-    if r.done { return }
+    if r.state == WRITTEN { return }
     let .Some(i) = find_file(r.files, name) else {
         r.extra.clear()
+        r.content_type.clear()
         return r.status(404)
     }
     let (row, lines) = choose(r.files, i, req)
@@ -247,18 +260,36 @@ pub fn Res.file(mut r: Res, req: Req, name: [u8]) {
         if r.files[i].br.row != NO_FILE || r.files[i].gz.row != NO_FILE { r.extra.push_str(VARY) }
         return r.status(304)
     }
-    r.done = true
-    r.out.push_bytes(r.heads[0].view_of()[0..DATE_END])
-    r.out.push_bytes(lines)
-    if r.close { r.out.push_str("Connection: close\r\n") }
-    end_headers(mut r)
+    let len = r.files[row].len
+    // Ranges are of the file itself, not of a compressed one.
+    let range: Range = if row == i && req.method() == .Get { asked_range(req, r.files[row].etag, len) } else { .Whole }
+    if range is .Outside {
+        r.extra.push_str("Content-Range: bytes */")
+        r.extra.push_u64(len)
+        r.extra.push_str("\r\n")
+        return r.status(416)
+    }
+    r.state = WRITTEN
+    let (from, end) = match range {
+        .Bytes { from, end } => {
+            write_partial(mut r, lines, from, end, len)
+            (from, end)
+        }
+        _ => {
+            r.out.push_bytes(r.heads[0].view_of()[0..DATE_END])
+            if r.content_type.is_empty() { r.out.push_bytes(lines) } else { write_retyped(mut r, lines) }
+            if r.close { r.out.push_str("Connection: close\r\n") }
+            end_headers(mut r)
+            (0u64, len)
+        }
+    }
     if r.head_only { return }
     if r.files[row].fd == NO_FILE {
-        r.out.push_bytes(r.files[row].body.view_of())
+        r.out.push_bytes(r.files[row].body.view_of()[from..end])
         return
     }
     // The loop over the requests stops as for a close, and the worker sends the file behind the head.
-    r.part = Part { fd: r.files[row].fd, at: 0, end: r.files[row].len }
+    r.part = Part { fd: r.files[row].fd, at: from, end }
     r.ends = r.close
     r.close = true
 }
@@ -268,7 +299,7 @@ pub fn Res.file(mut r: Res, req: Req, name: [u8]) {
 /// `send_part`.
 priv fn send_with_file(mut w: Loop, slot: u64, move out: std.bytes.Bytes) -> Option<u64> needs { Io } {
     w.conns[slot].part = std.mem.replace(mut w.res.part, Part {})
-    let len = w.conns[slot].part.end
+    let len = w.conns[slot].part.end - w.conns[slot].part.at
     // The head does not wait for a turn of the ring.
     let n: u64 = if w.conns[slot].fd is .Some(fd) { std.sys.Net.send_from(fd, out, 0) ?? 0 } else { 0 }
     if n < out.len() {

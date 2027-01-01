@@ -50,7 +50,7 @@ test "write drops the body of HEAD, 204 and 304, and says close on a closing con
 
 test "a write closure that takes bytes away gets a 500, a close and nothing else on the wire" {
     let broken = whole("500 Internal Server Error", "Connection: close\r\nContent-Length: 0\r\n")
-    let wire = "GET /first HTTP/1.1\r\n\r\nGET /broken HTTP/1.1\r\n\r\nGET /never HTTP/1.1\r\n\r\n"
+    let wire = "GET /first HTTP/1.1\r\nHost: x\r\n\r\nGET /broken HTTP/1.1\r\nHost: x\r\n\r\nGET /never HTTP/1.1\r\nHost: x\r\n\r\n"
     for damage in 0..4u64 {
         let buf = padded(wire)
         let res = res_new(false)
@@ -76,7 +76,7 @@ test "json_of gives the encoded value and its length, whether values grow or shr
     let sizes: [u64; 9] = [1, 2_000, 0, 5_000, 5_000, 3, 500, 0, 40]
     let res = res_new(false)
     let want = ""
-    let wire = "GET / HTTP/1.1\r\n\r\n"
+    let wire = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
     let buf = padded(wire)
     for items in sizes {
         let _ = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { _, mut out => out.json_of(200, doc(items)) }
@@ -100,13 +100,13 @@ test "json_of with another status, HEAD, 204, headers and close" {
     std.test.assert_eq_str("head", head, whole("200 OK", "$typed_json${blank(body.len())}"))
     let none = written(GET) { _, mut res => res.json_of(204, doc(3)) }
     std.test.assert_eq_str("204", none, whole("204 No Content", ""))
-    let closing = written("GET / HTTP/1.1\r\nConnection: close") { _, mut res => res.json_of(200, doc(3)) }
+    let closing = written("GET / HTTP/1.1\r\nHost: x\r\nConnection: close") { _, mut res => res.json_of(200, doc(3)) }
     std.test.assert_eq_str("close", closing, whole("200 OK", "${typed_json}Connection: close\r\n${blank(body.len())}", body))
 }
 
 test "values of any size come out whole, in any order" (seed: u64, mut t: std.Tape) {
     let res = res_new(false)
-    let wire = "GET / HTTP/1.1\r\n\r\n"
+    let wire = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
     let buf = padded(wire)
     for _ in 0..4 {
         let items = t.pick(if t.bool() { 4 } else { 200 })

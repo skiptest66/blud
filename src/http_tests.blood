@@ -1,0 +1,184 @@
+/// What phase 10b added to HTTP/1.1: `Host`, other forms of the request line, the headers that a
+/// handler may not write as it likes, and `answer`.
+namespace blud
+
+/// What `answer` gives for `wire` with a handler that echoes.
+priv fn echoed(wire: [u8]) -> str {
+    answer(any_route(), wire) { req, mut res => echo(req, mut res) }.to_str() ?? NEVER
+}
+
+/// `wire` cut at every byte, and a byte at a time, is answered as in one piece.
+priv fn same_however_cut(wire: str) needs { std.test.Asserts } {
+    let want = serve_cut(wire, [])
+    for k in 1..wire.len() { std.test.assert_eq("$wire cut at $k", serve_cut(wire, [k]) == want, true) }
+    std.test.assert_eq_str("$wire a byte at a time", serve_bytewise(wire), want)
+}
+
+test "HTTP/1.1 takes exactly one Host, HTTP/1.0 at most one" {
+    let cases: Vec<(str, str, u16)> = [
+        ("1.1", "Host: x\r\n", 200), ("1.1", "A: 1\r\nhOsT:x\r\nB: 2\r\n", 200), ("1.1", "Host:\r\n", 200),
+        ("1.1", "", 400), ("1.1", "X-Host: x\r\n", 400), ("1.1", "Hostname: x\r\n", 400), ("1.1", "Host : x\r\n", 400),
+        ("1.1", "Host\t: x\r\n", 400), ("1.1", "Host: a\r\nHost: a\r\n", 400), ("1.1", "Host: a\r\nHOST: b\r\n", 400),
+        ("1.1", "Host: a\r\nHost : b\r\n", 400), ("1.0", "", 200), ("1.0", "Host: x\r\n", 200),
+        ("1.0", "Host: a\r\nHost: b\r\n", 400),
+    ]
+    for (version, lines, status) in cases {
+        let wire = "GET / HTTP/$version\r\n$lines\r\n"
+        std.test.assert_eq(wire, serve_cut(wire, []).starts_with("HTTP/1.1 $status "), true)
+        same_however_cut(wire)
+    }
+}
+
+test "one CR LF before a request line is skipped" {
+    let get = "GET /g HTTP/1.1\r\nHost: x\r\n\r\n"
+    assert echoed("\r\n$get") == ok_reply("/g?||")
+    let post = "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi"
+    assert echoed("$post\r\n$get") == "${ok_reply("/p?||hi")}${ok_reply("/g?||")}"
+    assert echoed("$post\r\n") == ok_reply("/p?||hi")
+    assert echoed("\r\n\r\n$get").starts_with("HTTP/1.1 501 ")
+    same_however_cut("\r\n$get")
+    same_however_cut("$post\r\n$get")
+    // A lone CR LF is not kept as the start of a request.
+    let buf = padded("$post\r\n")
+    let res = res_new(false)
+    let (used, close, more) = answer_all(any_route(), buf.view_of(), post.len() + 2, 100, mut res) { req, mut out => echo(req, mut out) }
+    assert used == post.len() + 2 && !close && !more
+    // Alone it stays, and the read goes on.
+    let alone = padded("\r\n")
+    let (kept, ended, rest) = answer_all(any_route(), alone.view_of(), 2, 100, mut res) { req, mut out => echo(req, mut out) }
+    assert kept == 0 && !ended && !rest
+}
+
+test "an absolute-form target gives its path and query" {
+    for (target, want) in [
+        ("http://h/a?b", "/a?b||"), ("HTTP://h.example:80/", "/?||"), ("https://[::1]:8/x/y", "/x/y?||"),
+        ("http://user@h//a", "//a?||"),
+    ] {
+        let wire = "GET $target HTTP/1.1\r\nHost: x\r\n\r\n"
+        std.test.assert_eq_str(target, echoed(wire), ok_reply(want))
+        same_however_cut(wire)
+    }
+    for target in ["http://h", "http://h?x", "http:///x", "http:/h/x", "ftp://h/x", "httpss://h/x", "h/x", "*", ""] {
+        let wire = "GET $target HTTP/1.1\r\nHost: x\r\n\r\n"
+        std.test.assert_eq(target, echoed(wire).starts_with("HTTP/1.1 400 "), true)
+        same_however_cut(wire)
+    }
+    // Also when the host is longer than what has arrived.
+    same_however_cut("GET http://${std.text.repeat("a", 100)}/x HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+/// The 204 of `OPTIONS *` with `methods` and the header lines `before` `Allow`.
+priv fn options_reply(methods: str, before: str = "") -> str {
+    "HTTP/1.1 204 No Content\r\nDate: $DAY_ZERO\r\n${before}Allow: $methods\r\n\r\n"
+}
+
+priv const ALL_METHODS: str = "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS"
+
+test "OPTIONS * is answered with the methods of all routes" {
+    let star = "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n"
+    let next = "GET /n HTTP/1.1\r\nHost: x\r\n\r\n"
+    assert echoed("$star$next") == "${options_reply(ALL_METHODS)}${ok_reply("/n?||")}"
+    assert echoed("\r\n$star") == options_reply(ALL_METHODS)
+    same_however_cut("$star$next")
+    let routes = Routes.new()
+    routes.post("/a/{x}", 1)
+    routes.get("/b", 2)
+    let got = answer(routes, star) { _, mut res => res.text("no") }
+    std.test.assert_eq_str("two routes", got.to_str() ?? NEVER, options_reply("GET, HEAD, POST, OPTIONS"))
+    let none = answer(Routes.new(), star) { _, mut res => res.text("no") }
+    std.test.assert_eq_str("no route", none.to_str() ?? NEVER, options_reply("OPTIONS"))
+    let closing = echoed("OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n$next")
+    std.test.assert_eq_str("close", closing, options_reply(ALL_METHODS, "Connection: close\r\n"))
+    // A body is not waited for.
+    let body = echoed("OPTIONS * HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n")
+    std.test.assert_eq_str("body", body, options_reply(ALL_METHODS, "Connection: close\r\n"))
+    assert refused_with(echoed("OPTIONS * HTTP/1.1\r\n\r\n$next"), 400)
+    assert refused_with(echoed("OPTIONS *x HTTP/1.1\r\nHost: x\r\n\r\n"), 400)
+    assert refused_with(echoed("OPTIONS * HTTP/1.1\r\nHost: x\r\nContent-Length: x\r\n\r\n"), 400)
+    assert refused_with(echoed("OPTIONS * HTTP/1.1\r\nHost: x\r\nX: ${std.text.repeat("a", 20_000)}"), 431)
+}
+
+/// A whole reply with the header lines `headers` after `Date`.
+priv fn reply_of(status: str, headers: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nDate: $DAY_ZERO\r\n$headers\r\n$body"
+}
+
+/// The reply to `GET /` from `handle`.
+priv fn got(handle: (Req, mut Res) -> ()) -> str {
+    answer(any_route(), "GET / HTTP/1.1\r\nHost: x\r\n\r\n") { req, mut res => handle(req, mut res) }.to_str() ?? NEVER
+}
+
+test "a Content-Type set with header replaces that of any reply, once" {
+    let csv = "Content-Type: text/csv\r\n"
+    let typed = "${csv}Content-Length: 2\r\n"
+    for (kind, text) in [
+        ("text", got() { _, mut res => res.header("Content-Type", "text/csv"); res.text("ab") }),
+        ("html", got() { _, mut res => res.header("content-type", "text/csv"); res.html("ab") }),
+        ("json", got() { _, mut res => res.header("CONTENT-TYPE", "text/csv"); res.json("ab") }),
+        ("bytes", got() { _, mut res => res.header("Content-Type", "x"); res.header("Content-Type", "text/csv"); res.bytes("ab") }),
+        ("send 200", got() { _, mut res => res.header("Content-Type", "text/csv"); res.send(200, "text/plain", "ab") }),
+    ] {
+        std.test.assert_eq_str(kind, text, reply_of("200 OK", typed, "ab"))
+    }
+    let other = got() { _, mut res => res.header("Content-Type", "text/csv"); res.send(201, "text/x", "ab") }
+    std.test.assert_eq_str("201", other, reply_of("201 Created", typed, "ab"))
+    let empty = got() { _, mut res => res.header("Content-Type", "text/csv"); res.status(404) }
+    std.test.assert_eq_str("status", empty, reply_of("404 Not Found", "${csv}Content-Length: 0\r\n", ""))
+    let long = "Content-Length:          2\r\n"
+    let written = got() { _, mut res =>
+        res.header("Content-Type", "text/csv")
+        res.write(200, "text/plain") { mut out => out.push_str("ab") }
+    }
+    std.test.assert_eq_str("write", written, reply_of("200 OK", "$csv$long", "ab"))
+    let json = got() { _, mut res => res.header("Content-Type", "text/csv"); res.json_of(200, "") }
+    std.test.assert_eq_str("json_of", json, reply_of("200 OK", "$csv$long", "\"\""))
+    // A handler that sets it and writes nothing gets a plain 500, and the next reply its own type.
+    let two = answer(any_route(), "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n") { req, mut res =>
+        if std.bytes.eq(req.path(), "/a") { res.header("Content-Type", "text/csv") } else { res.text("ab") }
+    }
+    let failed = reply_of("500 Internal Server Error", "Content-Length: 0\r\n", "")
+    std.test.assert_eq_str("500", two.to_str() ?? NEVER, "$failed${ok_reply("ab")}")
+    let twice = got() { _, mut res => res.header("Content-Type", "text/csv"); res.text("ab"); res.text("cd") }
+    std.test.assert_eq_str("twice", twice, reply_of("200 OK", typed, "ab"))
+    let blank = got() { _, mut res => res.header("Content-Type", ""); res.text("ab") }
+    std.test.assert_eq_str("empty", blank, ok_reply("ab"))
+}
+
+test "Date is the writer's, and Connection: close closes with one line" {
+    let dated = got() { _, mut res => res.header("date", "never"); res.header("X-Date", "1"); res.text("") }
+    std.test.assert_eq_str("date", dated, reply_of("200 OK", "Content-Type: text/plain\r\nContent-Length: 0\r\nX-Date: 1\r\n", ""))
+    let two = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n"
+    for value in ["close", "Close", "keep-alive, close"] {
+        let closing = answer(any_route(), two) { _, mut res => res.header("connection", value); res.text("ab") }
+        let want = reply_of("200 OK", "Content-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n", "ab")
+        std.test.assert_eq_str(value, closing.to_str() ?? NEVER, want)
+    }
+    let kept = got() { _, mut res => res.header("Connection", "keep-alive"); res.text("") }
+    std.test.assert_eq_str("kept", kept, reply_of("200 OK", "Content-Type: text/plain\r\nContent-Length: 0\r\nConnection: keep-alive\r\n", ""))
+}
+
+test "redirect sends Location, on one line, and the new reasons are named" {
+    let moved = got() { _, mut res => res.redirect(303, "/x?y=1\r\nSet-Cookie: a") }
+    std.test.assert_eq_str("303", moved, reply_of("303 See Other", "Content-Length: 0\r\nLocation: /x?y=1  Set-Cookie: a\r\n", ""))
+    let reasons: Vec<(u16, str)> = [
+        (205, "Reset Content"), (206, "Partial Content"), (410, "Gone"), (412, "Precondition Failed"),
+        (416, "Range Not Satisfiable"), (428, "Precondition Required"), (451, "Unavailable For Legal Reasons"),
+        (504, "Gateway Timeout"),
+    ]
+    for (code, reason) in reasons {
+        let text = got() { _, mut res => res.status(code) }
+        std.test.assert_eq_str(reason, text, reply_of("$code $reason", "Content-Length: 0\r\n", ""))
+    }
+}
+
+test "answer runs a handler without a socket, as its documentation says" {
+    let routes = Routes.new()
+    routes.get("/users/{id}", 7)
+    let reply = answer(routes, "GET /users/7 HTTP/1.1\r\nHost: x\r\n\r\n") { req, mut res => res.text(req.param(0)) }
+    assert (reply.to_str() ?? "").ends_with("\r\n\r\n7")
+    // A body that is not whole gets nothing, and more replies than one turn queues all come.
+    assert echoed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nab") == ""
+    let wire = std.text.repeat("GET /big HTTP/1.1\r\nHost: x\r\n\r\n", 5)
+    let big = answer(any_route(), wire) { _, mut res => res.text(std.text.repeat("x", 100_000)) }
+    assert big.len() == 5 * ok_reply(std.text.repeat("x", 100_000)).len()
+}

@@ -37,3 +37,69 @@ test "Accept-Encoding takes a coding as a whole token, in any case, without a q 
     assert accepts("br;q=0, GZip", "gzip")
     assert !accepts("x-gzip", "gzip")
 }
+
+test "a Range is one of a-b, a- and -n, cut to the file, else the whole" {
+    let cut: Vec<(str, u64, u64)> = [
+        ("bytes=0-0", 0, 1), ("bytes=2-4", 2, 5), ("Bytes=2-", 2, 10), ("bytes=-3", 7, 10), ("bytes=-30", 0, 10),
+        ("bytes=9-99", 9, 10), ("bytes=0-99999999999999999999999", 0, 10),
+    ]
+    for (given, from, end) in cut {
+        let .Bytes { from: a, end: b } = parse_range(given, 10) else { std.test.assert_msg(false, given); continue }
+        std.test.assert_eq(given, a == from && b == end, true)
+    }
+    for given in [
+        "", "bytes", "bytes=", "bytes=-", "bytes=a-b", "bytes=1-a", "bytes=2-1", "bytes=0-1,3-4", "bytes=0-,5-",
+        "bytes= 0-1", "bytes=+1-2", "items=0-1", "bytes=1", "bytes=--1",
+    ] {
+        std.test.assert_eq(given, parse_range(given, 10) is .Whole, true)
+    }
+    let outside: Vec<(str, u64)> = [("bytes=10-", 10), ("bytes=10-11", 10), ("bytes=-0", 10), ("bytes=0-", 0), ("bytes=99999999999999999999-", 10)]
+    for (given, len) in outside {
+        std.test.assert_eq(given, parse_range(given, len) is .Outside, true)
+    }
+    assert parse_range("bytes=-5", 0) is .Whole
+}
+
+/// The reply of `Res.file` for a table of one file, `d.txt`, with ten bytes in memory.
+priv fn filed(method: str, headers: str, typed: str = "") -> str {
+    let file = row("d.txt")
+    file.etag = "\"10-1\""
+    file.lines = head_lines("text/plain", 10, file.etag)
+    file.lines.push_str("Accept-Ranges: bytes\r\n")
+    file.len = 10
+    file.body.push_str("0123456789")
+    let wire = "$method / HTTP/1.1\r\nHost: x\r\n$headers\r\n"
+    let buf = padded(wire)
+    let res = res_new(false)
+    res.files.push(move file)
+    let _ = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { req, mut out =>
+        if !typed.is_empty() { out.header("Content-Type", typed) }
+        out.file(req, "d.txt")
+    }
+    replies(res)
+}
+
+test "Res.file answers a Range with 206 or 416, and If-Range with another tag with the whole" {
+    let date = "Date: $DAY_ZERO\r\n"
+    let tag = "ETag: \"10-1\"\r\nAccept-Ranges: bytes\r\n"
+    let whole = "HTTP/1.1 200 OK\r\n${date}Content-Type: text/plain\r\nContent-Length: 10\r\n$tag\r\n0123456789"
+    let part = "HTTP/1.1 206 Partial Content\r\n${date}Content-Type: text/plain\r\nContent-Length: 3\r\nContent-Range: bytes 2-4/10\r\n$tag\r\n234"
+    std.test.assert_eq_str("none", filed("GET", ""), whole)
+    std.test.assert_eq_str("part", filed("GET", "Range: bytes=2-4\r\n"), part)
+    std.test.assert_eq_str("same tag", filed("GET", "If-Range: \"10-1\"\r\nRange: bytes=2-4\r\n"), part)
+    for other in ["\"10-2\"", "W/\"10-1\"", "Thu, 01 Jan 1970 00:00:00 GMT"] {
+        std.test.assert_eq_str(other, filed("GET", "Range: bytes=2-4\r\nIf-Range: $other\r\n"), whole)
+    }
+    std.test.assert_eq_str("several", filed("GET", "Range: bytes=0-1, 4-5\r\n"), whole)
+    let outside = "HTTP/1.1 416 Range Not Satisfiable\r\n${date}Content-Length: 0\r\nContent-Range: bytes */10\r\n\r\n"
+    std.test.assert_eq_str("outside", filed("GET", "Range: bytes=10-\r\n"), outside)
+    std.test.assert_eq_str("head", filed("HEAD", "Range: bytes=2-4\r\n"), whole[0..whole.len() - 10])
+    std.test.assert_eq_str("post", filed("POST", "Range: bytes=2-4\r\n"), whole)
+    assert filed("GET", "Range: bytes=2-4\r\nIf-None-Match: *\r\n").starts_with("HTTP/1.1 304 ")
+    let typed = "HTTP/1.1 200 OK\r\n${date}Content-Type: a/b\r\nContent-Length: 10\r\n$tag\r\n0123456789"
+    std.test.assert_eq_str("typed", filed("GET", "", "a/b"), typed)
+    let both = "HTTP/1.1 206 Partial Content\r\n${date}Content-Type: a/b\r\nContent-Length: 1\r\nContent-Range: bytes 9-9/10\r\n$tag\r\n9"
+    std.test.assert_eq_str("typed part", filed("GET", "Range: bytes=-1\r\n", "a/b"), both)
+    let closing = filed("GET", "Connection: close\r\nRange: bytes=2-4\r\n")
+    assert closing.contains("\r\nConnection: close\r\n") && closing.ends_with("\r\n\r\n234")
+}

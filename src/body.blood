@@ -5,7 +5,7 @@ namespace blud
 /// `kind` comes from its template. Returns where the blank ends (0 if the status has no body) and
 /// where the body starts.
 priv fn open_body(mut r: Res, code: u16, kind: Option<Kind>, content_type: str) -> (u64, u64) {
-    if code == 200 && kind is .Some(k) {
+    if code == 200 && kind is .Some(k) && r.content_type.is_empty() {
         push_template(mut r, k)
     } else {
         let status = final_status(code)
@@ -58,8 +58,8 @@ priv fn write_broken(mut r: Res) {
 /// `body` must only append: if it comes back without the head, shorter or rewritten, the answer is
 /// 500 and a close.
 pub fn Res.write(mut r: Res, code: u16, content_type: str, body: (mut std.bytes.Bytes) -> ()) {
-    if r.done { return }
-    r.done = true
+    if r.state == WRITTEN { return }
+    r.state = WRITTEN
     let (field, start) = open_body(mut r, code, template_of(content_type), content_type)
     body(mut r.out)
     if !head_intact(r.out.view_of(), start) {
@@ -71,8 +71,8 @@ pub fn Res.write(mut r: Res, code: u16, content_type: str, body: (mut std.bytes.
 
 /// Replies `code` with `value` as JSON, written straight into the reply buffer.
 pub fn Res.json_of<T: std.Json>(mut r: Res, code: u16, value: T) {
-    if r.done { return }
-    r.done = true
+    if r.state == WRITTEN { return }
+    r.state = WRITTEN
     let (field, start) = open_body(mut r, code, .Some(.Json), "application/json")
     let room = r.room
     let need: u64 = 0
