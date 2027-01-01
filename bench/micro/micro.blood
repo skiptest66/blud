@@ -61,6 +61,7 @@ pub fn main() -> u8 {
         let best = samples[0] * 10 / each
         let median = samples[SAMPLES / 2] * 10 / each
         std.sys.Stdio.write_out("min=$best median=$median batch_bytes=$to last_used_plus_replies=$sent\n") ?? ()
+        res_close(move res)
         0
     }
 }

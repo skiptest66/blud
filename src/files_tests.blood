@@ -76,7 +76,7 @@ priv fn filed(method: str, headers: str, typed: str = "") -> str {
         if !typed.is_empty() { out.header("Content-Type", typed) }
         out.file(req, "d.txt")
     }
-    replies(res)
+    last_replies(move res)
 }
 
 test "Res.file answers a Range with 206 or 416, and If-Range with another tag with the whole" {

@@ -1,0 +1,44 @@
+/// How often Blud has answered a request itself, by status: one table for the whole server, which only
+/// those rare branches write.
+namespace blud
+
+/// One slot per status below this.
+priv const STATUSES: u64 = 600
+
+/// The counts of a whole server, from `Worker.stats`. A handler borrows it; `close` it after `run`.
+pub linear struct Stats {
+    priv counts: std.sync.Shared<Vec<std.sync.Atomic<u64>>>
+}
+
+priv fn stats_new() -> Stats {
+    Stats { counts: std.sync.Shared.new<Vec<std.sync.Atomic<u64>>>(std.Vec.zeroed_atomic_u64(STATUSES)) }
+}
+
+/// Another reference to the same counts.
+priv fn stats_share(s: Stats) -> Stats {
+    Stats { counts: s.counts.share() }
+}
+
+/// Adds one refusal with `code` to `s`, if there is a table. `blud.answer` has none.
+@cold
+priv fn stats_count(s: Option<Stats>, code: u16) {
+    if s.view_of() is .Some(table) {
+        std.sync.Shared.with<Vec<std.sync.Atomic<u64>>, ()>(table.counts) { v =>
+            if code.to_u64() < v.len() { let _ = v[code.to_u64()].fetch_add(1, .Relaxed) }
+        }
+    }
+}
+
+/// The replies with status `code` that Blud wrote itself, in place of a handler, since the server
+/// started. 0 for a code that it never uses.
+pub fn Stats.refused(s: Stats, code: u16) -> u64 {
+    std.sync.Shared.with<Vec<std.sync.Atomic<u64>>, u64>(s.counts) { v =>
+        if code.to_u64() < v.len() { v[code.to_u64()].load(.Relaxed) } else { 0 }
+    }
+}
+
+/// Lets go of the counts.
+pub fn Stats.close(move s: Stats) {
+    let Stats { counts } = move s
+    std.sync.Shared.release<Vec<std.sync.Atomic<u64>>>(move counts)
+}

@@ -22,8 +22,8 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
 | 9 A cheaper hand-over to helpers | done, measured and reviewed, findings fixed |
-| 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | 10a and 10b merged and checked, not reviewed; 10c open |
-| 11 Many connections | specified; drafts in `bench/draft/`, to be removed when done |
+| 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | merged and checked; 10a and 10b reviewed, 10c not |
+| 11 Many connections | written, being measured; on branch `claude/friendly-galileo-a1e98v` |
 | 12 to 17 | outlined in PLAN.md |
 
 ## Done
@@ -45,11 +45,28 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. Phase 10: the review of 10a and 10b, and 10c. The header loop is settled (bench/RESULTS.md, phase 10).
+2. Phase 10: review of 10c, and whether CI ran `check_ipv6`.
 3. Phase 11. New connections wait 17 to 61 ms beside 256 busy ones on the ring (short probes), which may also explain the
    p99 at 256 connections.
 
 Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
+
+## Phase 10 acceptance
+
+`bench/check.sh` passes: 62 tests, and seven accept modes on the ring and on `epoll`. What it costs: bench/RESULTS.md. The
+review of 10a and 10b found one thing to fix: a worker, or all helpers, that ended with `Ok` stopped the server with success.
+Now `serve` fails. Old and new answered 8000 fuzzed inputs alike, except for 31; those looked at had no single `Host`.
+
+Not run: `addr6` on a kernel with IPv6, because this machine boots with `ipv6.disable=1`. A stand-in showed the request,
+`[::]` with `IPV6_V6ONLY` 0. `check_ipv6` in `bench/accept/limits.py` skips here.
+
+10c takes 7 instructions more per turn of 2369 (callgrind, `GET /` at depth 1 on `epoll`), register spills in `pump_once`,
+over the 5 of the stop rule. Accepted: 0.3%, and phase 11 changes the loop around it.
+
+Deviations: a colon check on every header line is not in (17% more instructions with browser headers). `TAIL_KEEP` is 32 KiB
+and not 16, which cost 1000 instructions per split request. `Res` and `Stats` are `linear`, so an application closes the
+`Stats` that it asked for. 416, 501 and 505 are counted too. Whether an abandoned request's client is still there is not
+looked up.
 
 ## Phase 9 acceptance
 
@@ -71,7 +88,8 @@ fix: `bench/check.sh` passes in 40 s, ten ways to stop or fail a helper behave a
 and 4.9 million requests in bursts had no wrong or missing reply.
 
 `/allocs` rose by 1 over 20000 `/pass` in one run of `bench/check.sh`, not in 56 more runs of that mode, half of them with
-v0.2.0. The check now allows 64, like the one for `/`. The cause is still not looked up.
+v0.2.0. The check now allows 64, like the one for `/`. The cause: queues in std and
+the pool grow to the most things in flight at once, then stop (audit before phase 10).
 
 Not in PLAN.md, or different from it:
 - PLAN.md named two things to screen. Signalling the eventfd once was not retried alone (phase 5 review: nothing).

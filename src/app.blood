@@ -9,6 +9,8 @@ pub layer Io = { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.S
 pub struct Options {
     /// IPv4 address, `127.0.0.1` by default.
     pub addr: u32 = 2130706433
+    /// IPv6 address. If set, `addr` is not used, and `Ipv6Addr.UNSPECIFIED` takes IPv4 too.
+    pub addr6: Option<std.sys.Ipv6Addr> = .None
     pub port: u16 = 8080
     pub workers: u64 = 1
     /// Per worker.
@@ -29,7 +31,7 @@ pub struct Options {
     /// no limit.
     pub queue_secs: u64 = 10
     /// The bytes of unfinished request bodies that one worker keeps. A request that goes over it is
-    /// answered 503. 0 is no limit.
+    /// answered 503, also a single body that is larger and that `max_body` allows. 0 is no limit.
     pub max_buffered: u64 = 268_435_456
 }
 
@@ -45,6 +47,7 @@ pub linear struct Worker {
     priv opened: std.sync.Shared<Opened>
     /// What it waits with if io_uring is blocked.
     priv poller: Option<std.sys.Poller>
+    priv stats: Stats
 }
 
 /// This worker's number, from 0.
@@ -52,6 +55,13 @@ pub fn Worker.id(w: Worker) -> u64 { w.id }
 
 /// Whether io_uring is blocked here, so that the worker runs on `epoll` and takes more CPU per request.
 pub fn Worker.on_epoll(w: Worker) -> bool { w.poller is .Some(_) }
+
+/// The refusals of the whole server. A handler answered by a worker borrows it for its own metrics:
+///
+///     let stats = w.stats()
+///     let ended = w.run() { req, mut res => res.text("${stats.refused(404)}") }
+///     stats.close()
+pub fn Worker.stats(w: Worker) -> Stats { stats_share(w.stats) }
 
 /// Serves on the calling thread. Returns when `serve` has told the worker to stop, or the ring,
 /// or `epoll`, fails.
@@ -63,7 +73,8 @@ pub fn Worker.run(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), st
 
 /// For a worker function that cannot start.
 pub fn Worker.close(move w: Worker) needs { std.sys.Net, std.sys.Poll } {
-    let Worker { listener, helpers, port, opened, poller, .. } = move w
+    let Worker { listener, helpers, port, opened, poller, stats, .. } = move w
+    stats.close()
     if move poller is .Some(p) {
         let poll = move p
         let _ = (try std.sys.Poll.close(mut poll)).is_ok()
@@ -80,11 +91,16 @@ priv fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
 
 /// One `SO_REUSEPORT` listener per worker, all bound before any thread starts.
 priv fn bind_all(options: Options, workers: u64) -> Vec<std.os.Fd> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(options.addr), options.port)
-    port_free(addr)?
+    let addr = match options.addr6 {
+        .Some(ip) => std.sys.SocketAddr.v6(ip, options.port)
+        .None => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(options.addr), options.port)
+    }
+    // `addr6` takes IPv4 too where its address allows it, as `::` does.
+    let v6_only: Option<bool> = if options.addr6 is .Some(_) { .Some(false) } else { .None }
+    port_free(addr, v6_only)?
     let listeners: Vec<std.os.Fd> = []
     for _ in 0..workers {
-        match (try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: workers > 1, backlog: 4096 })) {
+        match (try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: workers > 1, backlog: 4096, v6_only })) {
             .Ok(fd) => listeners.push(move fd)
             .Err(e) => {
                 close_listeners(move listeners)
@@ -147,7 +163,8 @@ priv fn tell(ports: Vec<std.sync.Shared<Port>>, order: u32) {
 }
 
 /// Waits until every worker has ended, or has been told to end at once. A server that has lost a
-/// worker, or every helper, stops as after a signal: `serve` then returns the error.
+/// worker, or every helper, stops as after a signal. True if it ended that way, or if all workers
+/// ended with no stop asked for: `serve` then returns an error.
 priv fn attend(
     signals: std.sys.SignalWatcher,
     stop_secs: u64,
@@ -156,8 +173,9 @@ priv fn attend(
     helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
     jobs: std.sync.Channel<Job>,
     failed: bool,
-) needs { std.sys.Signals } {
+) -> bool needs { std.sys.Signals } {
     let until: Option<u64> = .None
+    let early = false
     let idle: u64 = 5_000_000
     while !all_ended(threads) {
         // No worker can wake this thread, so it looks: often at the start, after a failed start and
@@ -169,16 +187,18 @@ priv fn attend(
         let over = match until { .Some(t) => std.perf.now_ns() >= t, .None => false }
         if second || over {
             tell(ports, HALT)
-            return
+            return early
         }
         // After a failed start everything has been told to halt already.
         let lost = until is .None && !failed && (any_ended(threads) || (!helpers.is_empty() && all_ended(helpers)))
+        if lost { early = true }
         if got is .Some(_) || lost {
             tell(ports, DRAIN)
             until = .Some(std.perf.now_ns() + std.num.min(stop_secs, 1_000_000_000) * 1_000_000_000)
         }
         if all_ended(helpers) { drop_jobs(jobs) }
     }
+    early || (until is .None && !failed)
 }
 
 /// Starts `count` helper threads, up to the first that cannot start.
@@ -190,6 +210,7 @@ priv fn start_helpers(
     routes: Routes,
     files: Vec<File>,
     queue_secs: u64,
+    stats: Stats,
     helper: (move Helper) -> Result<(), std.sys.IoError>,
     mut helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
     mut failure: Option<std.sys.IoError>,
@@ -200,7 +221,7 @@ priv fn start_helpers(
             for _ in 0..count {
                 if failure is .Some(_) { break }
                 let from = FromWorkers { jobs: receiver.share(), calls: called.share(), next: call.share() }
-                let args = Helper { from: move from, routes: routes.clone(), files: files.clone(), queue_secs }
+                let args = Helper { from: move from, routes: routes.clone(), files: files.clone(), queue_secs, stats: stats_share(stats) }
                 match std.sys.Thread.spawn(move args, helper) {
                     .Ok(t) => helpers.push(move t)
                     .Err(e) => {
@@ -247,6 +268,7 @@ priv fn start_workers(
     jobs_cap: u64,
     worker: (move Worker) -> Result<(), std.sys.IoError>,
     site: Site,
+    stats: Stats,
     mut ports: Vec<std.sync.Shared<Port>>,
     mut threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
     mut failure: Option<std.sys.IoError>,
@@ -266,7 +288,7 @@ priv fn start_workers(
             .Ok((poller, wake)) => {
                 let port = port_new(move wake, jobs_cap)
                 ports.push(port.share())
-                let args = Worker { id, listener: move listener, options, routes: routes.clone(), helpers: ToHelpers { jobs: sink.share(), calls: call.share() }, port: move port, files: site.files.clone(), opened: site.opened.share(), poller: move poller }
+                let args = Worker { id, listener: move listener, options, routes: routes.clone(), helpers: ToHelpers { jobs: sink.share(), calls: call.share() }, port: move port, files: site.files.clone(), opened: site.opened.share(), poller: move poller, stats: stats_share(stats) }
                 // `worker` itself is the entry: a thread entry captures nothing, callbacks included.
                 match std.sys.Thread.spawn(move args, worker) {
                     .Ok(t) => threads.push(move t)
@@ -320,14 +342,16 @@ pub fn serve_with(
     let threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>> = []
     let helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>> = []
     let failure: Option<std.sys.IoError> = .None
-    start_helpers(options.helpers, jobs, calls, call, routes, site.files, options.queue_secs, helper, mut helpers, mut failure)
+    let stats = stats_new()
+    start_helpers(options.helpers, jobs, calls, call, routes, site.files, options.queue_secs, stats, helper, mut helpers, mut failure)
     let out = queue.saturating_add(options.helpers)
-    start_workers(options, routes, mut listeners, sink, call, out, worker, site, mut ports, mut threads, mut failure)
+    start_workers(options, routes, mut listeners, sink, call, out, worker, site, stats, mut ports, mut threads, mut failure)
+    stats.close()
     close_listeners(move listeners)
     to_release(ToHelpers { jobs: move sink, calls: move call })
     // A server that could not start whole does not start at all.
     if failure is .Some(_) { tell(ports, HALT) }
-    attend(signals, options.stop_secs, ports, threads, helpers, jobs, failure is .Some(_))
+    let early = attend(signals, options.stop_secs, ports, threads, helpers, jobs, failure is .Some(_))
     // From here a further signal ends the process.
     match (try std.sys.Signals.close(move signals)) {
         .Err(e) => if failure is .None { failure = .Some(e) }
@@ -337,6 +361,8 @@ pub fn serve_with(
     join_all(move threads, mut failure)
     drop_jobs(jobs)
     join_all(move helpers, mut failure)
+    // A thread that gave no error of its own still did not do what it was started for.
+    if early && failure is .None { failure = .Some(std.sys.io_of(std.os.EIO, "a worker, or every helper, ended early")) }
     std.sync.Channel.release<bool>(move calls)
     jobs.close_drain() { move job =>
         let Job { slot, req, out, port, .. } = move job
@@ -349,7 +375,8 @@ pub fn serve_with(
 
 /// Runs `worker` on `options.workers` threads, each with its own listener and ring, or `epoll` where
 /// io_uring is blocked. Returns after SIGTERM or SIGINT, once the workers have drained. A worker that
-/// ends before that stops the others in the same way. There are no helpers: `Res.later` does nothing.
+/// ends before that stops the others in the same way, and then this is an error. There are no helpers:
+/// `Res.later` does nothing.
 pub fn serve(options: Options, routes: Routes, worker: (move Worker) -> Result<(), std.sys.IoError>)
     needs { Io, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError }
 {

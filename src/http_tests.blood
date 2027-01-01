@@ -47,6 +47,7 @@ test "one CR LF before a request line is skipped" {
     let alone = padded("\r\n")
     let (kept, ended, rest) = answer_all(any_route(), alone.view_of(), 2, 100, mut res) { req, mut out => echo(req, mut out) }
     assert kept == 0 && !ended && !rest
+    res_close(move res)
 }
 
 test "an absolute-form target gives its path and query" {
@@ -153,8 +154,10 @@ test "Date is the writer's, and Connection: close closes with one line" {
         let want = reply_of("200 OK", "Content-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n", "ab")
         std.test.assert_eq_str(value, closing.to_str() ?? NEVER, want)
     }
-    let kept = got() { _, mut res => res.header("Connection", "keep-alive"); res.text("") }
-    std.test.assert_eq_str("kept", kept, reply_of("200 OK", "Content-Type: text/plain\r\nContent-Length: 0\r\nConnection: keep-alive\r\n", ""))
+    let alive = got() { _, mut res => res.header("Connection", "Keep-Alive"); res.text("") }
+    std.test.assert_eq_str("keep-alive", alive, reply_of("200 OK", "Content-Type: text/plain\r\nContent-Length: 0\r\n", ""))
+    let kept = got() { _, mut res => res.header("Connection", "upgrade"); res.text("") }
+    std.test.assert_eq_str("kept", kept, reply_of("200 OK", "Content-Type: text/plain\r\nContent-Length: 0\r\nConnection: upgrade\r\n", ""))
 }
 
 test "redirect sends Location, on one line, and the new reasons are named" {

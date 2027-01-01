@@ -7,8 +7,8 @@ namespace blud
 /// there, and closed again. Two servers that start at the same instant can still both get through.
 /// A server that was just killed holds its port some hundred milliseconds longer on the ring, so a
 /// taken port is tried for a second.
-priv fn port_free(addr: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let options = std.sys.ListenOptions { backlog: 1 }
+priv fn port_free(addr: std.sys.SocketAddr, v6_only: Option<bool>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let options = std.sys.ListenOptions { backlog: 1, v6_only }
     for _ in 0..40 {
         match (try std.sys.Net.listen(addr, options)) {
             .Ok(fd) => {

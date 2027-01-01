@@ -47,7 +47,7 @@ priv linear struct Loop {
 priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
     needs { Io }
 {
-    let Worker { listener, options, routes, helpers, port, files, opened, poller, .. } = move w
+    let Worker { listener, options, routes, helpers, port, files, opened, poller, stats, .. } = move w
     let ring: Vec<std.sys.Uring> = []
     let epoll: Vec<Epoll> = []
     if move poller is .Some(p) {
@@ -59,7 +59,7 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
             ring.push(move made)
         }
     }
-    let res = res_new(options.helpers > 0)
+    let res = res_new(options.helpers > 0, .Some(move stats))
     res.files = move files
     let lp = Loop {
         ring: move ring,
@@ -86,7 +86,8 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
 }
 
 priv fn shut_down(move w: Loop) needs { std.sys.Net, std.sys.Poll } {
-    let Loop { ring, epoll, listener, conns, helpers, port, opened, .. } = move w
+    let Loop { ring, epoll, listener, res, conns, helpers, port, opened, .. } = move w
+    res_close(move res)
     // Closing the ring first ends every operation that still names a descriptor.
     ring.drain_with { move r => std.sys.Uring.close(move r) }
     epoll.drain_with { move e => epoll_close(move e) }

@@ -466,6 +466,20 @@ a second the sweep waits for the next tick, woken by a half second `TIMEOUT`, be
 are still arriving. An expired connection is read once more before it is closed. A connection that waits for a helper is
 never idle.
 
+**Counting refusals.** One table for the whole server, an atomic per status, in a `std.sync.Shared` that every worker
+and helper holds in its `Res`. Only the branches that refuse write it, all `@cold`. `Shared` is linear, so `Res` is too,
+and so is `Stats`, which `Worker.stats` hands out: the application closes it after `run`.
+
+| Alternative | Why it loses |
+|---|---|
+| A hook that calls the application for each refusal | It would run application code, with its `needs`, in the event loop, most often under an attack. |
+| Plain counts in each worker | A handler could not read those of the others, and which worker answers `/metrics` is chance. |
+| Plain counts, added to the table once a second | `Res` would stay as it was, but a quiet worker publishes late, and the event loop needs a rule for it. |
+| A `Stats` that copies the address of the table | Only `std` may use `std.rt`'s addresses, and nothing would keep the table alive. |
+
+**IPv6.** `Options.addr6` wins over `addr` and is bound with `IPV6_V6ONLY` off, so `::` takes both families on one
+listener and one per worker stays enough. A second field, not a new type of `addr`, so that no application changes.
+
 ## 10. Failures
 
 - **A trap kills the process.** A standalone Blood binary aborts on a trap in any thread (`std/sys/thread.blood`).
@@ -478,6 +492,8 @@ never idle.
   `io_uring_enter` ends the worker, and `serve` returns the error once the others end.
 - **A helper that cannot start** leaves the rest running: what needs it gets a 503. Its error comes out of
   `serve_with` only once the workers end, so the application's function should print it.
+- **A thread that ends early**, a worker or every helper, drains the server, and `serve` returns an error even if no
+  function returned one: a supervisor restarts on failure only.
 - **No io_uring** (an old kernel, or a container: Docker's default seccomp profile blocks it, seen in CI): Blud
   runs on `epoll` (section 3). Tried with a seccomp filter that answers `EPERM` or `ENOSYS`.
 
@@ -527,6 +543,7 @@ Still **UNVERIFIED**:
 
 | Assumption | How to check | If it is wrong |
 |---|---|---|
+| `addr6` works on a kernel with IPv6 | `bench/accept PORT limits` on such a machine, such as CI's runner; it skips elsewhere | Fix `bind_all`, or drop the option |
 | Other kernels have the limit of 20 per wait too | `/tmp/blud/owner10/tw.c`, in phase 12 on GitHub's runner | Where there is no limit, the extra waits of phase 11 find nothing, and the worker stops them |
 | `pg` with a password (SCRAM) and with TLS, which need `crypto.awslc` and `tls.awslc` | When someone needs it | One connection thread behind a channel |
 | Docker's default profile blocks io_uring and allows what the fallback calls (`epoll`, `eventfd2`, `signalfd4`, `sendfile`), and a profile with the three calls gives the ring | `docker run` with `bench/app`, on a machine with a Docker daemon | The blocked call is in the message of `serve` or in `strace`; the README names it |

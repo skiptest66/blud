@@ -14,7 +14,7 @@ priv fn routed(r: Routes, method: str, path: str) -> str {
         for i in 0..8 { text.push("|${std.bytes.to_str(req.param(i)) ?? ""}") }
         out.text(text)
     }
-    replies(res)
+    last_replies(move res)
 }
 
 /// What the handler of `routed` answers for route `id` with `params`.

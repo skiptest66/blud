@@ -9,12 +9,15 @@
 /// `/pass` answers `ok` from a helper, and needs one.
 /// `POST /echo` answers the request body, and `POST /pass` the same from a helper.
 /// `/decode/{value}` answers what `param_str`, `query_param` and `cookie` give.
+/// `/stats` answers what `Worker.stats` counts for 400, 404, 405, 413, 416, 431, 501, 503 and 505.
 /// With `DIR`, `/file/*name` answers the file of that directory, `/file-later/*name` the same from a
 /// helper, which it needs, and `/copy/{kb}` that many KB from a buffer in memory.
 ///
 /// Run: `app PORT WORKERS [IDLE_SECS [HELPERS [DIR]]]`, listening on 127.0.0.1. For `bench/accept`,
 /// `BENCH_MAX_BODY`, `BENCH_QUEUE_MAX`, `BENCH_QUEUE_SECS` and `BENCH_MAX_BUFFERED` set those options, and
-/// `BENCH_END` names what gives up shortly after the start: `worker` (the second one) or `helpers`.
+/// `BENCH_END` names what gives up shortly after the start: `worker` (the second one), `only` (the first
+/// one) or `helpers`. Their threads return an error, or `Ok` with `BENCH_END_OK=1`.
+/// `BENCH_ADDR6` is the IPv6 address to listen on instead.
 namespace bench_app
 
 const ROOT: u32 = 0
@@ -32,6 +35,7 @@ const ECHO: u32 = 44
 const FILE: u32 = 45
 const COPY: u32 = 46
 const FILE_LATER: u32 = 47
+const STATS: u32 = 48
 
 /// The KB that `/copy/{kb}` can answer.
 const COPY_MAX: u64 = 256
@@ -77,6 +81,17 @@ priv fn decode_values(req: blud.Req, mut res: blud.Res, mut out: std.bytes.Bytes
     res.text(out.view_of())
 }
 
+/// `/stats`: one number for each status that Blud refuses with.
+priv fn report(stats: blud.Stats, mut res: blud.Res, mut out: std.bytes.Bytes) {
+    out.clear()
+    let codes: [u16; 9] = [400, 404, 405, 413, 416, 431, 501, 503, 505]
+    for code in codes {
+        out.push_u64(stats.refused(code))
+        out.push_byte(' ')
+    }
+    res.text(out.view_of())
+}
+
 /// `POST /json`: decodes the object and answers `ok` if it is whole.
 priv fn decode_page(req: blud.Req, mut res: blud.Res) {
     match (try req.json<table.Page>()) {
@@ -99,21 +114,36 @@ priv fn env_u64(name: str, otherwise: u64) -> u64 needs { std.sys.Env } {
     }
 }
 
-/// Whether `BENCH_END` names `what`. If so, waits until the server is up. A thread may not read the
-/// environment through `std.sys.Env`, so this reads what Linux keeps of it.
-priv fn gives_up(what: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn env_addr6() -> Option<std.sys.Ipv6Addr> needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var("BENCH_ADDR6") else { return .None }
+    (try std.sys.Ipv6Addr.parse(text)).ok()
+}
+
+/// Whether the environment has `entry`. A thread may not read it through `std.sys.Env`, so this reads
+/// what Linux keeps of it.
+priv fn environ_has(entry: str) -> bool needs { std.sys.Fs } {
     let env = std.bytes.Bytes.new()
     if (try std.sys.Fs.read_into("/proc/self/environ", mut env)).is_err() { return false }
-    let entry: [u8] = "BENCH_END=$what"
-    let named = std.bytes.find(env.view_of(), 0, env.len(), entry) < env.len()
+    let bytes: [u8] = entry
+    std.bytes.find(env.view_of(), 0, env.len(), bytes) < env.len()
+}
+
+/// Whether `BENCH_END` names `what`. If so, waits until the server is up.
+priv fn gives_up(what: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let named = environ_has("BENCH_END=$what")
     if named { std.sys.Clock.sleep(std.time.millis(300)) }
     named
+}
+
+/// What a thread that gives up returns.
+priv fn given_up(what: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    if environ_has("BENCH_END_OK=1") { .Ok(()) } else { .Err(std.sys.io_of(std.os.EIO, what)) }
 }
 
 priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError> needs { std.sys.Clock, std.sys.Fs } {
     if gives_up("helpers") {
         h.close()
-        return .Err(std.sys.io_of(std.os.EIO, "helper"))
+        return given_up("helper")
     }
     h.run() { req, mut res =>
         match req.route() {
@@ -130,15 +160,16 @@ priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
     needs { blud.Io }
 {
     let id = w.id()
-    if id == 1 && gives_up("worker") {
+    if (id == 1 && gives_up("worker")) || (id == 0 && gives_up("only")) {
         w.close()
-        return .Err(std.sys.io_of(std.os.EIO, "worker"))
+        return given_up("worker")
     }
     let out = std.bytes.Bytes.with_capacity(256)
     let kept = std.bytes.Bytes.new()
     kept.resize(COPY_MAX * 1024, 'x')
     if w.id() == 0 && w.on_epoll() { std.sys.Stdio.eprintln("app: io_uring is blocked here, so it runs on epoll and takes more CPU") }
-    w.run() { req, mut res =>
+    let stats = w.stats()
+    let ended = w.run() { req, mut res =>
         match req.route() {
             ROOT => {
                 if req.method() == blud.Method.Post && std.bytes.eq(req.query(), "echo") {
@@ -181,6 +212,7 @@ priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
             }
             DECODE => decode_values(req, mut res, mut out)
             SLOW_LATER | PASS | FILE_LATER => res.later()
+            STATS => report(stats, mut res, mut out)
             _ => {
                 out.clear()
                 describe(mut out, req)
@@ -188,6 +220,8 @@ priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
             }
         }
     }
+    stats.close()
+    ended
 }
 
 pub fn main() -> u8 {
@@ -212,6 +246,7 @@ pub fn main() -> u8 {
         routes.post("/pass", PASS)
         routes.post("/echo", ECHO)
         routes.get("/decode/{value}", DECODE)
+        routes.get("/stats", STATS)
         if args.len() == 5 {
             routes.files(args[4])
             routes.get("/file/*name", FILE)
@@ -221,6 +256,7 @@ pub fn main() -> u8 {
         try {
             let options = blud.Options {
                 port, workers, idle_secs: idle, helpers,
+                addr6: env_addr6(),
                 max_body: env_u64("BENCH_MAX_BODY", 1_048_576),
                 queue_max: env_u64("BENCH_QUEUE_MAX", 1_024),
                 queue_secs: env_u64("BENCH_QUEUE_SECS", 10),

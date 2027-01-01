@@ -15,7 +15,11 @@
 - `idle_secs` is 75 by default (was 60, as in many load balancers), and idle time no longer follows the wall clock.
 - New options `queue_max`, `queue_secs` and `max_buffered`.
 - A second server on the same port fails to start, also with several workers. A restart right after `kill -9` works.
-- A server that loses a worker, or all its helpers, drains and returns the error.
+- A server that loses a worker, or all its helpers, drains and returns an error, also when their functions returned `Ok`.
+- New: `Worker.stats` counts the replies that Blud refused requests with, by status, over the whole server.
+- New option `addr6` listens on an IPv6 address, and with `::` on IPv4 too. Not yet run on a machine with IPv6.
+- `res.header("Connection", "keep-alive")` is ignored: it left a closing reply with two `Connection` lines.
+- `blud.Res` is now `linear`. Handlers borrow it as before, and no application changes.
 - `serve` warns when `ulimit -n` is too low for `max_conns`. For that `blud.Io` holds `std.sys.Stdio` too: code that builds
   its own `provide` for `serve` needs a layer for it, which `std.sys.Host` has.
 

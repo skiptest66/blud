@@ -195,19 +195,21 @@ pub linear struct Helper {
     priv routes: Routes
     priv files: Vec<File>
     priv queue_secs: u64
+    priv stats: Stats
 }
 
 /// For a request that waited longer than `queue_secs`. Its client has likely left, and working off
 /// such requests would keep the queue full for those behind.
 priv fn overdue(req: Req, mut res: Res) {
+    stats_count(res.stats, 503)
     res.status(503)
 }
 
 /// Answers requests that were handed over with `Res.later`, on the calling thread. Returns when
 /// every worker has ended.
 pub fn Helper.run(move h: Helper, handle: (Req, mut Res) -> ()) needs { std.sys.Clock } {
-    let Helper { from, routes, files, queue_secs } = move h
-    let res = res_new(false)
+    let Helper { from, routes, files, queue_secs, stats } = move h
+    let res = res_new(false, .Some(move stats))
     res.files = move files
     let open = true
     while open && (try from.calls.recv()).is_ok() {
@@ -243,10 +245,12 @@ pub fn Helper.run(move h: Helper, handle: (Req, mut Res) -> ()) needs { std.sys.
         }
     }
     from_release(move from)
+    res_close(move res)
 }
 
 /// For a helper function that cannot start.
 pub fn Helper.close(move h: Helper) {
-    let Helper { from, .. } = move h
+    let Helper { from, stats, .. } = move h
     from_release(move from)
+    stats.close()
 }

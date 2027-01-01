@@ -36,6 +36,13 @@ priv fn echo(req: Req, mut res: Res) {
 /// The replies queued in `res`.
 priv fn replies(res: Res) -> str { res.out.to_str() ?? NEVER }
 
+/// `replies`, and the end of `res`.
+priv fn last_replies(move res: Res) -> str {
+    let sent = replies(res)
+    res_close(move res)
+    sent
+}
+
 /// A whole `200 text/plain` reply with `body`.
 priv fn ok_reply(body: str) -> str {
     "HTTP/1.1 200 OK\r\nDate: $DAY_ZERO\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\n\r\n$body"
@@ -85,7 +92,7 @@ priv fn serve_cut(wire: [u8], cuts: [u64], max_body: u64 = 1_048_576) -> str {
         from = to
         if !drain(mut rx, mut body, max_body, mut res) { break }
     }
-    replies(res)
+    last_replies(move res)
 }
 
 /// `serve_cut` with one byte in each read.

@@ -1,0 +1,38 @@
+/// What is counted as a refusal.
+namespace blud
+
+test "refusals are counted by status, and what a handler answers itself is not" {
+    let routes = Routes.new()
+    routes.get("/a", 1)
+    routes.get("/own", 2)
+    let stats = stats_new()
+    let res = res_new(false, .Some(stats_share(stats)))
+    let long = "GET /a HTTP/1.1\r\nHost: x\r\nX: ${std.text.repeat("y", 16_400)}\r\n\r\n"
+    let wires: [str; 9] = [
+        "GET /a HTTP/1.1\r\n\r\n",
+        "OPTIONS * HTTP/1.1\r\n\r\n",
+        "BREW /a HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /a HTTP/2.0\r\nHost: x\r\n\r\n",
+        "GET /a HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n123456789",
+        long,
+        "GET /nope HTTP/1.1\r\nHost: x\r\n\r\nDELETE /a HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /own HTTP/1.1\r\nHost: x\r\n\r\nGET /a HTTP/1.1\r\nHost: x\r\n\r\n",
+    ]
+    for wire in wires {
+        let buf = padded(wire)
+        res.out.clear()
+        let _ = answer_all(routes, buf.view_of(), wire.len(), 1, mut res) { req, mut out =>
+            if req.route() == 2 { out.status(404) }
+        }
+    }
+    let want: [(u16, u64); 9] = [(400, 2), (404, 2), (405, 1), (413, 1), (431, 1), (501, 1), (505, 1), (500, 0), (65_535, 0)]
+    for (code, n) in want { assert stats.refused(code) == n }
+    // A request that waited too long for a helper is refused by `overdue`.
+    let wire = "GET /a HTTP/1.1\r\nHost: x\r\n\r\n"
+    let buf = padded(wire)
+    let _ = answer_all(routes, buf.view_of(), wire.len(), 1, mut res, overdue)
+    assert stats.refused(503) == 1
+    res_close(move res)
+    stats.close()
+}

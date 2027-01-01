@@ -136,5 +136,6 @@ pub fn answer(routes: Routes, request: [u8], handle: (Req, mut Res) -> ()) -> st
         rx.truncate(to)
         rx.consume(used)
     }
+    res_close(move res)
     sent
 }

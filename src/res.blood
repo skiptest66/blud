@@ -19,7 +19,7 @@ priv const DATE_AT: u64 = 23
 priv const MIN_ROOM: u64 = 256
 
 /// Writes the one reply of the current request.
-pub struct Res {
+pub linear struct Res {
     /// The replies of this turn for one connection.
     priv out: std.bytes.Bytes
     /// One 200 head per `Kind`, up to `Content-Length: `.
@@ -52,6 +52,8 @@ pub struct Res {
     priv part: Part = Part {}
     /// Whether the reply with `part` ends the connection.
     priv ends: bool = false
+    /// Where refusals are counted. `answer` counts none.
+    priv stats: Option<Stats> = .None
 }
 
 priv fn content_type(kind: Kind) -> str {
@@ -71,7 +73,7 @@ priv fn head_template(kind: Kind) -> std.bytes.Bytes {
     t
 }
 
-priv fn res_new(helped: bool) -> Res {
+priv fn res_new(helped: bool, move stats: Option<Stats> = .None) -> Res {
     // In the order of `Kind`.
     let heads: Vec<std.bytes.Bytes> = []
     heads.push(head_template(.Text))
@@ -83,7 +85,12 @@ priv fn res_new(helped: bool) -> Res {
     let out = std.bytes.Bytes.with_capacity(4096)
     let extra = std.bytes.Bytes.with_capacity(256)
     let content_type = std.bytes.Bytes.with_capacity(64)
-    Res { out, heads, date, extra, content_type, helped, parked: std.bytes.Bytes.new() }
+    Res { out, heads, date, extra, content_type, helped, parked: std.bytes.Bytes.new(), stats: move stats }
+}
+
+priv fn res_close(move r: Res) {
+    let Res { stats, .. } = move r
+    if move stats is .Some(s) { s.close() }
 }
 
 /// The template whose content type is `name`.
@@ -158,6 +165,7 @@ priv fn res_finish(mut r: Res) {
 /// Answers a request that never reaches the application, and announces the close.
 @cold
 priv fn res_reject(mut r: Res, code: u16) {
+    stats_count(r.stats, code)
     r.rejected = true
     res_begin(mut r, false, true)
     r.status(code)
@@ -267,9 +275,11 @@ priv fn write_other(mut r: Res, code: u16, kind: str, body: [u8]) {
 @cold
 priv fn res_unmatched(mut r: Res, routes: Routes, leaf: u32, buf: [u8], at: u64, end: u64) {
     if leaf == 0 {
+        stats_count(r.stats, 404)
         r.status(404)
         return
     }
+    stats_count(r.stats, 405)
     r.extra.push_str("Allow: ")
     push_allowed(routes, buf, at, end, mut r.extra)
     r.extra.push_str("\r\n")

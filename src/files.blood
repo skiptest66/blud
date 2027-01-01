@@ -250,6 +250,7 @@ pub fn Res.file(mut r: Res, req: Req, name: [u8]) {
     let .Some(i) = find_file(r.files, name) else {
         r.extra.clear()
         r.content_type.clear()
+        stats_count(r.stats, 404)
         return r.status(404)
     }
     let (row, lines) = choose(r.files, i, req)
@@ -267,6 +268,7 @@ pub fn Res.file(mut r: Res, req: Req, name: [u8]) {
         r.extra.push_str("Content-Range: bytes */")
         r.extra.push_u64(len)
         r.extra.push_str("\r\n")
+        stats_count(r.stats, 416)
         return r.status(416)
     }
     r.state = WRITTEN

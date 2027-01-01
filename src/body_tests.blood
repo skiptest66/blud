@@ -68,7 +68,7 @@ test "a write closure that takes bytes away gets a 500, a close and nothing else
             out.text("ignored")
         }
         assert close
-        std.test.assert_eq_str("damage $damage", replies(res), broken)
+        std.test.assert_eq_str("damage $damage", last_replies(move res), broken)
     }
 }
 
@@ -84,7 +84,7 @@ test "json_of gives the encoded value and its length, whether values grow or shr
         want.push(whole("200 OK", "Content-Type: application/json\r\n${blank(body.len())}", body))
     }
     // All replies are queued in one buffer: none may move or cut another.
-    assert replies(res) == want
+    assert last_replies(move res) == want
 }
 
 test "json_of with another status, HEAD, 204, headers and close" {
@@ -115,4 +115,5 @@ test "values of any size come out whole, in any order" (seed: u64, mut t: std.Ta
         let body = std.json.encode(doc(items))
         assert replies(res) == whole("200 OK", "Content-Type: application/json\r\n${blank(body.len())}", body)
     }
+    res_close(move res)
 }

@@ -11,7 +11,7 @@ priv fn seen(wire: [u8], handle: (Req, mut Res) -> ()) -> str {
     let buf = padded(wire)
     let res = res_new(false)
     let _ = answer_all(routes, buf.view_of(), wire.len(), 1_000, mut res) { req, mut out => handle(req, mut out) }
-    let sent = replies(res)
+    let sent = last_replies(move res)
     sent[(sent.find("\r\n\r\n") ?? 0) + 4..sent.len()].clone()
 }
 

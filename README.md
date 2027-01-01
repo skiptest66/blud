@@ -3,11 +3,12 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: phase 8. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
-out, large replies, several workers, helper threads for handlers that wait, decoded parameters and cookies, chunked
-request bodies, `Expect: 100-continue`, a graceful stop, files from a directory and a fallback to `epoll` where
-io_uring is blocked run. Measured against `pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).** See
-[PROGRESS.md](PROGRESS.md).
+**State: before 1.0, phases 1 to 10 of [PLAN.md](PLAN.md).** Routes with path parameters, handlers that can do I/O,
+reply headers, an idle timeout, JSON in and out, large replies, several workers, helper threads for handlers that wait,
+decoded parameters and cookies, chunked request bodies, `Expect: 100-continue`, a graceful stop, files from a directory
+with ranges, limits on what clients can hold, counts of refusals and a fallback to `epoll` where io_uring is blocked
+run. IPv6 (`addr6`) is written and not yet run. [CHANGELOG.md](CHANGELOG.md) lists what came after v0.2.0. Measured
+against `pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Example
 
@@ -56,35 +57,101 @@ A pattern has literal segments, `{name}` for one non-empty segment and, as its l
 of the path. Parameters are read by number, from 0. The most specific pattern that has the
 method wins. Blud answers 404 and 405 itself, and `OPTIONS *` with 204 and `Allow`. A handler adds headers with
 `res.header(name, value)` before it replies, and `res.send(code, content_type, body)` replies with any status and type.
+A handler that blocks stops its whole worker: see "Handlers that wait".
 
 - `res.redirect(code, url)` replies with `Location: url` and an empty body.
 - `res.header`: `Content-Type` replaces the type of the reply, `Connection: close` closes after it, and `Date`,
-  `Content-Length` and `Transfer-Encoding` are ignored.
+  `Content-Length`, `Transfer-Encoding` and `Connection: keep-alive` are ignored.
 - `text` sends `text/plain` without a charset. For UTF-8 text that a browser must render, set
   `res.header("Content-Type", "text/plain; charset=utf-8")`.
 - `blud.answer(routes, request, handler)` returns the bytes a server would send, to test a handler without a socket.
   Bodies need `Content-Length`, `later` does nothing, `file` finds nothing, and `Date` is 1970.
 
-
-A handler that blocks stops its whole worker: see the next section.
-
-`Options` has `addr` (127.0.0.1), `port` (8080), `workers` (1), `helpers` (0), `max_conns` per worker (16384),
-`max_body` (1 MiB), `stop_secs` (10), and:
+`Options` has `addr` (127.0.0.1), `addr6` (none), `port` (8080), `workers` (1), `helpers` (0), `max_conns` per worker
+(16384), `max_body` (1 MiB), `stop_secs` (10), and:
 
 | Option | Default | Does |
 |---|---|---|
 | `idle_secs` | 75 | Closes a quiet connection. A request must arrive whole within it; a larger one also counts as traffic each 64 KiB. While a reply is sent it is 8 times this |
 | `queue_max` | 1024 | Requests that may wait for a helper; one more is answered 503 and closed. At least 1 |
 | `queue_secs` | 10 | A request that waited longer for a helper is answered 503 without the handler. 0 = no limit |
-| `max_buffered` | 256 MiB | Bytes of unfinished request bodies per worker; a request that goes over is answered 503 and closed. Keep it above `max_body`. 0 = no limit |
+| `max_buffered` | 256 MiB | Bytes of unfinished request bodies per worker; a request that goes over is answered 503 and closed. One body above it gets 503 even if `max_body` allows it. 0 = no limit |
 
 `serve` fails if something already listens on the port, after trying for a second. It warns on stderr when `ulimit -n`
-is too low for `max_conns`. A server that loses a worker, or all its helpers, drains and returns the error.
+is too low for `max_conns`. A server that loses a worker, or all its helpers, drains and returns an error, also when
+their functions returned `Ok`.
+
+`addr6` is an IPv6 address and wins over `addr`: `blud.Options { addr6: .Some(std.sys.Ipv6Addr.UNSPECIFIED) }` is
+`[::]`, which takes IPv4 too, on one listener (`IPV6_V6ONLY` off). Not run: the development machine has no IPv6. There
+`bench/accept` only saw what is asked of the kernel, through a stand-in, and skips its IPv6 check.
 
 A worker function says `needs { blud.Io }`: the group of services that Blud uses, today `std.sys.Net`, `Clock`, `Fs`,
 `Poll` and `Stdio`. What Blud needs later is added to the group, so the line stays. A function of your own that calls `serve` or
 `serve_with` needs `{ blud.Io, std.sys.Threads, std.sys.Signals }`; `main` with `provide { std.sys.Host,
 std.sys.Threads.Live }` has them all.
+
+## Running it
+
+**Supervisor.** A trap (an index out of bounds, an overflow) in a handler ends the whole process, every worker with it:
+exit status 101 and a `blood trap:` line on stderr (tried in a worker). Run Blud under something that restarts it, such
+as systemd with `Restart=on-failure` or a container restart policy (neither tried). A restart right after `kill -9` works:
+the kernel frees the port some hundred milliseconds late, and `serve` tries for a second.
+
+**Client address.** Blud does not know who connected: `std.sys.Net` has no call for it, and `std.os.peer_addr` knows
+IPv4 only and would put `std.os.Libc` into every application. Behind a proxy that address is the proxy's anyway. Let
+the proxy set a header and read it, for example `req.header("x-real-ip")`. `header` gives the first line of a name, and
+a client can send one itself: the proxy must replace the header, not add to it (not tried with a proxy).
+
+**Load balancer.** Keep `idle_secs` (75) above the time for which the balancer or proxy keeps an idle connection to Blud,
+often 60 s, so that the other side closes first. Else it can send a request on a connection that Blud is closing. Not
+tried with a balancer.
+
+**Descriptors.** On the ring a worker holds 3, the process a few more, and then there is one per connection, one per file
+over 36 KiB and what your code opens. `serve` warns when `ulimit -n` is below `workers * (max_conns + 4) + 8`, and does
+not count files or yours. At the limit nothing is refused: new connections wait in the kernel's queue until one closes
+(tried with `ulimit -n 24`). Raise it, or lower `max_conns`.
+
+**Memory.** Resident memory of one worker on the ring, measured once (4-CPU virtual machine, Linux 6.18). Kernel socket
+buffers come on top.
+
+| A connection that | Holds | Bound by |
+|---|---|---|
+| is idle | 0.2 KB | |
+| is idle after a request that arrived in parts, 15 KB head | 21 KB | 32 KiB of buffer |
+| never finishes a 16 KB head | 16 KB | only `max_conns` and `idle_secs`, not `max_buffered` |
+| never reads, having pipelined 100 KB replies | 316 KB | `max_conns` only, for 8 × `idle_secs` |
+| has sent 900 KB of a 1 MB body | 892 KB | `max_buffered` |
+
+So the worst case per worker is not `max_buffered`. Clients that do not read hold about 256 KiB of queued replies each,
+plus one reply of any size that your handler writes: with 16384 connections and 100 KB replies that is about 5 GB
+(computed from the table). Lower `max_conns` to what memory allows. `max_buffered` counts the bytes of unfinished bodies,
+not buffer capacity. Requests that wait for a helper, at most `queue_max`, hold their body and the replies before them,
+up to about 1.3 GiB with the defaults (computed). A worker also keeps up to 16 MiB of reply buffers for reuse, and each
+worker and helper the files up to 36 KiB.
+
+**Counting refusals.** `w.stats()` gives the counts of the whole server, for a handler's own metrics:
+
+```blood
+priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
+    needs { blud.Io }
+{
+    let stats = w.stats()
+    let ended = w.run() { req, mut res =>
+        match req.route() {
+            METRICS => res.text("refused_404 ${stats.refused(404)}\nrefused_503 ${stats.refused(503)}\n")
+            _ => res.status(404)
+        }
+    }
+    stats.close()
+    ended
+}
+```
+
+`refused(code)` counts the replies with that status that Blud wrote itself since the start: 400, 413, 431, 501 and 505
+for requests it does not take, 404 and 405 for routes, 404 and 416 from `res.file`, and 503 for a full or slow helper
+queue, no helper and `max_buffered`. Not counted: what your handler answers, the 500 for a handler that wrote nothing,
+and connections closed without a reply (over `max_conns`, idle). A helper has no `stats`, so answer such a route in the
+worker. An ordinary request does not touch the counts.
 
 ## Reading a request
 

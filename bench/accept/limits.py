@@ -1,8 +1,10 @@
-"""`limits`: slow and vanished clients, bounds, and how a server starts and ends. Starts the app
-itself; the checks run at the same time, each against its own server."""
+"""`limits`: slow and vanished clients, bounds, refusal counts, `addr6`, and how a server starts and
+ends. Starts the app itself; the checks run at the same time, each against its own server."""
 import email.utils
+import pathlib
 import resource
 import socket
+import tempfile
 import threading
 import time
 
@@ -223,14 +225,19 @@ def check_port(app, port):
 
 def check_lost(app, port):
     took = []
-    for what, workers, helpers in (("worker", 2, 0), ("helpers", 1, 2)):
+    cases = [("worker", 2, 0, {}, b"worker"), ("helpers", 1, 2, {}, b"helper")]
+    # A thread function that returns `Ok` too early, also the only worker.
+    cases += [(what, workers, helpers, {"BENCH_END_OK": "1"}, b"a worker, or every helper, ended early")
+              for what, workers, helpers in (("worker", 2, 0), ("only", 1, 0), ("helpers", 1, 2))]
+    for what, workers, helpers, env, said in cases:
         start = time.monotonic()
-        server = Server(app, workers, helpers, port=port, env={"BENCH_END": what})
-        assert server.process.wait(10) == 1, what
+        server = Server(app, workers, helpers, port=port, env={"BENCH_END": what, **env})
+        assert server.process.wait(10) == 1, (what, env)
         took.append(time.monotonic() - start)
         text = server.process.stderr.read()
-        assert b"app: %s: " % what.rstrip("s").encode() in text, text
-    return f"a worker that gives up, and helpers that all do, end the server with status 1 after {max(took):.1f} s"
+        assert b"app: %s: " % said in text, (what, env, text)
+    return ("a worker that gives up, and helpers that all do, end the server with status 1 after "
+            f"{max(took):.1f} s, whether they return an error or `Ok`")
 
 
 def warning(app, port, descriptors):
@@ -261,6 +268,86 @@ def check_date(app, port):
     return "`Date` is at most a second late after silence"
 
 
+def once(server, request):
+    """The status of the one reply to `request` on a connection of its own."""
+    with server.dial() as s, s.makefile("rb") as f:
+        s.sendall(request)
+        return reply(f)[0]
+
+
+def counts(server):
+    with server.dial() as s, s.makefile("rb") as f:
+        return [int(n) for n in ask(s, f, "GET", "/stats")[2].split()]
+
+
+def check_stats(app, port):
+    """The order of `/stats`: 400 404 405 413 416 431 501 503 505."""
+    head = b"%s %s HTTP/1.1\r\nHost: x\r\n%s\r\n"
+    wanted = [(400, b"GET / HTTP/1.1\r\n\r\n"), (404, head % (b"GET", b"/file/none", b"")),
+              (404, head % (b"GET", b"/file-later/none", b"")), (405, head % (b"DELETE", b"/", b"")),
+              (413, head % (b"POST", b"/", b"Content-Length: 2000000\r\n")),
+              (416, head % (b"GET", b"/file/a", b"Range: bytes=9-\r\n")),
+              (431, head % (b"GET", b"/", b"X: %s\r\n" % (b"y" * 17000))),
+              (501, head % (b"BREW", b"/", b"")), (505, b"GET / HTTP/2.0\r\nHost: x\r\n\r\n")]
+    with tempfile.TemporaryDirectory() as directory:
+        pathlib.Path(directory, "a").write_bytes(b"12345")
+        server = Server(app, 2, helpers=1, port=port, env={"BENCH_QUEUE_SECS": "1"}, directory=(directory,)).ready()
+        assert counts(server) == [0] * 9, counts(server)
+        # Each on a connection of its own, so both workers refuse some of them.
+        for _ in range(4):
+            for status, request in wanted:
+                assert once(server, request) == status, request[:60]
+        with server.dial() as a, server.dial() as b, a.makefile("rb") as fa, b.makefile("rb") as fb:
+            a.sendall(head % (b"GET", b"/slow/2500", b""))
+            time.sleep(0.1)
+            b.sendall(head % (b"GET", b"/pass", b""))
+            assert reply(fb)[0] == 503 and reply(fa)[0] == 200
+        # 404 of `/file-later` is counted by the helper. `/users/x/y` is no pattern and never was refused.
+        seen = [counts(server) for _ in range(8)]
+        assert all(got == [4, 8, 4, 4, 4, 4, 4, 1, 4] for got in seen), seen
+        server.end(server.signal())
+    return "`/stats` counts what each of 9 statuses refused, in 2 workers and a helper, the same on any connection"
+
+
+def has_ipv6():
+    try:
+        with socket.socket(socket.AF_INET6) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+def answers(host, port):
+    try:
+        with socket.create_connection((host, port), 5) as s, s.makefile("rb") as f:
+            return ask(s, f, "GET", "/")[2] == b"ok"
+    except ConnectionRefusedError:
+        return False
+
+
+def check_ipv6(app, port):
+    if not has_ipv6():
+        return "SKIPPED, this machine has no IPv6: `addr6` was not checked"
+    v6 = {"BENCH_ADDR6": "::"}
+    server = Server(app, port=port, env=v6).ready()
+    assert answers("127.0.0.1", port) and answers("::1", port), "`::`"
+    refused(app, port, 1)
+    server.end(server.signal())
+    server = Server(app, port=port).ready()
+    second = Server(app, port=port, env=v6)
+    assert second.process.wait(10) == 1, "`::` beside an IPv4 server on the port runs"
+    server.end(server.signal())
+    server = Server(app, port=port, env={"BENCH_ADDR6": "::1"})
+    up_until = time.monotonic() + 5
+    while not answers("::1", port):
+        assert time.monotonic() < up_until, "`::1`"
+        time.sleep(0.02)
+    assert not answers("127.0.0.1", port), "`::1` also takes IPv4"
+    server.end(server.signal())
+    return "`addr6` `::` answers on 127.0.0.1 and ::1 and holds the port for both, `::1` on ::1 only"
+
+
 def together(cases):
     """Runs the callables at the same time and raises the first failure."""
     failed = []
@@ -283,7 +370,7 @@ def together(cases):
 
 def run(app):
     checks = [check_upload, check_reader, check_abandoned, check_queue, check_buffered, check_port, check_lost,
-              check_descriptors_warning, check_date]
+              check_descriptors_warning, check_date, check_stats, check_ipv6]
     said = {}
     try:
         together({check.__name__: lambda i=i, check=check: said.update({i: check(app, PORT + 1 + i)})

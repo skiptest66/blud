@@ -7,7 +7,7 @@ priv fn written(head: str, handle: (Req, mut Res) -> ()) -> str {
     let buf = padded(wire)
     let res = res_new(false)
     let _ = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { req, mut out => handle(req, mut out) }
-    replies(res)
+    last_replies(move res)
 }
 
 /// A reply with the header lines `headers` after `Date`.
@@ -143,6 +143,7 @@ test "a handed request takes its bytes along, writes nothing and stops the parsi
     assert used == first.len() && close && more && res.later
     assert replies(res) == ""
     assert std.bytes.eq(res.parked.view_of(), first)
+    res_close(move res)
 }
 
 test "the date is that of the last tick, in every kind of head" {
@@ -161,6 +162,6 @@ test "the date is that of the last tick, in every kind of head" {
             _ => out.status(404)
         }
     }
-    let sent = replies(res)
+    let sent = last_replies(move res)
     assert sent.split("\r\nDate: Fri, 01 Jan 2027 08:00:59 GMT\r\n").len() == 6
 }
