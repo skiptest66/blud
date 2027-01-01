@@ -37,6 +37,32 @@ load       name          n  cpu ns/request           requests/s                 
 2 64 1     blud-again   14  6726 [6477-7186]         278352 [259759-291590]           518     1.88  103
 ```
 
+**After the review** (`first` is the table above's `blud`; `blud` also ends the helpers with the last `Worker.run`). The
+gain holds: 22% and 37 to 39%. `/` takes 869.1, 868.0 and 867.9 instructions in `prev`, `first` and `blud` (callgrind,
+`epoll`, depth 16), so its differences here are noise.
+
+```text
+# /pass, 4 helpers, 14 rounds of 0.5 s
+2 64 1     prev         14  8952 [8212-10163]        220288 [194775-231300]           630     1.98  103
+2 64 1     first        14  7024 [6817-7186]         267300 [253189-279088]           537     1.88  103
+2 64 1     blud         14  6948 [6753-7557]         270406 [240770-278257]           526     1.87  103
+2 64 1     blud-again   14  7028 [6772-7423]         263525 [245083-277038]           545     1.85  103
+# /pass, 16 helpers
+2 64 1     prev         14  10935 [10405-11801]      180574 [167726-192162]           708     1.99  103
+2 64 1     first        14  6781 [6407-7752]         274258 [244213-293227]           504     1.88  103
+2 64 1     blud         14  6899 [6605-7781]         270334 [236401-284440]           520     1.88  103
+2 64 1     blud-again   14  6644 [6483-7528]         280128 [249654-289276]           497     1.87  103
+# /, 4 helpers
+2 64 1     prev         14  4104 [3350-5311]         482323 [346091-596818]           288     1.98  103
+2 64 1     first        14  4048 [3384-5552]         486234 [349877-590743]           275     1.98  103
+2 64 1     blud         14  4416 [3711-5069]         450420 [374577-533302]           308     1.98  103
+2 64 1     blud-again   14  4213 [3804-5673]         461338 [348383-525631]           336     1.98  103
+2 64 16    prev         14  364 [306-495]            5441363 [3960712-6473218]        352     1.98  103
+2 64 16    first        14  384 [337-443]            5126960 [4318189-5877991]        354     1.98  103
+2 64 16    blud         14  398 [326-460]            4950778 [4307295-6002334]        404     1.98  103
+2 64 16    blud-again   14  368 [315-496]            5314054 [3751327-6313334]        386     1.98  103
+```
+
 **`/`, and `/` beside `/slow/5`.** `/` costs the same. Beside 16 `/slow/5` on 16 helpers, `/` keeps its CPU and rate. Its
 p99 reads 314 and 302 against 297 and 290 us here and 311 and 302 against 325 and 326 in an earlier table, so no
 difference is claimed. **The slow route itself got slower at the tail:** p99 7.4 to 7.8 ms against 6.7 to 7.0, and about
@@ -140,6 +166,10 @@ load       name          n  cpu ns/request           requests/s                 
 2 64 1     blud-again    8  9874 [9270-11156]        196289 [173844-209663]           664     1.94  103
 ```
 
+**Bursts of blocking jobs have a longer tail,** because helpers wake one after another (found in review). 32 `/slow/5` at
+once on 32 helpers, two workers saturated with `/` at depth 16, 3 alternating runs of 4 s: bursts later than 10 ms went
+from 7 to 9 of about 630 to 24 to 31 of about 594, the p90 from 6.3-6.5 to 7.2-7.6 ms, the worst from 11.5 to 24.1 ms.
+
 **Tried and dropped** (screening, 8 rounds of 0.5 s, `/pass`, one table per helper count):
 
 | Change | 4 helpers, CPU ns | 16 helpers | Why not |
@@ -150,7 +180,7 @@ load       name          n  cpu ns/request           requests/s                 
 | A helper drains the queue, then signals each worker once | 9016 / 8954 | 10716 / 10926 | No gain |
 | A turn's jobs as one channel item | 6778 / 6572 | 6374 / 6651 | A fast job waits behind a slow one: `/slow/50` p99 100 to 201 ms, not 51 to 53 |
 | The same, and one signal per batch | 6126 / 5963 | 5815 / 6000 | The same, and replies wait for the batch |
-| One call at a time, made at the hand-over, not at the end of the turn | 7563 / 7562 | 7242 / 7132 | Deferred is 5 to 11% cheaper from 64 connections on |
+| One call at a time, made at the hand-over, not at the end of the turn | 7563 / 7562 | 7242 / 7132 | Deferred is 5 to 6% cheaper (next paragraph) |
 | Room for two calls | | 7238 / 6998 against 6540 / 6636 | `/slow/5` p99 a little lower, `/pass` 7% dearer |
 
 The hand-over row is from a version with a flag beside the channel that counted the call under way; calling at the end

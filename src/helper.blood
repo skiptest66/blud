@@ -89,9 +89,11 @@ priv fn call_due(mut to: ToHelpers) {
     call_helper(to.calls)
 }
 
+/// The last one to let go closes the jobs, and the call after it ends the helpers.
 priv fn to_release(move to: ToHelpers) {
     let ToHelpers { jobs, calls, .. } = move to
     jobs.release()
+    call_helper(calls)
     calls.release()
 }
 
@@ -199,13 +201,18 @@ pub fn Helper.run(move h: Helper, handle: (Req, mut Res) -> ()) needs { std.sys.
     let Helper { from, routes, files } = move h
     let res = res_new(false)
     res.files = move files
-    loop {
-        // Refused once `serve` has closed the calls. What is still queued is answered first.
-        let open = (try from.calls.recv()).is_ok()
+    let open = true
+    while open && (try from.calls.recv()).is_ok() {
         loop {
             let job = match move from.jobs.try_recv() {
                 .Ok(j) => j
-                .Err(_) => break
+                .Err(.Empty) => break
+                .Err(.Closed) => {
+                    // Every worker has ended. The next helper has to hear of it too.
+                    call_helper(from.next)
+                    open = false
+                    break
+                }
             }
             // This handler may block, so another helper has to look after what is left.
             if from.jobs.len() > 0 { call_helper(from.next) }
@@ -220,7 +227,6 @@ pub fn Helper.run(move h: Helper, handle: (Req, mut Res) -> ()) needs { std.sys.
             let part = std.mem.replace(mut res.part, Part {})
             job_finish(slot, move req, move reply, part, close, move port)
         }
-        if !open { break }
     }
     from_release(move from)
 }

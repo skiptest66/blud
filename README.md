@@ -141,7 +141,8 @@ blud.serve_with(blud.Options { workers: 2, helpers: 16 }, routes, worker, helper
 | `h.run(handle)` | Answers handed requests on this thread; returns when every worker has ended |
 | `h.close()` | For a helper function that cannot start. It should print why: `serve_with` returns the error only when the workers end |
 
-- Handing over costs about 6 us of CPU (measured with 16 helpers, less with fewer), so shorter work belongs in the worker.
+- Handing over costs about 3 us of CPU at 64 connections, and more when there is little to do, so shorter work belongs in
+  the worker. A handed request starts at the latest when the worker ends its turn.
 - The helper's handler gets the whole request, with the same route and parameters, and replies as usual. It does not
   see the worker's locals, and headers added before `later` are dropped.
 - At most 1024 requests wait for a helper. One more is answered 503 and closed, as are all when no helper could start.

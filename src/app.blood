@@ -161,17 +161,6 @@ priv fn attend(
     }
 }
 
-/// Tells the helpers to answer what they have and end, and waits for them.
-priv fn join_helpers(
-    move calls: std.sync.Channel<bool>,
-    move helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
-    mut failure: Option<std.sys.IoError>,
-) {
-    calls.close()
-    join_all(move helpers, mut failure)
-    std.sync.Channel.release<bool>(move calls)
-}
-
 /// Starts `count` helper threads, up to the first that cannot start.
 priv fn start_helpers(
     count: u64,
@@ -309,8 +298,7 @@ pub fn serve_with(
     start_helpers(options.helpers, jobs, calls, call, routes, site.files, helper, mut helpers, mut failure)
     start_workers(options, routes, mut listeners, sink, call, worker, site, mut ports, mut threads, mut failure)
     close_listeners(move listeners)
-    sink.release()
-    call.release()
+    to_release(ToHelpers { jobs: move sink, calls: move call })
     // A server that could not start whole does not start at all.
     if failure is .Some(_) { tell(ports, HALT) }
     attend(signals, options.stop_secs, ports, threads, helpers, jobs, failure is .Some(_))
@@ -322,7 +310,8 @@ pub fn serve_with(
     // The workers first: after a `HALT` the jobs still queued are dropped, not worked off.
     join_all(move threads, mut failure)
     drop_jobs(jobs)
-    join_helpers(move calls, move helpers, mut failure)
+    join_all(move helpers, mut failure)
+    std.sync.Channel.release<bool>(move calls)
     jobs.close_drain() { move job =>
         let Job { slot, req, out, port } = move job
         job_finish(slot, move req, move out, Part {}, true, move port)

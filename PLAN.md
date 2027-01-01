@@ -18,8 +18,8 @@ Notation: "turn" is one pass of the event loop, "slot" is one connection's index
 | 5c | First tagged release, with tests | done, except that the user has to create the tag |
 | 6 | The last percent: socket path, then parser and writer | done, both parts ended by their stop rules |
 | 7 | Files without a copy | done |
-| 8 | Running where io_uring is blocked | specified |
-| 9 | A cheaper hand-over to helpers | outline |
+| 8 | Running where io_uring is blocked | done |
+| 9 | A cheaper hand-over to helpers | done |
 
 ### Why this order
 
@@ -28,8 +28,8 @@ ended by its stop rules. Phase 7 took the largest gain that was left, in files.
 
 - **io_uring is blocked** by Docker's default seccomp profile (its documentation says so, not tried here), and there
   `serve` fails at start. That makes nothing faster, but an application that does not start gains nothing from speed.
-- **The hand-over** is about 6 us of CPU in every request that waits. With PostgreSQL in the helpers a request took about
-  17 us in all (one run of 1 s).
+- **The hand-over** was about 6 us of CPU in every request that waits before phase 9, and is about 3 under load since.
+  With PostgreSQL in the helpers a request took about 17 us in all (one run of 1 s, before phase 9).
 
 ---
 

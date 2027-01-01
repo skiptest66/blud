@@ -351,6 +351,8 @@ ITEM => if cached(req) { res.json(..) } else { res.later() }
   in which it handed something over, and a helper that takes a job while more are queued calls the next one. A woken
   helper takes all it finds, so a busy server has few wake-ups (0.09 context switches per request, 1.00 when each job
   woke a helper), and a handler that blocks holds up only its own job (phase 9).
+  The price: when all helpers sleep, a job starts only when its worker's turn ends, and a burst of blocking jobs wakes
+  the helpers one after another.
 - Handing over costs about 3 us of CPU at 64 connections (`/pass` 6.8 against `/` 3.6 us), so what takes less than that
   belongs in the worker. With few requests each needs its own wake-up: a request that waits alone took 22 us of a helper.
 - At most 1024 requests wait. One more gets a 503, as do all when no helper could start.
@@ -358,7 +360,7 @@ ITEM => if cached(req) { res.json(..) } else { res.later() }
 | Alternative | Why it loses |
 |---|---|
 | A closure given to `later`, with what the handler already knows | A closure that captures can neither be stored nor sent to another thread. |
-| A turn's jobs as one channel item | 10% cheaper still, but a fast job waits behind a slow one: p99 of a 50 ms route 100 to 201 ms (phase 9). |
+| A turn's jobs as one channel item | No cheaper alone, 10% with one signal per batch, but a fast job waits behind a slow one: p99 of a 50 ms route 100 to 201 ms (phase 9). |
 | Helpers of each worker's own | No shared queue, but the slow requests of one worker wait while the helpers of another are idle. |
 | Marking routes as slow in the route table | Less: a handler could not answer from a cache first. |
 | `fork` inside the handler, or fibers | A scope joins before the handler returns, so the worker waits anyway. Native Blood has no fibers. |
