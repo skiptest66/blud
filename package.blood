@@ -1,4 +1,5 @@
-/// `blud`: an HTTP/1.1 server framework for Linux on `std.sys.Uring`. Needs only `std`.
+/// `blud`: an HTTP/1.1 server framework for Linux on `std.sys.Uring`, or on `epoll` where io_uring is
+/// blocked. Needs only `std`.
 Package {
     name: "blud"
     version: "0.2.0"

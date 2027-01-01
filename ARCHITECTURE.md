@@ -451,9 +451,8 @@ never idle.
   `io_uring_enter` ends the worker, and `serve` returns the error once the others end.
 - **A helper that cannot start** leaves the rest running: what needs it gets a 503. Its error comes out of
   `serve_with` only once the workers end, so the application's function should print it.
-- **No io_uring** (an old kernel, or a container: Docker's default seccomp profile blocks its three system calls,
-  according to Docker's documentation): `serve` fails at start with a message until phase 8 is in, then it runs on `epoll`
-  (section 3). Tried with a seccomp filter that answers `EPERM` or `ENOSYS`.
+- **No io_uring** (an old kernel, or a container: Docker's default seccomp profile blocks it, seen in CI): Blud
+  runs on `epoll` (section 3). Tried with a seccomp filter that answers `EPERM` or `ENOSYS`.
 
 ## 11. Allocations in the steady state: none
 

@@ -20,7 +20,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 5c First tagged release, with tests | done and CI is green, except for the tag: see "Next" |
 | 6 The last percent | done: both parts stopped by their rules |
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
-| 8 Running where io_uring is blocked | coded and measured, not reviewed. Waits for the CI container step and, after the push, for fetching v0.2.0 |
+| 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
 | 9 | outlined in PLAN.md |
 
 ## Done
@@ -39,13 +39,10 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 
 ## Next
 
-1. Review of phase 8.
-2. Push, and watch CI: the step "Run it under Docker's default seccomp profile" (`bench/docker.sh`) has **not run yet**.
-3. With the pushed commit: put its hash in the install line of the README, and from an empty directory check that
-   `blood pkg add` fetches it and that the application runs under `bench/noring`.
-4. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on the commit of phase 8. This session may
-   push branches but not tags (403). Then check `blood pkg add github:skiptest66/blud@v0.1.0` from an empty directory and
-   name the tag in README.md.
+1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on the commit that the install line of
+   README.md names. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an
+   empty directory and name the tag in README.md.
+2. Phase 9 of PLAN.md, a cheaper hand-over to helpers, if its screening reaches the 20% of its stop rule.
 
 ## Phase 8 acceptance
 
@@ -75,7 +72,8 @@ answers on the ring and under `noring` (exit 0 after SIGTERM).
 
 `bench/docker.sh` ran against a stand-in for `docker` only, which puts the binary as PID 1 into a new PID namespace,
 with and without `noring`: both branches pass, and SIGTERM ends the server with status 0. There is no Docker daemon on
-this machine, so nothing is known yet about Docker's profile.
+this machine. On GitHub's runner it then ran in a real container: Docker's default profile blocks io_uring, `/` answers on
+the fallback, and SIGTERM ends it with status 0.
 
 **Benchmark** (bench/RESULTS.md, top). The ring: at `3 64 1` 3744 and 3976 ns against 4250 and 3815 for `145f634`, at
 depth 16 290 and 320 against 303 and 323. The fallback: 5043 ns at 64 connections against 3808 on the ring and 5800 for
@@ -646,7 +644,7 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - The helper's handler runs after the worker's: what the first one did before `later`, apart from headers, stays done.
 - A helper that hangs holds its connection for good, and a client that leaves does not cancel the helper's work.
 - Not run: a helper or worker thread that cannot be spawned.
-- Not run: the fallback in a Docker container, under `kernel.io_uring_disabled` or on a kernel before 6.0. It ran with
+- Not run: the fallback under `kernel.io_uring_disabled` or on a kernel before 6.0. It ran with
   the three io_uring calls blocked by a seccomp filter (`bench/noring.c`).
 - A worker that loses its ring after the probe fails with "io_uring is unavailable" and does not fall back.
 

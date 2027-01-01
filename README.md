@@ -202,7 +202,7 @@ At 100 KB a file took 45% less CPU per request than the same bytes from memory (
 Blud runs on io_uring. Where it cannot open a ring, it runs on `epoll` with the same behaviour and takes more CPU per
 request. That is the case:
 
-- in a container with Docker's default seccomp profile, which blocks io_uring according to Docker's documentation,
+- in a container with Docker's default seccomp profile,
 - where the sysctl `kernel.io_uring_disabled` forbids it,
 - on a kernel before 6.0, which `std.sys.Uring` needs.
 
@@ -212,7 +212,7 @@ function, as the example above does.
 
 Tested here with `bench/noring.c`, which makes the three io_uring calls fail as a seccomp filter does. None of the
 three cases above was tried itself. CI runs the release binary in a Docker container with the default profile
-(`bench/docker.sh`); that step has not run yet.
+(`bench/docker.sh`): there it runs on the fallback.
 
 Server CPU ns per request for `/`, one worker, median of 14 rounds on one 4-CPU virtual machine
 ([bench/RESULTS.md](bench/RESULTS.md), phase 8). Both servers, `bench/app` and `pkg/http`, on both backends:
@@ -253,7 +253,8 @@ Tried without a password and without TLS.
 blood pkg add github:skiptest66/blud@0e0406fb00fea6a43704583b5cc2367fdb6fea5510defb408886ea2b09fa9d82 --caps Clock,Net,Process,Scheduler
 ```
 
-Blud needs `.Process` to take over the two signals. A package that lists its own `caps` adds it there too.
+Blud needs `.Process` to take over the two signals. Since v0.2.0 it needs `.Fs` too, for files. A package that lists
+its own `caps` adds both there.
 
 This line gives v0.1.0, whose API is the one before files and the fallback: no `Routes.files`, `Res.file`,
 `Worker.on_epoll` or `blud.Io`, no `.Fs` in `caps`, and no start without io_uring. The text above describes `main`,

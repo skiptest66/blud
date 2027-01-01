@@ -23,7 +23,7 @@ priv struct Conn {
     tail: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Bytes of the in-flight reply already written.
     sent: u64 = 0
-    /// A multishot `POLL` names this descriptor.
+    /// A multishot `POLL` names this descriptor. On `epoll`: it is registered for reading.
     armed: bool = false
     /// Someone else holds the reply: a `SEND` names this descriptor, or a helper has the request.
     busy: bool = false

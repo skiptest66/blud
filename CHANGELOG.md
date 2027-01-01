@@ -2,13 +2,15 @@
 
 ## v0.2.0
 
-**Breaking.** An application that used v0.1.0 changes two lines, and nothing else:
+**Breaking.** An application that used v0.1.0 changes two lines:
 
 1. In `package.blood`, `.Fs` joins the `caps` of the `Dep` for Blud:
 
    ```blood
    caps: [.Clock, .Fs, .Net, .Process, .Scheduler]
    ```
+
+   If the package lists its own `caps`, `.Fs` joins those too.
 
 2. Each worker function takes the group of services that Blud uses, in place of its list:
 
