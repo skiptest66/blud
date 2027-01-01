@@ -28,8 +28,8 @@ Phases 1 to 3 are written: `blood check` passes, `blood lint` has no findings an
 
 ## Next
 
-1. Measure the four candidates of phase 3 and drop those that do not gain. Commands below.
-2. Review of phase 3.
+1. Review of phase 3 and fixes.
+2. Phase 4, several workers. Then phase 5.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
@@ -198,6 +198,75 @@ and the `shutdown` fallback of `start_close`. Not run: the "io_uring is unavaila
 `Thread.spawn`.
 
 ## Measured numbers
+
+### Phase 3 candidates, commit 657565c
+
+Each table compares one change (`blud`, and again as `blud-again`) with the tree before it (`prev`). Table 5 is the
+final tree against phase 2. Release defaults. The binaries of tables 1 to 4 lack the phase 2 review fixes.
+
+```text
+## 1 json_of
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /json
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 64 1     blud         14  5122 [4222-7529]         196654 [134630-233418]           569     1267
+3 64 1     blud-again   14  4978 [4483-9073]         199401 [110194-223020]           621     1267
+3 64 1     prev         14  5330 [4815-8037]         187600 [124405-207647]           612     1261
+3 64 1     rival        14  7427 [6899-9768]         134268 [103818-143347]           905     1261
+3 64 16    blud         14  1392 [1249-1593]         717755 [618604-800649]           2151    1267
+3 64 16    blud-again   14  1414 [1215-1973]         707362 [506694-822716]           2048    1267
+3 64 16    prev         14  1808 [1657-2749]         549456 [368825-603484]           2735    1261
+3 64 16    rival        14  2019 [1931-2814]         493533 [355316-513368]           2899    1261
+## 2 pool
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /big
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 16 1     blud         14  25038 [23592-28605]      39591 [34951-42054]              604     102506
+3 16 1     blud-again   14  25134 [22563-28350]      39212 [35265-43674]              620     102506
+3 16 1     prev         14  26576 [23514-41187]      37351 [23925-41911]              647     102506
+3 16 1     rival        14  28312 [26721-32222]      34776 [30586-36430]              680     102506
+3 64 1     blud         14  25485 [21808-34065]      38334 [28510-45842]              2234    102506
+3 64 1     blud-again   14  26738 [20950-31461]      36322 [28602-46356]              2347    102506
+3 64 1     prev         14  26626 [23965-29030]      36445 [32467-41121]              2402    102506
+3 64 1     rival        14  28001 [26458-36438]      34485 [26651-36252]              2834    102506
+## 3 write
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /big
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 16 1     blud         14  23574 [21181-27473]      41500 [35346-46528]              548     102510
+3 16 1     blud-again   14  22941 [20955-29088]      43186 [33384-47021]              578     102510
+3 16 1     prev         14  24829 [23323-31186]      39688 [31596-42251]              606     102506
+3 16 1     rival        14  30184 [27568-44663]      32654 [21744-35551]              696     102506
+3 64 1     blud         14  23127 [20139-26810]      41988 [34625-48927]              1951    102510
+3 64 1     blud-again   14  23726 [20570-31967]      40330 [29936-47904]              1950    102510
+3 64 1     prev         14  26214 [23147-40210]      36314 [23443-41951]              2098    102506
+3 64 1     rival        14  28792 [27130-32797]      33882 [29175-35585]              2837    102506
+## 4 Req.json
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /json
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 64 16    blud         14  1554 [1406-2724]         638908 [361811-711157]           2488    103
+3 64 16    blud-again   14  1587 [1417-2703]         633910 [369868-695443]           2414    103
+3 64 16    prev         14  1605 [1427-2453]         622482 [407598-700374]           2395    103
+3 64 16    rival        14  4057 [3457-5657]         242173 [174198-289174]           4095    103
+## 5 GET / regression
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 64 1     blud         14  3802 [3483-5658]         264846 [176723-287043]           408     103
+3 64 1     blud-again   14  3940 [3459-6278]         253800 [161542-293222]           372     103
+3 64 1     prev         14  3850 [3405-7738]         261880 [129209-293616]           390     103
+3 64 16    blud         14  297 [258-704]            3387448 [1399905-3826724]        494     103
+3 64 16    blud-again   14  283 [251-608]            3513540 [1620218-3976987]        462     103
+3 64 16    prev         14  292 [259-401]            3371430 [2491821-3865437]        499     103
+```
+
+| # | Change | Result | Decision |
+|---|---|---|---|
+| 1 | `json_of` | 1392 and 1414 against 1808 ns at depth 16. Inside the overlap at depth 1 | kept |
+| 2 | 1 MiB reply buffers kept | about 6% less at 16 connections, inside the noise at 64. `/big` no longer allocates per request | kept, mainly for rule 6 |
+| 3 | `write` | lower at both loads, 5 to 8% at 16 connections and 9 to 12% at 64 | kept |
+| 4 | `Req.json` on the body slice | inside the noise against decoding a copy | kept as the simpler code, no speed claim |
+| 5 | `GET /` against phase 2 | inside the noise | no regression |
+
+Against `pkg/http`, median CPU per request: JSON replies about 30% less at depth 16, 100 KB replies about 20% less with
+`write`, and `POST /json` with 1.1 KB about 60% less at depth 16. Every `/json` and `write` reply of Blud is up to 6
+bytes longer, because its length is padded.
 
 ### Phase 2 against phase 1 and `pkg/http`, commit d4be1f4
 
