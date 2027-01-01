@@ -92,6 +92,6 @@ A phase that is blocked for an hour is cut down to what runs, and the rest goes 
 
 ## Deliberately postponed
 
-Test coverage beyond the acceptance checks, TLS, HTTP/2, chunked request bodies, compression, static files,
-WebSocket, SSE, graceful drain, an `epoll` fallback, Windows and macOS. Reviews do not ask for them.
+Test coverage beyond the acceptance checks (until phase 5c), TLS, HTTP/2, compression, static files, WebSocket, SSE, an
+`epoll` fallback, Windows and macOS. Reviews do not ask for them.
 Request framing rules (the last logic item) are not postponed: they cost nothing on the fast path.
