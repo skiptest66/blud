@@ -1,0 +1,50 @@
+diff --git a/src/worker.blood b/src/worker.blood
+index b895a8f..1cc8d48 100644
+--- a/src/worker.blood
++++ b/src/worker.blood
+@@ -6,6 +6,10 @@ priv const RX_CAP: u64 = 65_536
+ priv const RECV_MAX: u64 = 16_384
+ /// The reads one connection gets before the others have their turn: 256 KiB at most.
+ priv const READS_MAX: u64 = 16
++/// One wait brings at most this many polls and accepts: the kernel (6.18) puts them off and runs 20 at a time.
++priv const WAIT_STEP: u64 = 20
++/// The waits of one turn after the first.
++priv const WAITS_MAX: u64 = 16
+ /// A connection drops an empty request buffer that grew larger than this.
+ priv const TAIL_KEEP: u64 = 65_536
+ 
+@@ -36,6 +40,8 @@ priv linear struct Loop {
+     halt: bool = false
+     /// Slots that are `lingering`.
+     lingering: u64 = 0
++    /// The completions of the last turn. Many mean that more are ready than one wait brings.
++    handled: u64 = 0
+     /// The descriptors that the table in `res` names.
+     opened: std.sync.Shared<Opened>
+ }
+@@ -118,13 +124,17 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
+             if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
+                 return .Err(std.sys.io_of(-rc, "io_uring_enter"))
+             }
++            // Without these the connections that are read after their own `SEND` overtake all others.
++            for _ in 0..std.num.min(w.handled / WAIT_STEP, WAITS_MAX) { let _ = w.ring[0].submit_and_wait(0) }
+         }
+         let before = w.res.second
+         let ticked = res_tick(mut w.res, std.sys.Clock.wall())
+         if ticked && !w.accepting { arm_accept(mut w) }
++        let handled: u64 = 0
+         loop {
+             let c = if w.ring.is_empty() { poll_next(mut w) } else { w.ring[0].pop_cqe() }
+             if !c.ok { break }
++            handled += 1
+             let op = c.user_data >> 56
+             if op >= OP_ACCEPT {
+                 // A timer only ends the wait: `res_tick` does the rest.
+@@ -144,6 +154,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
+                 resumed(mut w, slot, handle)
+             }
+         }
++        w.handled = handled
+         if !w.ring.is_empty() { w.ring[0].commit_cq() }
+         if ticked {
+             // After a silence the requests that end it are still arriving: sweep a second later.
