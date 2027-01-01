@@ -576,5 +576,5 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 
 ## Open questions
 
-- Does `pg` work inside a worker or a helper?
+- `pg` worked in a helper against PostgreSQL 16, tried once without password or TLS (ARCHITECTURE.md, section 7).
 - The items marked UNVERIFIED in ARCHITECTURE.md section 12.
