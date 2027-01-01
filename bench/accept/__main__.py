@@ -25,6 +25,7 @@ match sys.argv[2:]:
     case ["helpers"]:
         waiting.check_helpers()
         bodies.check_expect([b"/echo", b"/pass"])
+        bodies.check_chunks([b"/echo", b"/pass"])
     case ["rival", port]:
         basic.check_rival(int(port))
     case _:

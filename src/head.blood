@@ -34,6 +34,8 @@ priv struct Framing {
     keep_alive: bool = true
     sized: bool = false
     coded: bool = false
+    /// A coding other than `chunked` alone.
+    foreign: bool = false
     body_len: u64 = 0
 }
 
@@ -92,7 +94,9 @@ priv fn scan_head(buf: [u8], at: u64, to: u64, max_body: u64) -> Scan requires a
         line = e + 2
     }
     if framing.coded {
-        return .Bad { status: if framing.sized { 400 } else { 501 } }
+        if framing.sized || minor == 0 { return .Bad { status: 400 } }
+        if framing.foreign { return .Bad { status: 501 } }
+        framing.body_len = CHUNKED
     }
     let path_end = if query == 0 { end } else { query }
     .Done {
@@ -169,11 +173,14 @@ priv fn note_header(buf: [u8], line: u64, e: u64, mut framing: Framing, max_body
             if c < '0' || c > '9' { return 400 }
             n = n * 10 + (c - 48).to_u64()
         }
-        if n > max_body { return 413 }
+        // `CHUNKED` is not a length, also when `max_body` would allow it.
+        if n > max_body || n >= CHUNKED { return 413 }
         framing.sized = true
         framing.body_len = n
     } else if coding {
+        if framing.coded { return 400 }
         framing.coded = true
+        framing.foreign = !std.bytes.eq_ignore_ascii_case(buf, a, b, "chunked")
     } else if has_close(buf, a, b) {
         framing.keep_alive = false
     }

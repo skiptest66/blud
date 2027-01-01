@@ -179,3 +179,5 @@ def run():
     check_large()
     bodies.check_decoded()
     bodies.check_expect([b"/echo"])
+    bodies.check_chunks([b"/echo"])
+    bodies.check_refused_chunks()

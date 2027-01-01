@@ -313,13 +313,16 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
             heard = true
         }
         if waits {
-            // Only the length counts: the head is not scanned again at each read.
-            if w.rx.len() < w.conns[slot].body.at {
+            let status = more_body(mut w, slot)
+            if status == 0 {
                 ready = false
                 continue
             }
             waits = false
-            w.conns[slot].body = Body {}
+            if status != 200 {
+                last = true
+                break
+            }
         }
         let to = w.rx.len()
         w.rx.resize(to + 32, 0)
@@ -327,9 +330,11 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
         if used == 0 && !close {
             ready = false
             if more {
-                // The head is whole and the body is not.
+                // The head is whole. The body is not, or it is chunked.
                 w.conns[slot].body = await_body(w.rx.view_of(), to, w.options.max_body, mut w.res.out)
                 waits = true
+                // Chunks may be here already.
+                ready = w.conns[slot].body.step != .Length
             }
             w.rx.truncate(to)
             if !w.res.out.is_empty() { break }
