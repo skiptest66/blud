@@ -6,6 +6,10 @@ priv const RX_CAP: u64 = 65_536
 priv const RECV_MAX: u64 = 16_384
 /// The reads one connection gets before the others have their turn: 256 KiB at most.
 priv const READS_MAX: u64 = 16
+/// One wait brings at most this many polls and accepts: the kernel (6.18) puts them off and runs 20 at a time.
+priv const WAIT_STEP: u64 = 20
+/// The waits of one turn after the first. Without them, connections read after their `SEND` overtake the rest.
+priv const WAITS_MAX: u64 = 16
 /// A connection drops an empty request buffer that grew larger than this.
 priv const TAIL_KEEP: u64 = 32_768
 
@@ -40,6 +44,10 @@ priv linear struct Loop {
     halt: bool = false
     /// Slots that are `lingering`.
     lingering: u64 = 0
+    /// The completions of the last turn. Many mean that more are ready than one wait brings.
+    handled: u64 = 0
+    /// One wait brought over `2 * WAIT_STEP` polls: this kernel has no such limit, so it is not asked again.
+    unlimited: bool = false
     /// The descriptors that the table in `res` names.
     opened: std.sync.Shared<Opened>
 }
@@ -111,6 +119,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
     }
     arm_accept(mut w)
     loop {
+        let waits: u64 = 0
         if !w.waking { w.waking = w.ring.is_empty() || arm_wake(mut w.ring[0], w.port) }
         // These wait for a later turn, and nothing else may wake the worker.
         let tick = !w.accepting || !w.waking || w.late || w.lingering > 0
@@ -122,6 +131,8 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
                 return .Err(std.sys.io_of(-rc, "io_uring_enter"))
             }
+            if !w.unlimited { waits = std.num.min(w.handled / WAIT_STEP, WAITS_MAX) }
+            for _ in 0..waits { let _ = w.ring[0].submit_and_wait(0) }
         }
         let before = w.now
         let now = (std.sys.Clock.now() / 1_000_000_000).to_i64()
@@ -132,9 +143,12 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             let _ = res_tick(mut w.res, std.sys.Clock.wall())
         }
         if ticked && !w.accepting { arm_accept(mut w) }
+        let handled: u64 = 0
+        let polls: u64 = 0
         loop {
             let c = if w.ring.is_empty() { poll_next(mut w) } else { w.ring[0].pop_cqe() }
             if !c.ok { break }
+            handled += 1
             let op = c.user_data >> 56
             if op >= OP_ACCEPT {
                 // A timer only ends the wait: `res_tick` does the rest.
@@ -147,6 +161,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             }
             let .Some(slot) = slot_of(w, c.user_data) else { continue }
             if op == OP_POLL {
+                polls += 1
                 polled(mut w, slot, c.res, c.flags, handle)
             } else if op == OP_SEND {
                 sent(mut w, slot, c.res, handle)
@@ -154,6 +169,8 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
                 resumed(mut w, slot, handle)
             }
         }
+        w.handled = handled
+        if waits == 0 && polls > 2 * WAIT_STEP { w.unlimited = true }
         if !w.ring.is_empty() { w.ring[0].commit_cq() }
         if ticked {
             // After a silence the requests that end it are still arriving: sweep a second later.
