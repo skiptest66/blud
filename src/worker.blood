@@ -301,6 +301,7 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
     let heard = false
     let eof = false
     let last = false
+    let waits = had && w.conns[slot].body.step != .None
     loop {
         if !ready {
             // A multishot poll reports a new event, not remaining data, so read until none is left.
@@ -311,15 +312,44 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
             }
             heard = true
         }
+        if waits {
+            // Only the length counts: the head is not scanned again at each read.
+            if w.rx.len() < w.conns[slot].body.at {
+                ready = false
+                continue
+            }
+            waits = false
+            w.conns[slot].body = Body {}
+        }
         let to = w.rx.len()
         w.rx.resize(to + 32, 0)
         let (used, close, more) = answer_all(w.routes, w.rx.view_of(), to, w.options.max_body, mut w.res, handle)
+        if used == 0 && !close {
+            ready = false
+            if more {
+                // The head is whole and the body is not.
+                w.conns[slot].body = await_body(w.rx.view_of(), to, w.options.max_body, mut w.res.out)
+                waits = true
+            }
+            w.rx.truncate(to)
+            if !w.res.out.is_empty() { break }
+            continue
+        }
         w.rx.truncate(to)
         w.rx.consume(used)
         last = close
         ready = more
-        if last || !w.res.out.is_empty() { break }
+        break
     }
+    w.conns[slot].ready = ready
+    // A request that starts or is answered counts as traffic; more bytes of an unfinished one do not.
+    if (heard && !had) || !w.res.out.is_empty() { w.conns[slot].seen = w.res.second }
+    settle(mut w, slot, had, last, eof)
+}
+
+/// Ends a `pump`: keeps the unfinished bytes of `rx` with the slot and sends what was answered.
+/// `had` says that `rx` was the slot's own buffer.
+priv fn settle(mut w: Loop, slot: u64, had: bool, last: bool, eof: bool) needs { std.sys.Net } {
     if had {
         std.mem.swap(mut w.conns[slot].tail, mut w.rx)
     } else if !w.rx.is_empty() {
@@ -328,9 +358,6 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
     if w.conns[slot].tail.is_empty() && w.conns[slot].tail.cap() > TAIL_KEEP {
         w.conns[slot].tail = std.bytes.Bytes.new()
     }
-    w.conns[slot].ready = ready
-    // A request that starts or is answered counts as traffic; more bytes of an unfinished one do not.
-    if (heard && !had) || !w.res.out.is_empty() { w.conns[slot].seen = w.res.second }
     if w.res.later {
         park(mut w, slot)
     } else if !w.res.out.is_empty() {

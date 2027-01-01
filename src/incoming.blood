@@ -1,0 +1,31 @@
+/// Requests whose head is whole and whose body is not.
+namespace blud
+
+/// What an unfinished request waits for. `None` means that `await_body` has not seen the head yet.
+@derive(Copy, Eq)
+priv enum Step { None, Length }
+
+/// The state of an unfinished body. The request begins at 0 of its buffer.
+@derive(Copy)
+priv struct Body {
+    step: Step = .None
+    /// In `Length` the end of the request.
+    at: u64 = 0
+}
+
+/// Looks once at the whole head of the unfinished request `buf[0..to]`, and asks for the body if the
+/// client waits for that.
+@cold
+priv fn await_body(buf: [u8], to: u64, max_body: u64, mut out: std.bytes.Bytes) -> Body {
+    let (head, end) = match scan_head(buf, 0, to, max_body) {
+        .Done { head: found, end: stop } => (found, stop)
+        _ => return Body {}
+    }
+    // With the first bytes of the body the client has stopped waiting.
+    if end == to && head.minor == 1 && find_header(buf, head, "expect") is .Some(v) {
+        if std.bytes.eq_ignore_ascii_case(v, 0, v.len(), "100-continue") {
+            out.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        }
+    }
+    Body { step: .Length, at: end + head.body_len }
+}

@@ -12,6 +12,7 @@ if len(sys.argv) < 2:
     sys.exit(__doc__)
 
 import basic
+import bodies
 import waiting
 
 match sys.argv[2:]:
@@ -23,6 +24,7 @@ match sys.argv[2:]:
         waiting.check_idle()
     case ["helpers"]:
         waiting.check_helpers()
+        bodies.check_expect([b"/echo", b"/pass"])
     case ["rival", port]:
         basic.check_rival(int(port))
     case _:

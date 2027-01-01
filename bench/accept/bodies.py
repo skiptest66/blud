@@ -1,5 +1,31 @@
-"""What a handler reads from a request: decoded values and cookies."""
-from client import dial, reply
+"""What a handler reads from a request: bodies, decoded values and cookies."""
+import time
+
+from client import GET, dial, reply
+
+
+def check_expect(paths):
+    """`paths` answer a `POST` with its body. `/pass` among them needs helpers."""
+    with dial() as s, s.makefile("rb") as f:
+        head = b"Content-Length: 5"
+        pipelined = [GET] + [b"GET /pass HTTP/1.1\r\n\r\n"] * (b"/pass" in paths)
+        for path in paths:
+            for before in [b"", *pipelined]:
+                s.sendall(before + b"POST %s HTTP/1.1\r\nExpect: 100-Continue\r\n%s\r\n\r\n" % (path, head))
+                if before:
+                    assert reply(f)[1].endswith(b"ok")
+                assert reply(f) == (100, b"HTTP/1.1 100 Continue\r\n\r\n")
+                for byte in b"hello":
+                    s.sendall(bytes([byte]))
+                    time.sleep(0.001)
+                status, whole = reply(f)
+                assert status == 200 and whole.endswith(b"\r\n\r\nhello"), whole
+        s.sendall(b"POST /echo HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhe")
+        time.sleep(0.01)
+        s.sendall(b"llo")
+        assert reply(f)[0] == 200
+    names = b" and ".join(paths).decode()
+    print(f"ok  Expect on {names}: 100 first, then the body a byte at a time; no 100 if a byte came along")
 
 
 def check_decoded():

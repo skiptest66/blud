@@ -178,3 +178,4 @@ def run():
     check_allocs()
     check_large()
     bodies.check_decoded()
+    bodies.check_expect([b"/echo"])

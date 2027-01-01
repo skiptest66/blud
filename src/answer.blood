@@ -7,7 +7,8 @@ priv const REPLY_LIMIT: u64 = 262_144
 
 /// Answers every whole request in `buf[0..to]`, up to one that closes or is handed to a helper.
 /// Returns the bytes used, whether nothing more may be parsed before the replies are out (a close,
-/// or a request for a helper), and whether requests are left unparsed.
+/// or a request for a helper), and whether the rest may be looked at without reading more: requests
+/// are left unparsed, or the head of the next one is whole and its body is not.
 priv fn answer_all(routes: Routes, buf: [u8], to: u64, max_body: u64, mut res: Res, handle: (Req, mut Res) -> ()) -> (u64, bool, bool) {
     let params: [std.bytes.Span; 8] = [std.bytes.Span { off: 0, len: 0 }; 8]
     let at: u64 = 0
@@ -29,7 +30,7 @@ priv fn answer_all(routes: Routes, buf: [u8], to: u64, max_body: u64, mut res: R
                     return (to, true, false)
                 }
                 let next = end + head.body_len
-                if next > to { break }
+                if next > to { return (at, false, true) }
                 res_begin(mut res, head.method == Method.Head, !head.keep_alive)
                 let path = head.target.off.to_u64()
                 let m = find_route(routes, head.method, buf, path, path + head.path_len.to_u64(), mut params)

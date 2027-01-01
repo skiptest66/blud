@@ -30,6 +30,7 @@ priv struct Conn {
     /// Close once the reply is out.
     last: bool = false
     closing: bool = false
+    body: Body = Body {}
 }
 
 /// `op << 56 | gen << 32 | slot`, below `std.sys.URING_USER_DATA_MAX`.
@@ -68,5 +69,6 @@ priv fn close_slot(mut conns: Vec<Conn>, mut free: Vec<u32>, slot: u64) needs { 
     conns[slot].ready = false
     conns[slot].last = false
     conns[slot].closing = false
+    conns[slot].body = Body {}
     free.push(slot.to_u32())
 }
