@@ -9,8 +9,10 @@
 /// `/pass` answers `ok` from a helper, and needs one.
 /// `POST /echo` answers the request body, and `POST /pass` the same from a helper.
 /// `/decode/{value}` answers what `param_str`, `query_param` and `cookie` give.
+/// With `DIR`, `/file/*name` answers the file of that directory and `/copy/{kb}` that many KB from a
+/// buffer in memory.
 ///
-/// Run: `app PORT WORKERS [IDLE_SECS [HELPERS]]`, listening on 127.0.0.1.
+/// Run: `app PORT WORKERS [IDLE_SECS [HELPERS [DIR]]]`, listening on 127.0.0.1.
 namespace bench_app
 
 const ROOT: u32 = 0
@@ -25,6 +27,20 @@ const SLOW_LATER: u32 = 41
 const PASS: u32 = 42
 const DECODE: u32 = 43
 const ECHO: u32 = 44
+const FILE: u32 = 45
+const COPY: u32 = 46
+
+/// The KB that `/copy/{kb}` can answer.
+const COPY_MAX: u64 = 256
+
+/// `/file/*name`: the file, by the name as it was sent, or decoded if it has an escape. With the query
+/// `cc` the reply gets a `Cache-Control`.
+priv fn send_named(req: blud.Req, mut res: blud.Res) {
+    if std.bytes.eq(req.query(), "cc") { res.header("Cache-Control", "max-age=60") }
+    let raw = req.param(0)
+    if std.bytes.find_byte_opt(raw, '%') is .None { return res.file(req, raw) }
+    res.file(req, req.param_str(0) ?? "")
+}
 
 /// The route id and the parameters, with spaces between.
 priv fn describe(mut out: std.bytes.Bytes, req: blud.Req) {
@@ -85,10 +101,12 @@ priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError> needs { std.s
 }
 
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { std.sys.Net, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
 {
     let id = w.id()
     let out = std.bytes.Bytes.with_capacity(256)
+    let kept = std.bytes.Bytes.new()
+    kept.resize(COPY_MAX * 1024, 'x')
     w.run() { req, mut res =>
         match req.route() {
             ROOT => {
@@ -125,6 +143,11 @@ priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
             BIG => res.write(200, "text/plain") { mut body => table.push_big(mut body) }
             SLOW => nap(req, mut res)
             ECHO => res.bytes(req.body())
+            FILE => send_named(req, mut res)
+            COPY => match req.param_u64(0) {
+                .Some(kb) if kb <= COPY_MAX => res.text(kept.view_of()[0..kb * 1024])
+                _ => res.status(404)
+            }
             DECODE => decode_values(req, mut res, mut out)
             SLOW_LATER | PASS => res.later()
             _ => {
@@ -139,13 +162,13 @@ priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let args: Vec<str> = std.os.args()
-        let given = args.len() >= 2 && args.len() <= 4
+        let given = args.len() >= 2 && args.len() <= 5
         let port: u16 = if given { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
         let workers: u64 = if given { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
         let idle: i64 = if given && args.len() >= 3 { std.num.parse_i64(args[2]) ?? 0 } else { 60 }
-        let helpers: u64 = if args.len() == 4 { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
+        let helpers: u64 = if args.len() >= 4 { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
         if port == 0 || workers == 0 || idle <= 0 {
-            std.sys.Stdio.eprintln("usage: app PORT WORKERS [IDLE_SECS [HELPERS]]")
+            std.sys.Stdio.eprintln("usage: app PORT WORKERS [IDLE_SECS [HELPERS [DIR]]]")
             return 2
         }
         let routes = blud.Routes.new()
@@ -158,6 +181,11 @@ pub fn main() -> u8 {
         routes.post("/pass", PASS)
         routes.post("/echo", ECHO)
         routes.get("/decode/{value}", DECODE)
+        if args.len() == 5 {
+            routes.files(args[4])
+            routes.get("/file/*name", FILE)
+            routes.get("/copy/{kb}", COPY)
+        }
         try {
             let options = blud.Options { port, workers, idle_secs: idle, helpers }
             blud.serve_with(options, routes, worker, helper)?

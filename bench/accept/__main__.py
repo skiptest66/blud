@@ -6,6 +6,7 @@
     python3 -I bench/accept PORT helpers   against `app PORT 1 1 4`: handlers that wait
     python3 -I bench/accept PORT rival P2  `/json` has the same bytes as the rival on port P2
     python3 -I bench/accept PORT stop APP  starts APP itself, on the ports after PORT: how it stops
+    python3 -I bench/accept PORT files APP  the same, with a directory of files: what `Res.file` sends
 """
 import sys
 
@@ -14,6 +15,7 @@ if len(sys.argv) < 2:
 
 import basic
 import bodies
+import files
 import stop
 import waiting
 
@@ -30,6 +32,8 @@ match sys.argv[2:]:
         bodies.check_chunks([b"/echo", b"/pass"])
     case ["stop", app]:
         stop.run(app)
+    case ["files", app]:
+        files.run(app)
     case ["rival", port]:
         basic.check_rival(int(port))
     case _:

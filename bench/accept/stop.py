@@ -9,16 +9,17 @@ from client import GET, OK, PORT, dial, reply
 
 
 class Server:
-    """`app PORT WORKERS IDLE_SECS HELPERS`, on a port of its own."""
+    """`app PORT WORKERS IDLE_SECS HELPERS [DIR]`, on a port of its own."""
     last = PORT
     started = []
 
-    def __init__(self, app, workers=1, helpers=0, port=None):
+    def __init__(self, app, workers=1, helpers=0, port=None, idle=60, directory=()):
         if port is None:
             Server.last += 1
             port = Server.last
         self.port = port
-        self.process = subprocess.Popen([app, str(port), str(workers), "60", str(helpers)], stderr=subprocess.PIPE)
+        command = [app, str(port), str(workers), str(idle), str(helpers), *directory]
+        self.process = subprocess.Popen(command, stderr=subprocess.PIPE)
         Server.started.append(self.process)
 
     def ready(self):
@@ -30,6 +31,9 @@ class Server:
             except OSError:
                 time.sleep(0.01)
         raise AssertionError(f"nothing listens on {self.port}")
+
+    def dial(self):
+        return dial(self.port)
 
     def signal(self, sig=signal.SIGTERM):
         self.process.send_signal(sig)

@@ -1,0 +1,27 @@
+/// The table of files: the lookup by name and the tags of `If-None-Match`.
+namespace blud
+
+priv fn row(name: str) -> File {
+    File { name: name.clone(), etag: "", lines: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+}
+
+test "every name of tables of 0 to 20 files is found, and no other" {
+    // Sorted, with names that begin each other.
+    let names = ["a", "a.js", "a.js.br", "a.js.gz", "a/b", "ab", "b", "b/", "c", "cc", "ccc", "d/e/f", "d/e/g",
+        "e", "f", "g", "h", "i", "j", "k"]
+    for count in 0..=names.len() {
+        let files: Vec<File> = []
+        for i in 0..count { files.push(row(names[i])) }
+        for i in 0..names.len() {
+            let want: Option<u64> = if i < count { .Some(i) } else { .None }
+            assert find_file(files, names[i]) == want
+        }
+        for other in ["", "A", "a.", "a.js.", "a/", "a/bb", "d", "d/e", "z"] { assert find_file(files, other) is .None }
+    }
+}
+
+test "If-None-Match names a file by its tag: alone, in a list, after W/ and as *" {
+    let tag = "\"5-7\""
+    for given in ["\"5-7\"", "\"x\", \"5-7\"", "\"5-7\", \"x\"", "W/\"5-7\"", "*"] { assert has_tag(given, tag) }
+    for given in ["", "5-7", "\"15-7\"", "\"5-70\"", "\"5-7", "**", "\"x\""] { assert !has_tag(given, tag) }
+}

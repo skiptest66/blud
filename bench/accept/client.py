@@ -21,7 +21,7 @@ def reply(f, head_only=False):
         assert line, f"closed inside a reply: {head!r}"
         head += line
     status = int(head.split()[1])
-    if status == 100:
+    if status in (100, 304):
         return status, head
     length = int(re.search(rb"Content-Length: +(\d+)", head)[1])
     return status, head if head_only else head + f.read(length)

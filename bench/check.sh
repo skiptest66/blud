@@ -48,8 +48,8 @@ mode() {
     return $status
 }
 
-step "bench/accept: plain, workers, idle, helpers, stop"
-names=(plain workers idle helpers stop)
+step "bench/accept: plain, workers, idle, helpers, stop, files"
+names=(plain workers idle helpers stop files)
 (mode 24611 plain 1) >"$out/plain.log" 2>&1 &
 pids=($!)
 (mode 24612 workers 2) >"$out/workers.log" 2>&1 &
@@ -60,6 +60,9 @@ pids+=($!)
 pids+=($!)
 # `stop` starts its own servers, on the ports after this one.
 timeout -s INT 120 python3 -I bench/accept 24620 stop "$out/app" >"$out/stop.log" 2>&1 &
+pids+=($!)
+# So does `files`, with a directory that it writes and removes.
+timeout -s INT 120 python3 -I bench/accept 24640 files "$out/app" >"$out/files.log" 2>&1 &
 pids+=($!)
 
 failed=()

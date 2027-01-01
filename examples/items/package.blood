@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     entry: "items.main"
     deps: [
-        Dep { name: "blud", caps: [.Clock, .Net, .Process, .Scheduler] }
+        Dep { name: "blud", caps: [.Clock, .Fs, .Net, .Process, .Scheduler] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

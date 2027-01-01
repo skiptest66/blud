@@ -40,6 +40,8 @@ pub struct Routes {
     priv text: std.bytes.Bytes
     /// The first pattern that was refused.
     priv bad: Option<str> = .None
+    /// The directory of the files that `Res.file` sends.
+    priv dir: Option<str> = .None
 }
 
 /// What a path matched. `id` is `NO_ID` when `leaf` has no route for the method.
@@ -59,6 +61,11 @@ pub fn Routes.new() -> Routes {
         text: std.bytes.Bytes.new(),
     }
 }
+
+/// Lets `Res.file` send the files below `dir`, as they are when the server starts: a file added later
+/// is not found. Names that begin with a dot and links to directories are left out. `serve` fails if
+/// the directory cannot be read.
+pub fn Routes.files(mut r: Routes, dir: str) { r.dir = .Some(dir.clone()) }
 
 /// Sends `method` requests whose path matches `pattern` to the handler as route `id`, which must
 /// not be `u32.MAX`. The names in `{name}` and `*name` are documentation: parameters are numbered.

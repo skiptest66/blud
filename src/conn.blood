@@ -83,3 +83,33 @@ priv fn close_slot(mut conns: Vec<Conn>, mut free: Vec<u32>, slot: u64) needs { 
     conns[slot].lingering = false
     free.push(slot.to_u32())
 }
+
+/// Closes `slot`, after the pending poll has ended. Never called while a `SEND` is in flight.
+priv fn start_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
+    if w.conns[slot].closing { return }
+    w.conns[slot].closing = true
+    if !w.conns[slot].armed {
+        finish_close(mut w, slot)
+        return
+    }
+    let target = user_data(OP_POLL, w.conns[slot].gen, slot)
+    let ud = user_data(OP_CANCEL, w.conns[slot].gen, slot)
+    if !w.ring.push_cancel_raw(target, ud) {
+        let _ = w.ring.submit_and_wait(0)
+        if !w.ring.push_cancel_raw(target, ud) {
+            // `shutdown` does not end a multishot poll, it only posts one more event. The slot stays
+            // open so that this event reads the end and closes again.
+            if w.conns[slot].fd is .Some(fd) {
+                if std.sys.Net.native_fd(fd) is .Some(native) { w.ring.shutdown_rdwr(native) }
+            }
+            w.conns[slot].closing = false
+        }
+    }
+}
+
+priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
+    if w.conns[slot].lingering { w.lingering -= 1 }
+    close_slot(mut w.conns, mut w.free, slot)
+    w.live -= 1
+    if !w.accepting { arm_accept(mut w) }
+}

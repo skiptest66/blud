@@ -3,5 +3,5 @@ Package {
     name: "bench_app"
     version: "0.1.0"
     entry: "bench_app.main"
-    deps: [Dep { name: "blud", caps: [.Clock, .Net, .Process, .Scheduler] }, Dep { name: "table" }]
+    deps: [Dep { name: "blud", caps: [.Clock, .Fs, .Net, .Process, .Scheduler] }, Dep { name: "table" }]
 }

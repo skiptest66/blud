@@ -36,6 +36,8 @@ pub struct Res {
     priv draining: bool = false
     /// A request was refused, until the worker has taken note.
     priv rejected: bool = false
+    /// The table that `file` looks in, sorted by name.
+    priv files: Vec<File> = []
 }
 
 priv fn content_type(kind: Kind) -> str {

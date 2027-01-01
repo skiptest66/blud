@@ -3,5 +3,5 @@ Package {
     name: "blud"
     version: "0.1.0"
     src: "src"
-    caps: [.Clock, .Net, .Process, .Scheduler]
+    caps: [.Clock, .Fs, .Net, .Process, .Scheduler]
 }

@@ -39,7 +39,7 @@ priv linear struct Loop {
 priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
     needs { std.sys.Net, std.sys.Clock }
 {
-    let Worker { listener, options, routes, jobs, port, .. } = move w
+    let Worker { listener, options, routes, jobs, port, files, .. } = move w
     let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
         .Some(native) => std.sys.Uring.open(native)
         .None => .None
@@ -54,12 +54,14 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
         .Some(ring) => {
             // Accepted sockets inherit TCP_NODELAY from the listener.
             if std.sys.Net.native_fd(listener) is .Some(native) { ring.tune_tcp(native) }
+            let res = res_new(options.helpers > 0)
+            res.files = move files
             let lp = Loop {
                 ring: move ring,
                 listener: .Some(move listener),
                 options,
                 routes,
-                res: res_new(options.helpers > 0),
+                res,
                 rx: std.bytes.Bytes.with_capacity(RX_CAP),
                 pool: pool_new(),
                 conns: [],
@@ -157,36 +159,6 @@ priv fn arm_poll(mut w: Loop, slot: u64) needs { std.sys.Net } {
     }
     w.conns[slot].armed = queued
     if !queued { start_close(mut w, slot) }
-}
-
-/// Closes `slot`, after the pending poll has ended. Never called while a `SEND` is in flight.
-priv fn start_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
-    if w.conns[slot].closing { return }
-    w.conns[slot].closing = true
-    if !w.conns[slot].armed {
-        finish_close(mut w, slot)
-        return
-    }
-    let target = user_data(OP_POLL, w.conns[slot].gen, slot)
-    let ud = user_data(OP_CANCEL, w.conns[slot].gen, slot)
-    if !w.ring.push_cancel_raw(target, ud) {
-        let _ = w.ring.submit_and_wait(0)
-        if !w.ring.push_cancel_raw(target, ud) {
-            // `shutdown` does not end a multishot poll, it only posts one more event. The slot stays
-            // open so that this event reads the end and closes again.
-            if w.conns[slot].fd is .Some(fd) {
-                if std.sys.Net.native_fd(fd) is .Some(native) { w.ring.shutdown_rdwr(native) }
-            }
-            w.conns[slot].closing = false
-        }
-    }
-}
-
-priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
-    if w.conns[slot].lingering { w.lingering -= 1 }
-    close_slot(mut w.conns, mut w.free, slot)
-    w.live -= 1
-    if !w.accepting { arm_accept(mut w) }
 }
 
 /// Whether `slot` holds an open connection that has been quiet for too long. While draining, one

@@ -1,0 +1,115 @@
+/// Files that `Res.file` sends. They are read once, before the server binds: the name a request gives
+/// is only looked up in that table, so no path of a client reaches the file system.
+namespace blud
+
+/// Where the lines after `Date` start in a template.
+priv const DATE_END: u64 = DATE_AT + 31
+
+/// One file below the directory of `Routes.files`.
+priv struct File {
+    /// Its path below the directory, with `/` between the parts.
+    name: str
+    /// Its length and modification time in ns, in quotes.
+    etag: str
+    /// The header lines from `Content-Type` to `Content-Length` and `ETag`, each with its line end.
+    lines: std.bytes.Bytes
+    body: std.bytes.Bytes
+}
+
+priv fn media_type(name: str) -> str {
+    let kind = std.mime.from_path(name) ?? "application/octet-stream"
+    if kind.starts_with("text/") { "$kind; charset=utf-8" } else { kind.clone() }
+}
+
+priv fn head_lines(kind: str, len: u64, etag: str) -> std.bytes.Bytes {
+    let lines = std.bytes.Bytes.new()
+    lines.push_str("Content-Type: $kind\r\nContent-Length: $len\r\nETag: $etag\r\n")
+    lines
+}
+
+priv fn add_file(path: str, name: str, st: std.sys.Stat, mut files: Vec<File>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut body)?
+    let etag = "\"${body.len()}-${st.modified.ns}\""
+    let lines = head_lines(media_type(name), body.len(), etag)
+    files.push(File { name: name.clone(), etag, lines, body: move body })
+}
+
+/// The metadata of what `path` leads to. None for a link that leads nowhere.
+priv fn target_of(path: str, link: bool) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(st) => .Some(st)
+        .Err(e) => if link { .None } else { fail e }
+    }
+}
+
+/// Adds the files below `dir`, their names starting with `prefix`. A link counts as what it leads to,
+/// unless that is a directory.
+priv fn scan_dir(dir: str, prefix: str, mut files: Vec<File>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.starts_with(".") { continue }
+        let path = "$dir/${e.name}"
+        let name = "$prefix${e.name}"
+        if e.kind == std.sys.FileKind.Dir {
+            scan_dir(path, "$name/", mut files)?
+            continue
+        }
+        let .Some(st) = target_of(path, e.kind == std.sys.FileKind.Symlink)? else { continue }
+        if st.kind == std.sys.FileKind.File { add_file(path, name, st, mut files)? }
+    }
+}
+
+/// The table for the directory of `Routes.files`, sorted by name. Empty without one.
+priv fn load_files(dir: Option<str>) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<File> = []
+    if dir is .Some(root) {
+        scan_dir(root, "", mut files)?
+        files.sort_by() { a, b => std.bytes.cmp(a.name, b.name) }
+    }
+    files
+}
+
+/// The row of the file called `name` in `files`, which is sorted by name.
+priv fn find_file(files: Vec<File>, name: [u8]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = files.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let have: [u8] = files[mid].name
+        match std.bytes.cmp(have, name) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+/// Whether `If-None-Match: given` names `etag`, which has its quotes: also in a list and after `W/`.
+priv fn has_tag(given: [u8], etag: str) -> bool {
+    std.bytes.eq(given, "*") || std.bytes.find(given, 0, given.len(), etag) < given.len()
+}
+
+/// Replies with the file called `name`, a path below the directory of `Routes.files` without a leading
+/// slash. 404 if there is none, 304 if `req` says that the client has it. Headers such as
+/// `Cache-Control` are added before, with `header`.
+pub fn Res.file(mut r: Res, req: Req, name: [u8]) {
+    if r.done { return }
+    let .Some(i) = find_file(r.files, name) else {
+        r.extra.clear()
+        return r.status(404)
+    }
+    if req.header("if-none-match") is .Some(given) && has_tag(given, r.files[i].etag) {
+        r.extra.push_str("ETag: ")
+        r.extra.push_str(r.files[i].etag)
+        r.extra.push_str("\r\n")
+        return r.status(304)
+    }
+    r.done = true
+    r.out.push_bytes(r.heads[0].view_of()[0..DATE_END])
+    r.out.push_bytes(r.files[i].lines.view_of())
+    if r.close { r.out.push_str("Connection: close\r\n") }
+    end_headers(mut r)
+    if r.head_only { return }
+    r.out.push_bytes(r.files[i].body.view_of())
+}
