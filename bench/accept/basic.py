@@ -3,6 +3,7 @@ import json
 import pathlib
 import re
 
+import bodies
 from client import GET, PORT, allocs, ask, body_of, dial, expect_ok, expect_refused, reply
 
 TABLE = pathlib.Path(__file__).parent.parent / "table" / "table.blood"
@@ -176,3 +177,4 @@ def run():
     check_unmatched()
     check_allocs()
     check_large()
+    bodies.check_decoded()

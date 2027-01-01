@@ -7,6 +7,7 @@
 /// object, to tell its allocations from those of writing it, and `POST /?sleep` blocks for 5 s.
 /// `/slow/{ms}` sleeps and answers `ok`: on a helper if there are any, else on the worker.
 /// `/pass` answers `ok` from a helper, and needs one.
+/// `/decode/{value}` answers what `param_str`, `query_param` and `cookie` give.
 ///
 /// Run: `app PORT WORKERS [IDLE_SECS [HELPERS]]`, listening on 127.0.0.1.
 namespace bench_app
@@ -21,6 +22,7 @@ const BIG: u32 = 5
 const SLOW: u32 = 40
 const SLOW_LATER: u32 = 41
 const PASS: u32 = 42
+const DECODE: u32 = 43
 
 /// The route id and the parameters, with spaces between.
 priv fn describe(mut out: std.bytes.Bytes, req: blud.Req) {
@@ -31,6 +33,27 @@ priv fn describe(mut out: std.bytes.Bytes, req: blud.Req) {
         out.push_byte(' ')
         out.push_bytes(p)
     }
+}
+
+/// `=` and the value, or `-` for none, and a line end.
+priv fn push_value(mut out: std.bytes.Bytes, value: Option<str>) {
+    match value {
+        .Some(v) => { out.push_byte('='); out.push_str(v) }
+        .None => out.push_byte('-')
+    }
+    out.push_byte('\n')
+}
+
+/// `/decode/{value}`: one line each for the parameter, the query field `q` and the cookie `sid`.
+priv fn decode_values(req: blud.Req, mut res: blud.Res, mut out: std.bytes.Bytes) {
+    out.clear()
+    push_value(mut out, req.param_str(0))
+    push_value(mut out, req.query_param("q"))
+    match req.cookie("sid") {
+        .Some(v) => { out.push_byte('='); out.push_bytes(v) }
+        .None => out.push_byte('-')
+    }
+    res.text(out.view_of())
 }
 
 /// `POST /json`: decodes the object and answers `ok` if it is whole.
@@ -99,6 +122,7 @@ priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
             }
             BIG => res.write(200, "text/plain") { mut body => table.push_big(mut body) }
             SLOW => nap(req, mut res)
+            DECODE => decode_values(req, mut res, mut out)
             SLOW_LATER | PASS => res.later()
             _ => {
                 out.clear()
@@ -128,6 +152,7 @@ pub fn main() -> u8 {
         routes.post("/json", JSON)
         routes.get("/slow/{ms}", if helpers == 0 { SLOW } else { SLOW_LATER })
         routes.get("/pass", PASS)
+        routes.get("/decode/{value}", DECODE)
         try {
             let options = blud.Options { port, workers, idle_secs: idle, helpers }
             blud.serve_with(options, routes, worker, helper)?

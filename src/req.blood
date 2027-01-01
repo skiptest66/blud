@@ -65,3 +65,55 @@ pub fn Req.param_u64(r: Req, i: u64) -> Option<u64> {
     }
     if at == text.len() { .Some(n) } else { .None }
 }
+
+/// Path parameter `i` of the matched pattern, from 0, percent-decoded. None past the last one, and
+/// for a bad escape or bytes that are not UTF-8. A decoded `*name` may hold `/` and `..`.
+pub fn Req.param_str(r: Req, i: u64) -> Option<str> {
+    if i < r.params.len() { decoded(r.param(i), false) } else { .None }
+}
+
+/// The value of the first query field called `name`, percent-decoded and with `+` as a space. Empty
+/// for a field without `=`. None if there is no such field, and for a bad escape or bytes that are
+/// not UTF-8.
+pub fn Req.query_param(r: Req, name: str) -> Option<str> {
+    let query = r.query()
+    let at: u64 = 0
+    while at < query.len() {
+        let end = std.bytes.find_byte(query, at, query.len(), '&')
+        let eq = std.bytes.find_byte(query, at, end, '=')
+        if is_field(query[at..eq], name) { return decoded(query[std.num.min(eq + 1, end)..end], true) }
+        at = end + 1
+    }
+    .None
+}
+
+/// The value of the first cookie called `name`, as it was sent.
+pub fn Req.cookie(r: Req, name: str) -> Option<[u8]> from { r } {
+    let .Some(all) = r.header("cookie") else { return .None }
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), ';')
+        let (a, b) = trim_ows(all, at, end)
+        let eq = std.bytes.find_byte(all, a, b, '=')
+        if eq < b && std.bytes.eq(all[a..eq], name) { return .Some(all[eq + 1..b]) }
+        at = end + 1
+    }
+    .None
+}
+
+/// Whether the query key `raw` is `name`, also when it is escaped.
+priv fn is_field(raw: [u8], name: str) -> bool {
+    if std.bytes.eq(raw, name) { return true }
+    if std.bytes.find_byte2(raw, 0, raw.len(), '%', '+') == raw.len() { return false }
+    match decoded(raw, true) { .Some(key) => key == name, .None => false }
+}
+
+/// `raw` percent-decoded, in a `form` also with `+` as a space.
+priv fn decoded(raw: [u8], form: bool) -> Option<str> {
+    let text: Option<str> = try std.bytes.to_str(raw)
+    let .Some(plain) = text else { return .None }
+    if std.bytes.find_byte2(raw, 0, raw.len(), '%', if form { '+' } else { '%' }) == raw.len() { return .Some(plain) }
+    let out = ""
+    let done = if form { try std.url.decode_component(plain, mut out) } else { try std.url.decode_segment(plain, mut out) }
+    match done { .Ok(_) => .Some(out), .Err(_) => .None }
+}
