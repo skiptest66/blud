@@ -210,9 +210,9 @@ Nothing has to be set, and there is no switch. `serve` finds out once, at start,
 prints nothing itself, because that would put `std.sys.Stdio` into every application: ask `w.on_epoll()` in the worker
 function, as the example above does.
 
-Tested here with `bench/noring.c`, which makes the three io_uring calls fail as a seccomp filter does. None of the
-three cases above was tried itself. CI runs the release binary in a Docker container with the default profile
-(`bench/docker.sh`): there it runs on the fallback.
+Tested here with `bench/noring.c`, which makes the three io_uring calls fail as a seccomp filter does. CI runs
+the release binary in a Docker container with the default profile (`bench/docker.sh`): there it runs on the fallback.
+The other two cases were not tried.
 
 Server CPU ns per request for `/`, one worker, median of 14 rounds on one 4-CPU virtual machine
 ([bench/RESULTS.md](bench/RESULTS.md), phase 8). Both servers, `bench/app` and `pkg/http`, on both backends:
@@ -250,19 +250,16 @@ Tried without a password and without TLS.
 ## Using Blud from another project
 
 ```sh
-blood pkg add github:skiptest66/blud@0e0406fb00fea6a43704583b5cc2367fdb6fea5510defb408886ea2b09fa9d82 --caps Clock,Net,Process,Scheduler
+blood pkg add github:skiptest66/blud@b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca --caps Clock,Fs,Net,Process,Scheduler
 ```
 
-Blud needs `.Process` to take over the two signals. Since v0.2.0 it needs `.Fs` too, for files. A package that lists
-its own `caps` adds both there.
+Blud needs `.Process` to take over the two signals and `.Fs` for files. A package that lists its own `caps` adds both
+there.
 
-This line gives v0.1.0, whose API is the one before files and the fallback: no `Routes.files`, `Res.file`,
-`Worker.on_epoll` or `blud.Io`, no `.Fs` in `caps`, and no start without io_uring. The text above describes `main`,
-version 0.2.0, which is not tagged yet. [CHANGELOG.md](CHANGELOG.md) has the two lines an application changes.
-
-Blud alone is fetched, not what the examples need. The commit is the one of v0.1.0: once the tag exists on GitHub, `@v0.1.0`
-works in its place. While this repository is private,
-`gh auth setup-git` is needed too.
+The commit is the one of v0.2.0: once the tag exists on GitHub, `@v0.2.0` works in its place. v0.1.0 is commit
+`0e0406fb00fea6a43704583b5cc2367fdb6fea5510defb408886ea2b09fa9d82`, and [CHANGELOG.md](CHANGELOG.md) has the two lines
+that an application changes between them. Blud alone is fetched, not what the examples need. While this repository is
+private, `gh auth setup-git` is needed too.
 
 ## JSON and large replies
 

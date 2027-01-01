@@ -21,7 +21,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 6 The last percent | done: both parts stopped by their rules |
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
-| 9 | outlined in PLAN.md |
+| 9 A cheaper hand-over to helpers | screening |
 
 ## Done
 
@@ -39,9 +39,9 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 
 ## Next
 
-1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on the commit that the install line of
-   README.md names. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an
-   empty directory and name the tag in README.md.
+1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
+   name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
+   v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
 2. Phase 9 of PLAN.md, a cheaper hand-over to helpers, if its screening reaches the 20% of its stop rule.
 
 ## Phase 8 acceptance
@@ -207,7 +207,7 @@ Blood 0.0.30. Items 2 to 6 and 9 of phase 1 were tried in throwaway programs fir
 | 4 | Held in phase 1. The trait is gone |
 | 5 | Holds. `Req` borrows `rx` while `res` is written and the worker's locals are mutated in one call |
 | 6 | Holds, with a catch: `Vec<Conn>` takes `push` and `std.mem.replace`, but it is linear and must end in `drain_with`. `if x is .Some(f)` borrows, `match move x` consumes |
-| 9 | Holds. `.` is a workspace member beside nested members |
+| 9 A cheaper hand-over to helpers | screening |
 | 10 | Holds (`strace`): `io_uring_enter` with `GETEVENTS` and no `EXT_ARG`, no `fcntl` after an empty `recv` |
 | 11 | Holds: `/allocs` rose by 0 over 100,000 requests on 8 warm connections |
 | 1, 7, 8 | Not checked (they need the assembly) |
