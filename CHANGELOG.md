@@ -1,15 +1,34 @@
 # Changelog
 
-## Unreleased
+## v0.2.0
 
-**Breaking**
+**Breaking.** An application that used v0.1.0 changes two lines, and nothing else:
 
-- `std.sys.Fs` is in the `needs` of `Worker.run`, `serve` and `serve_with`, and `.Fs` in the `caps` of Blud. An
-  application adds `std.sys.Fs` to the `needs` of its worker function and of whoever calls `serve` or `serve_with`, and
-  `.Fs` to the `caps` of its `Dep` for Blud, also when it sends no file.
+1. In `package.blood`, `.Fs` joins the `caps` of the `Dep` for Blud:
+
+   ```blood
+   caps: [.Clock, .Fs, .Net, .Process, .Scheduler]
+   ```
+
+2. Each worker function takes the group of services that Blud uses, in place of its list:
+
+   ```blood
+   needs { blud.Io }
+   ```
+
+   Add what the function uses itself, for example `needs { blud.Io, std.sys.Stdio }`.
+
+Why: files need `std.sys.Fs` and the fallback `std.sys.Poll`, and a library cannot provide either to itself. `blud.Io`
+holds them all, so a service that Blud needs later does not change the line again. A function of your own that calls
+`serve` or `serve_with` needs `{ blud.Io, std.sys.Threads, std.sys.Signals }`; a `main` that provides `std.sys.Host`
+and `std.sys.Threads.Live` changes nothing. Helper functions do not change.
 
 **Added**
 
+- Where io_uring is blocked (a container's seccomp profile, `kernel.io_uring_disabled`, a kernel before 6.0), Blud runs
+  on `epoll` instead of failing at start. `Worker.on_epoll` says so. It takes more CPU per request than the ring: see
+  "Without io_uring" in [README.md](README.md).
+- `pub layer blud.Io`.
 - `Routes.files(dir)` and `Res.file(req, name)`: files of a directory, read or opened at start. `ETag` and 304, `HEAD`,
   `.br` and `.gz` files that lie beside a file. Files over 36 KiB go from the page cache to the socket with `sendfile`.
   Also from a helper.
@@ -18,11 +37,13 @@
 
 - Framing headers are recognised with fewer instructions.
 
-**Limits of files**
+**Limits**
 
-- The directory is read once, at start. There are no ranges, and nothing is compressed on the fly. A file that is not
-  in the page cache makes its worker wait. While a file is sent the idle timeout is 8 times `idle_secs`, and a very
-  slow reader is cut by it. More under "Files" in [README.md](README.md).
+- The directory of `Routes.files` is read once, at start. There are no ranges, and nothing is compressed on the fly. A
+  file that is not in the page cache makes its worker wait. While a file is sent the idle timeout is 8 times
+  `idle_secs`, and a very slow reader is cut by it (measured on the ring). More under "Files" in [README.md](README.md).
+- The fallback was tried with the io_uring calls blocked by a filter only: not yet under Docker, not with the sysctl and
+  not on an old kernel.
 
 ## v0.1.0
 

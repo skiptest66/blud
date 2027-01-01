@@ -3,6 +3,125 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### Phase 8: the epoll fallback
+
+The tree of phase 8 (`blud`) against `145f634` (`prev`, `/tmp/blud/app_p7`, byte for byte what `145f634` builds to).
+Server CPU ns per request, median [min-max] of 14 rounds of 0.7 s, one worker on CPU 0, client on 1-3, nothing else
+running. `blood build bench_app.main --release -o /tmp/blud/app_p8`, `bench/rival/stage.sh /tmp/blood /tmp/blud/rival_p8`,
+`cc -O2 -o /tmp/blud/noring bench/noring.c`, `python3 -I bench/accept/www.py /tmp/blud/www bench`.
+
+**On the ring: no loss in time that shows, and a few instructions more per request.**
+
+```text
+$ LOAD_PATH=/ bench/run.sh 14 0.7 "3 16 1;3 64 1;3 256 1;3 64 16" "prev=/tmp/blud/app_p7 %P 1" \
+      "blud=/tmp/blud/app_p8 %P 1" "prev-again=/tmp/blud/app_p7 %P 1" "blud-again=/tmp/blud/app_p8 %P 1"
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 16 1     prev         14  6720 [5486-7737]         148828 [129223-179641]           176     1.00  103
+3 16 1     blud         14  5956 [5554-7211]         167880 [138649-180016]           162     1.00  103
+3 16 1     prev-again   14  6664 [5461-8711]         150032 [114773-183090]           180     1.00  103
+3 16 1     blud-again   14  5926 [5435-7227]         166601 [138342-183929]           162     1.00  103
+3 256 1    prev         14  5142 [3180-13139]        207452 [75007-318847]            2208    0.99  103
+3 256 1    blud         14  4124 [2953-7594]         242454 [129772-338578]           1906    0.99  103
+3 256 1    prev-again   14  4526 [3200-12131]        216322 [82412-312379]            2069    1.00  103
+3 256 1    blud-again   14  4943 [3312-10172]        202272 [95480-297530]            2057    0.99  103
+3 64 1     prev         14  4250 [3267-5733]         235405 [174384-301712]           498     1.00  103
+3 64 1     blud         14  3744 [3461-4477]         267137 [223329-288884]           400     1.00  103
+3 64 1     prev-again   14  3815 [3508-6523]         262058 [153286-285051]           386     1.00  103
+3 64 1     blud-again   14  3976 [3537-8863]         251614 [112803-282678]           396     1.00  103
+3 64 16    prev         14  303 [271-513]            3279590 [1893991-3653610]        597     1.00  103
+3 64 16    blud         14  290 [270-595]            3406800 [1681044-3704940]        502     1.00  103
+3 64 16    prev-again   14  323 [265-428]            3076506 [2336156-3776701]        612     1.00  103
+3 64 16    blud-again   14  320 [276-393]            3125938 [2542329-3623976]        546     1.00  103
+```
+
+No claim either way at 16 connections: here `blud` is lower than `prev`, in a run of the same table before the last
+change it was not (5958 and 6240 against 5960 and 5744).
+
+**Stop rule, instructions.** `valgrind --tool=callgrind` runs the server on its ring, `callgrind_control -z` and `-d`
+enclose 400 rounds of 16 pipelined `GET /` on each of 8 connections. User-space instructions per request, three
+interleaved runs:
+
+| | run 1 | run 2 | run 3 | median |
+|---|---|---|---|---|
+| `prev` | 997.8 | 1005.0 | 994.2 | 997.8 |
+| `blud` | 1009.0 | 1014.2 | 1007.3 | **1009.0** |
+| `blud` before `@inline(never)` on `read_some` | 1012.4 | 1014.4 | 1010.6 | 1012.4, over the limit |
+
+The limit is a median of 1010, so it **passes by 1.0**, which is less than the runs differ by, and one run of three is
+over it. The count moves with how many requests a turn holds. With one connection and one batch of 16 in flight it
+repeats to 0.05: `prev` 1065.55, `blud` 1069.76 (+4.2), and 1071.82 (+6.3) before the change. What is left is mostly
+the ring held in a `Vec`: at each use a length test for the backend and another for the index. The time half of the rule
+(both medians of `blud` more than 5% above both of `prev` at `3 64 1` or `3 64 16`) is not met: no median of `blud` is
+above both.
+
+`bench/micro`, `answer_all` alone with `bench/headers.txt`, median of 14 interleaved runs of the minimum, before and
+after: 98.7 and 98.7 ns for `GET /`, 117.8 and 117.8 ns for the parameter route.
+
+**The fallback.** `epoll` is `blud` under `noring`, `rival-noring` is `pkg/http` under it, which then runs on `epoll`.
+Checked once in `/proc/PID/fd`: under `noring` both hold an `eventpoll` and no `io_uring`, without it an `io_uring`.
+
+```text
+$ LOAD_PATH=/ bench/run.sh 14 0.7 "3 16 1;3 64 1;3 256 1;3 64 16" "epoll=/tmp/blud/noring /tmp/blud/app_p8 %P 1" \
+      "blud=/tmp/blud/app_p8 %P 1" "rival=/tmp/blud/rival_p8 %P" "rival-noring=/tmp/blud/noring /tmp/blud/rival_p8 %P" \
+      "epoll-again=/tmp/blud/noring /tmp/blud/app_p8 %P 1"
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 16 1     epoll        14  7362 [6926-10774]        135080 [92802-143651]            255     1.00  103
+3 16 1     blud         14  6036 [5226-6955]         165656 [143766-188564]           168     1.00  103
+3 16 1     rival        14  8698 [7695-11397]        114950 [87719-129940]            212     1.00  103
+3 16 1     rival-noring 14  7734 [6949-9357]         129320 [105322-143858]           280     1.00  103
+3 16 1     epoll-again  14  7244 [6613-8991]         138042 [111200-152956]           265     1.00  103
+3 256 1    epoll        14  4318 [3602-12364]        233260 [80864-281534]            1969    1.00  103
+3 256 1    blud         14  3782 [3197-5671]         264389 [173788-308254]           1666    1.00  103
+3 256 1    rival        14  6664 [6135-9144]         148948 [110513-162975]           2702    1.00  103
+3 256 1    rival-noring 14  5864 [4229-11771]        170728 [83723-238984]            2251    1.00  103
+3 256 1    epoll-again  14  4813 [3160-11167]        207736 [89536-316392]            1832    1.00  103
+3 64 1     epoll        14  5043 [4623-6803]         197027 [146971-216260]           600     1.00  103
+3 64 1     blud         14  3808 [3425-5112]         262554 [195568-291877]           326     1.00  103
+3 64 1     rival        14  8199 [7669-9458]         121536 [105703-129213]           880     1.00  103
+3 64 1     rival-noring 14  5800 [4623-7870]         171224 [127039-216275]           667     1.00  103
+3 64 1     epoll-again  14  4927 [4406-9705]         203035 [101543-226917]           616     1.00  103
+3 64 16    epoll        14  432 [368-586]            2312116 [1705121-2721893]        782     1.00  103
+3 64 16    blud         14  304 [269-442]            3281002 [2230088-3775068]        516     1.00  103
+3 64 16    rival        14  540 [494-716]            1851058 [1396894-2022643]        955     1.00  103
+3 64 16    rival-noring 14  736 [605-882]            1359164 [1133267-1653735]        1311    1.00  103
+3 64 16    epoll-again  14  460 [392-804]            2170611 [1226383-2551989]        810     1.00  103
+```
+
+On `epoll` Blud takes less CPU than `pkg/http` on either of its backends at all four loads; against `pkg/http` on
+`epoll` by 5% at 16 connections, 13% at 64, 18% at 256 (ranges overlap widely) and 37% at depth 16, by the higher of
+its two medians. Against its own ring it takes 20 to 22% more at 16 connections, 29 to 32% more at 64, 14 to 27% at 256
+and 42 to 51% more at depth 16.
+
+A request that goes to a helper (`app %P 1 60 4`), a 100 KB reply from memory and a file of 100 KB
+(`app %P 1 60 0 /tmp/blud/www`, `rival %P 1 /tmp/blud/www`), at `3 64 1`:
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /pass
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     epoll        14  8068 [7830-9910]         123954 [102337-126850]           803     1.00  103
+3 64 1     blud         14  6432 [5978-9817]         155467 [100377-167249]           715     1.00  103
+3 64 1     epoll-again  14  8298 [7789-9842]         119499 [101584-126526]           864     1.00  103
+3 64 1     blud-again   14  6498 [6209-7981]         153849 [125277-161034]           752     1.00  103
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /copy/100
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     epoll        14  21634 [17365-23829]      46212 [41349-56854]              2242    1.00  102506
+3 64 1     blud         14  24070 [22243-40459]      40330 [23298-43661]              2048    0.96  102506
+3 64 1     epoll-again  14  21562 [18107-40313]      46110 [24797-54411]              2370    1.00  102506
+3 64 1     blud-again   14  23478 [20637-28748]      40719 [32789-48446]              2009    0.96  102506
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /file/f100.txt
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     epoll        14  12660 [10414-23946]      78970 [41158-97057]              1586    1.00  102557
+3 64 1     blud         14  12663 [11936-17800]      78462 [56166-83629]              1066    1.00  102557
+3 64 1     rival        14  29766 [28510-48867]      33050 [19291-34067]              2864    0.97  102656
+3 64 1     rival-noring 14  29668 [28039-41114]      33437 [24315-35654]              2486    1.00  102656
+3 64 1     epoll-again  14  12854 [10003-18422]      78278 [54272-99943]              1494    1.00  102557
+```
+
+A request that waits for a helper costs 25 to 28% more on `epoll`. The 100 KB reply from memory takes 8 to 10% less there, where it is
+sent at once instead of through the ring. The file costs the same, and less than half of what `pkg/http` takes.
+
 ### Phase 7: after the review
 
 The committed phase 7 (`before`, 8eddb79) against the same with the fixes: about 1 MiB of files per turn of a

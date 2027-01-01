@@ -3,10 +3,11 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: phase 7. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
+**State: phase 8. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
 out, large replies, several workers, helper threads for handlers that wait, decoded parameters and cookies, chunked
-request bodies, `Expect: 100-continue`, a graceful stop and files from a directory run. Measured against
-`pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).** See [PROGRESS.md](PROGRESS.md).
+request bodies, `Expect: 100-continue`, a graceful stop, files from a directory and a fallback to `epoll` where
+io_uring is blocked run. Measured against `pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).** See
+[PROGRESS.md](PROGRESS.md).
 
 ## Example
 
@@ -28,8 +29,9 @@ priv fn host(mut res: blud.Res) needs { std.sys.Fs } {
 
 /// Runs on each worker's thread. Its locals are the worker's own state.
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    needs { blud.Io, std.sys.Stdio }
 {
+    if w.id() == 0 && w.on_epoll() { std.sys.Stdio.eprintln("hello: io_uring is blocked here, so it runs on epoll and takes more CPU") }
     let hits: u64 = 0
     w.run() { req, mut res =>
         hits += 1
@@ -57,6 +59,11 @@ A handler that blocks stops its whole worker: see the next section.
 
 `Options` has `addr` (127.0.0.1), `port` (8080), `workers` (1), `helpers` (0), `max_conns` per worker (16384),
 `max_body` (1 MiB), `idle_secs` (60) and `stop_secs` (10).
+
+A worker function says `needs { blud.Io }`: the group of services that Blud uses, today `std.sys.Net`, `Clock`, `Fs`
+and `Poll`. What Blud needs later is added to the group, so the line stays. A function of your own that calls `serve` or
+`serve_with` needs `{ blud.Io, std.sys.Threads, std.sys.Signals }`; `main` with `provide { std.sys.Host,
+std.sys.Threads.Live }` has them all.
 
 ## Reading a request
 
@@ -102,7 +109,7 @@ reply. Like a worker, a helper has a function of its own, which opens what the t
 
 ```blood
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    needs { blud.Io }
 {
     w.run() { req, mut res =>
         match req.route() {
@@ -184,17 +191,43 @@ Limits:
   for that long is closed. A very slow one is closed too: the server sees it take data only when a piece of the file
   goes through its ring, on loopback about every 1.2 MB. Measured there with a 20 MB file, for two minutes each: with
   `idle_secs` 2 a reader of 100 KB/s went on and one of 75 KB/s was cut, with 3 one of 75 went on and 50 was cut, with
-  10 one of 25 went on and 10 was cut. By that, the default of 60 cuts below about 3 KB/s (computed, not tried).
+  10 one of 25 went on and 10 was cut. By that, the default of 60 cuts below about 3 KB/s (computed, not tried). All of
+  this was measured on the ring only. On `epoll` each partial write counts as traffic, and where the bound lies there
+  was not measured.
 
 At 100 KB a file took 45% less CPU per request than the same bytes from memory ([bench/RESULTS.md](bench/RESULTS.md)).
 
-**What changed for every application**, also one that sends no file: `.Fs` is in the `caps` of Blud and of every `Dep`
-for it, and `std.sys.Fs` is in the `needs` of the worker function and of whoever calls `serve` or `serve_with`.
+## Without io_uring
 
-## Running in a container
+Blud runs on io_uring. Where it cannot open a ring, it runs on `epoll` with the same behaviour and takes more CPU per
+request. That is the case:
 
-io_uring is blocked by Docker's default seccomp profile, according to Docker's documentation (not tried here), and then
-`serve` fails at start. Allow `io_uring_setup`, `io_uring_enter` and `io_uring_register` in the profile.
+- in a container with Docker's default seccomp profile, which blocks io_uring according to Docker's documentation,
+- where the sysctl `kernel.io_uring_disabled` forbids it,
+- on a kernel before 6.0, which `std.sys.Uring` needs.
+
+Nothing has to be set, and there is no switch. `serve` finds out once, at start, and all workers do the same. Blud
+prints nothing itself, because that would put `std.sys.Stdio` into every application: ask `w.on_epoll()` in the worker
+function, as the example above does.
+
+Tested here with `bench/noring.c`, which makes the three io_uring calls fail as a seccomp filter does. None of the
+three cases above was tried itself. CI runs the release binary in a Docker container with the default profile
+(`bench/docker.sh`); that step has not run yet.
+
+Server CPU ns per request for `/`, one worker, median of 14 rounds on one 4-CPU virtual machine
+([bench/RESULTS.md](bench/RESULTS.md), phase 8). Both servers, `bench/app` and `pkg/http`, on both backends:
+
+| | 16 conns | 64 conns | 256 conns | 64 conns, 16 pipelined |
+|---|---|---|---|---|
+| Blud on the ring | 6036 | 3808 | 3782 | 304 |
+| Blud on `epoll` | 7362 | 5043 | 4318 | 432 |
+| `pkg/http` on its ring | 8698 | 8199 | 6664 | 540 |
+| `pkg/http` on `epoll` | 7734 | 5800 | 5864 | 736 |
+
+A request that waits for a helper took 8068 ns on `epoll` against 6432 on the ring; a 100 KB reply from memory took
+less on `epoll`, 21634 against 24070, and a 100 KB file the same, 12660 against 12663.
+
+For the ring in a container, allow `io_uring_setup`, `io_uring_enter` and `io_uring_register` in the seccomp profile.
 
 ## A database
 
@@ -222,8 +255,9 @@ blood pkg add github:skiptest66/blud@0e0406fb00fea6a43704583b5cc2367fdb6fea5510d
 
 Blud needs `.Process` to take over the two signals. A package that lists its own `caps` adds it there too.
 
-This line gives v0.1.0, whose API is the one before files: no `Routes.files` and no `Res.file`, and neither `.Fs` in
-`caps` nor `std.sys.Fs` in `needs`. The text above describes `main`.
+This line gives v0.1.0, whose API is the one before files and the fallback: no `Routes.files`, `Res.file`,
+`Worker.on_epoll` or `blud.Io`, no `.Fs` in `caps`, and no start without io_uring. The text above describes `main`,
+version 0.2.0, which is not tagged yet. [CHANGELOG.md](CHANGELOG.md) has the two lines an application changes.
 
 Blud alone is fetched, not what the examples need. The commit is the one of v0.1.0: once the tag exists on GitHub, `@v0.1.0`
 works in its place. While this repository is private,
@@ -267,7 +301,7 @@ allows.
 | `src/` | The library |
 | `examples/hello/` | A small application |
 | `examples/items/` | A JSON API over SQLite, with a helper thread |
-| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks (`accept/www.py` writes the files for them and for the benchmark), `check.sh` what CI runs, `load.c` client, `run.sh` driver, `headers.txt` browser headers for it, `micro/` `answer_all` without sockets, `probe.c` C reference server |
+| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks (`accept/www.py` writes the files for them and for the benchmark), `check.sh` what CI runs, `noring.c` blocks io_uring for a command, `docker.sh` runs the app in a container (CI), `load.c` client, `run.sh` driver, `headers.txt` browser headers for it, `micro/` `answer_all` without sockets, `probe.c` C reference server |
 
 ## Build and run
 
@@ -276,7 +310,10 @@ From the repository root, with the toolchain below on `PATH`:
 ```sh
 mkdir -p /tmp/blud
 blood check
-bench/check.sh    # check, lint, tests and the accept modes but `rival`, as CI runs them
+bench/check.sh    # check, lint, tests and the accept modes but `rival`, each on the ring and on epoll, as CI runs them
+
+# any server without io_uring: noring [-n] COMMAND [ARGUMENTS...], with EPERM, or ENOSYS after -n
+cc -O2 -o /tmp/blud/noring bench/noring.c
 
 # hello: on 127.0.0.1:8080, routes /, /users/{id} and /host
 blood build hello.main --release -o /tmp/blud/hello
@@ -314,7 +351,8 @@ The first `blood check` on a machine fetches `bsqlite`, which `examples/items` n
 
 ## Toolchain
 
-Linux x86-64 with AVX2, glibc 2.27+, Clang 16+ and io_uring. Blood is pinned to **v0.0.30**:
+Linux x86-64 with AVX2, glibc 2.27+ and Clang 16+. `bench/check.sh` also needs io_uring, for the runs on the ring.
+Blood is pinned to **v0.0.30**:
 
 ```sh
 git clone --depth 1 --branch v0.0.30 https://github.com/anomalyco/blood /tmp/blood

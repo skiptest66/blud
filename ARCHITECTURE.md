@@ -171,7 +171,7 @@ The pattern lives in `worker.blood` alone. Parser, router and writer see only by
 would have to be queued again every turn. The exceptions are turns in which nothing else might wake the worker in time:
 it stopped accepting (no descriptors left, or a stop), put a sweep off, or has no poll on its eventfd.
 
-### Without io_uring (phase 8, a prototype so far)
+### Without io_uring (phase 8)
 
 Containers often block io_uring, `kernel.io_uring_disabled` can, and `std.sys.Uring` needs Linux 6.0. `serve` finds that
 out once, before the workers start, and then all of them run on `std.sys.Poll`. An application can ask with
@@ -182,7 +182,9 @@ back in the form of a completion. So every rule about busy slots, parked request
 Two things differ on purpose. A reply is sent at once instead of being queued. And a connection is registered
 **level-triggered**, so after an answer nobody has to read again to learn that nothing is there.
 
-Server CPU ns per request for `/` (screening: 8 rounds of 0.5 s, 2.30 GHz Xeon; the last two rows 6 rounds, another run):
+The built version is measured in bench/RESULTS.md, phase 8. The choice between the two kinds of registration was made on
+the prototype, server CPU ns per request for `/` (screening: 8 rounds of 0.5 s, 2.30 GHz Xeon; the last two rows 6
+rounds, another run):
 
 | | 16 conns | 64 conns | 256 conns | 64 conns, 16 pipelined |
 |---|---|---|---|---|
@@ -488,10 +490,10 @@ with its reply. A decoded parameter is a `str` of its own, which allocates above
 | 22 | A library can provide `std.sys.Fs` to itself | Does not hold: the compiler refuses it, so a service that Blud uses is in the `needs` of its callers |
 | 23 | `sendfile` of `std` works on our non-blocking sockets and survives clients that leave | Holds: 300 clients that leave in the middle of 20 MB leave no descriptor behind (`bench/accept files`) |
 | 24 | Files cost requests without a file nothing | Holds within the noise (bench/RESULTS.md, phase 7) |
-| 25 | Without io_uring Blud fails cleanly at start | Holds with `EPERM` and with `ENOSYS`: exit 1 after 9 ms, with a message |
+| 25 | Without io_uring Blud fails cleanly at start | Held until phase 8, with `EPERM` and with `ENOSYS`. Now it runs on `epoll` with both |
 | 26 | A library can provide `std.sys.Poll` to itself | Does not hold, as with `Fs`. A group in `needs` makes up for it, see section 7 |
 | 27 | `epoll` is best used edge-triggered | Does not hold, see section 3 |
-| 28 | One event loop can serve the ring and `epoll` at no cost to the ring | Holds within the noise in the prototype: at depth 16 305, 287 and 299 ns against 306, 296 and 288 (14 rounds). All accept modes pass on both |
+| 28 | One event loop can serve the ring and `epoll` at no cost to the ring | Almost. No difference in time shows at depth 16 (290 and 320 ns against 303 and 323). In instructions the ring pays 4.2 per request with one batch in flight, and the plan's count is 1009 against a limit of 1010. `read_some` had to be kept out of line. All accept modes pass on both |
 
 Still **UNVERIFIED**:
 

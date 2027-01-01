@@ -4,7 +4,7 @@ Toolchain pin: Blood **v0.0.30** (source read at tag `v0.0.30`, commit `c28f090`
 the install. It was installed from the official installer on a cloud machine (Ubuntu 24.04, Clang 18.1.3), where a new
 `blood new` project checks, tests and runs. A new machine needs the steps in README.md.
 
-Phases 1 to 5b and 7 are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
+Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
 
 ## State
 
@@ -20,7 +20,7 @@ Phases 1 to 5b and 7 are written: `blood check` passes, `blood lint` has no find
 | 5c First tagged release, with tests | done and CI is green, except for the tag: see "Next" |
 | 6 The last percent | done: both parts stopped by their rules |
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
-| 8 Running where io_uring is blocked | in progress |
+| 8 Running where io_uring is blocked | coded and measured, not reviewed. Waits for the CI container step and, after the push, for fetching v0.2.0 |
 | 9 | outlined in PLAN.md |
 
 ## Done
@@ -35,16 +35,73 @@ Phases 1 to 5b and 7 are written: `blood check` passes, `blood lint` has no find
 - Phase 5: `Res.later`, `serve_with` and `Helper` (`src/helper.blood`, `src/answer.blood`), `examples/items`, and
   `accept.py PORT helpers`.
 - Phase 7: `Routes.files` and `Res.file` (`src/files.blood`), and `bench/accept PORT files APP`.
+- Phase 8: `src/poll.blood`, `blud.Io`, `Worker.on_epoll`, `bench/noring.c`, `bench/docker.sh`, version 0.2.0.
 
 ## Next
 
-1. The tag `v0.1.0` on commit `0e0406fb00fe`. This session may push branches but not tags (403), so the user creates it on
-   GitHub. Then check `blood pkg add github:skiptest66/blud@v0.1.0` from an empty directory and name the tag in README.md.
-   The same check with a commit in place of the tag passed: it fetched, built and answered.
-2. Phase 8, running where io_uring is blocked.
+1. Review of phase 8.
+2. Push, and watch CI: the step "Run it under Docker's default seccomp profile" (`bench/docker.sh`) has **not run yet**.
+3. With the pushed commit: put its hash in the install line of the README, and from an empty directory check that
+   `blood pkg add` fetches it and that the application runs under `bench/noring`.
+4. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on the commit of phase 8. This session may
+   push branches but not tags (403). Then check `blood pkg add github:skiptest66/blud@v0.1.0` from an empty directory and
+   name the tag in README.md.
 
-Phase 7 adds `std.sys.Fs` to the `needs` of `serve` and breaks v0.1.0 applications, so the tag goes on its commit above,
-not on `main`.
+## Phase 8 acceptance
+
+Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, on `6afd7ff` with the phase's changes. `bench/check.sh` passes in
+40 s (limit 50): check, lint with no findings, 51 tests, 7 of them also with `--fuzz 100`, and the six accept modes on the
+ring and again on `epoll` under `noring`, twelve runs at the same time. Each of the two runs of a mode has the same
+number of `ok` lines: plain 29, workers 1, idle 6, helpers 10, stop 13, files 17. `/allocs` rises by 0 on `epoll` too.
+The new check of `stop`, the same line on both:
+
+```text
+ok  with 64 descriptors 57 of 150 connections are answered, the rest once those leave
+```
+
+By hand:
+
+```text
+$ noring -n app 25821 1; accept 25821          29 ok, exit 0; the server held an eventpoll and no io_uring
+$ a bench app whose helper calls h.close() after 1.5 s, while GET /pass waits (3 runs each)
+ring:   closed 2.28 s after the start, helper closed at 1.5 s; received b''; next /pass: 503
+epoll:  closed 2.28 s after the start, helper closed at 1.5 s; received b''; next /pass: 503
+```
+
+The last item of the plan, fetching v0.2.0 by its commit, needs the push. Instead: v0.1.0's `examples/hello`, added with
+the README's line from GitHub, passes `blood check`. Repointed at a throwaway repository that holds this tree, it fails
+until exactly two things change: `.Fs` in the `caps` of the `Dep`, and `needs { blud.Io }` on the worker function. Then it
+answers on the ring and under `noring` (exit 0 after SIGTERM).
+
+`bench/docker.sh` ran against a stand-in for `docker` only, which puts the binary as PID 1 into a new PID namespace,
+with and without `noring`: both branches pass, and SIGTERM ends the server with status 0. There is no Docker daemon on
+this machine, so nothing is known yet about Docker's profile.
+
+**Benchmark** (bench/RESULTS.md, top). The ring: at `3 64 1` 3744 and 3976 ns against 4250 and 3815 for `145f634`, at
+depth 16 290 and 320 against 303 and 323. The fallback: 5043 ns at 64 connections against 3808 on the ring and 5800 for
+`pkg/http` on `epoll`, 432 against 304 and 736 at depth 16.
+
+**Stop rule:** passes, narrowly. The median of three runs of `blud` is 1009.0 instructions per request at depth 16
+(1009.0, 1014.2, 1007.3) against a limit of 1010, and `145f634` takes 997.8. The margin of 1.0 is smaller than the
+difference between runs, so another three could fail. The first version took 1012.4 and did not pass.
+
+Deviations:
+
+- `@inline(never)` on `read_some`, not in the plan. Without it the compiler inlines `read_some` into `pump` and leaves
+  `std.sys.Net.recv_upto` out of line: 2 instructions more per request. Tried besides and dropped, as they gained nothing:
+  a local for the backend, testing `epoll` instead of `ring`, `@cold` on the probe and on two functions of `poll.blood`,
+  a single caller of `std.sys.Uring.open` and `close`, and other inlining for `sent`, `push_reply`, `slot_of` and
+  `pump_once`.
+  `for x in mut` over the `Vec` and `view_of_mut()[0]` do not compile for a linear element.
+- `await_bytes` registers first and modifies if that fails, the other way round from the prototype, where every new
+  connection cost a failing `epoll_ctl` (`strace`: 2004 calls for 1000 connections, now 1003).
+- `bench/docker.sh` and its CI step are beyond PLAN.md.
+- The notice of `examples/hello` begins with `hello:`.
+- The idle timeout behaves differently for a slow reader on `epoll`, where each partial write counts as traffic. The
+  figures in README.md are the ring's, and say so.
+- A `git` repository with SHA-256 objects, as this one is, cannot be fetched by `blood pkg add` over `file://`, neither
+  by tag ("mismatched algorithms: client sha1; server sha256") nor by hash. From GitHub the README's line works. So the
+  form `@v0.1.0` should be checked once the tag exists, as "Next" says.
 
 ## Phase 7 acceptance
 
@@ -589,6 +646,9 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - The helper's handler runs after the worker's: what the first one did before `later`, apart from headers, stays done.
 - A helper that hangs holds its connection for good, and a client that leaves does not cancel the helper's work.
 - Not run: a helper or worker thread that cannot be spawned.
+- Not run: the fallback in a Docker container, under `kernel.io_uring_disabled` or on a kernel before 6.0. It ran with
+  the three io_uring calls blocked by a seccomp filter (`bench/noring.c`).
+- A worker that loses its ring after the probe fails with "io_uring is unavailable" and does not fall back.
 
 ## Open questions
 
