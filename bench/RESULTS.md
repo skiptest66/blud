@@ -142,10 +142,10 @@ load       name          n  cpu ns/request           requests/s                 
 ```
 
 **8 accepts are too few for many busy connections.** A turn takes at most one connection per accept in flight, and
-beside 1000 busy connections there are about 100 turns a second. Of 2000 new connections a second 8 accepts serve 412,
+beside 1000 busy connections there are some 50 to 80 turns a second. Of 2000 new connections a second 8 accepts serve 412,
 16 serve 1254, 32 serve 2160 (with a backlog), `epoll` 2042, and `e803ac6` served 3. Beside 256 at 5000 a second the
-rounds that miss the rate are 4, 1 and 0 of 10. With 32 no load of A differs from 8 by more than two runs of one binary
-differ, and the p99.9 at 1000 connections, where the client's own 1000 connects wait to be accepted, is 17 ms instead of
+rounds that miss the rate are 4, 1 and 0 of 10. With 32 the loads of A cost 2 to 9% more or less than with 8, 7% more at 16
+connections; the review ran that load again, each binary twice, and got 6318 and 6442 ns for 8, 6218 and 6575 for 32. And the p99.9 at 1000 connections, where the client's own 1000 connects wait to be accepted, is 17 ms instead of
 400. So 32 were merged (`ACCEPTS` in `src/accept.blood`).
 
 ```text

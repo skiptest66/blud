@@ -8,6 +8,8 @@
   a second are served, before about 1000. Beside 1000 busy ones 2000 a second are, before 3.
 - Beside several hundred busy connections a worker on the ring could go seconds without answering a helper's reply,
   taking a new connection, setting `Date`, ending idle connections or hearing a stop. Fixed.
+- A stop while the descriptors are used up no longer drops the connections that wait to be accepted: they get their turn
+  as others end.
 - After a silence longer than `idle_secs`, the sweep could close connections whose requests were just arriving, when the
   first of them came right before a whole second. Fixed.
 - Requests handed over with `Res.later` cost less CPU on a busy server: 22% less with 4 helpers and 37% less with 16, for

@@ -189,8 +189,8 @@ of phase 11) without a clock, a sweep or an accept. `std.sys.Uring` fixes the SQ
 completions are ready, so neither can be the bound. The turns of `poll.blood` end by themselves.
 
 **32 accepts are in flight,** because an accept takes one connection and is queued again a turn later. `std` has no
-multishot accept. Beside 1000 busy connections a worker makes about 100 turns a second: of 2000 new connections a second
-8 accepts served 412 and 16 served 1254; 32 kept up after a backlog, as `epoll` did (bench/RESULTS.md, phase 11b).
+multishot accept. Beside 1000 busy connections a worker makes some 50 to 80 turns a second by these numbers: of 2000 new connections a second
+8 accepts served 412 and 16 served 1254; 32 kept up apart from a backlog at the start (bench/RESULTS.md, phase 11b).
 
 ### Without io_uring (phase 8)
 

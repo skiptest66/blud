@@ -91,10 +91,10 @@ def check_max_conns(app):
     print("ok  `max_conns` 20: of 100 connections at once 20 are served and the rest closed, 3 times")
 
 
-def check_waiting(app, workers):
+def check_waiting(app, workers, descriptors=None):
     """Connections that wait to be accepted when the signal arrives are answered. The server is held still
     while they connect, so that its accepts and the signal meet."""
-    server = Server(app, workers).ready()
+    server = Server(app, workers, descriptors=descriptors).ready()
     for _ in range(2):
         server.process.send_signal(signal.SIGSTOP)
         conns = [dial(server.port) for _ in range(300)]
@@ -107,9 +107,10 @@ def check_waiting(app, workers):
             assert got.startswith(b"HTTP/1.1 200") and got.endswith(b"ok"), (i, got)
             s.close()
         server.end(since)
-        server = Server(app, workers, port=server.port).ready()
+        server = Server(app, workers, port=server.port, descriptors=descriptors).ready()
     server.end(server.signal())
-    print(f"ok  300 connections that wait to be accepted at SIGTERM are all answered, twice, {workers} workers")
+    print(f"ok  300 connections that wait to be accepted at SIGTERM are all answered, twice, {workers} workers"
+          + (f", {descriptors} descriptors" if descriptors else ""))
 
 
 def connects(port, ends):
@@ -159,6 +160,7 @@ def run(app):
     try:
         check_descriptors(app)
         check_max_conns(app)
+        check_waiting(app, 1, descriptors=64)
         for workers in (1, 2):
             check_waiting(app, workers)
             check_flood(app, workers)

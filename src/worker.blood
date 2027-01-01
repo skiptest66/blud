@@ -37,6 +37,8 @@ priv linear struct Loop {
     buffered: u64 = 0
     /// The accepts in flight, see `arm_accept`.
     accepting: u32 = 0
+    /// The last accepts found no descriptor or memory, so connections may still wait.
+    short: bool = false
     /// Takes the requests of `Res.later` to the helpers.
     helpers: ToHelpers
     port: std.sync.Shared<Port>
@@ -143,8 +145,8 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
         if ticked {
             w.now = now
             let _ = res_tick(mut w.res, std.sys.Clock.wall())
+            arm_accept(mut w)
         }
-        if ticked { arm_accept(mut w) }
         let handled: u64 = 0
         loop {
             if handled >= TURN_MAX && !w.ring.is_empty() { break }
@@ -173,8 +175,8 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
         w.handled = handled
         if !w.ring.is_empty() { w.ring[0].commit_cq() }
         if ticked {
-            // After a silence the requests that end it are still arriving: sweep at the second tick, as the next may
-            // be at once. Another silence does not put it off again: a handler may block for that long every time.
+            // After a silence the requests that end it still arrive, and the next tick may be at once: sweep at the
+            // second. Another silence does not put it off again, as a handler may block for that long every time.
             w.late = if w.late > 0 { w.late - 1 } else if w.now - before > 1 { 2 } else { 0 }
             if w.late == 0 { sweep(mut w, handle) }
         }

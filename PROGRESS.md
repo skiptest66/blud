@@ -23,7 +23,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
 | 9 A cheaper hand-over to helpers | done, measured and reviewed, findings fixed |
 | 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | merged and checked; 10a and 10b reviewed, 10c not |
-| 11 Many connections | done, measured and reviewed; the findings are fixed in 11b, which is not reviewed |
+| 11 Many connections | done, measured and reviewed, 11b too |
 | 12 A second machine, and arm64 | steps 1 to 5 done; the runs of `bench.yml` are not read yet, step 6 is open |
 | 13 to 17 | outlined in PLAN.md |
 
@@ -92,7 +92,9 @@ the check: it has whole seconds and is set once a second. The bound of a turn is
 neither says how many are ready nor opens a ring with another SQ size; bounds from 256 to 4096 showed no difference in
 cost beyond the noise (screening, 5 rounds).
 
-Open: beside 1000 busy connections 2000 new ones a second are served, but wait 73 ms in the median (`epoll`: 23). Beside 4000 busy connections a new one took up to 2.4 s to be answered (single probes, `e803ac6` too): it waits in the
+Open: beside 1000 busy connections 2000 new ones a second are served, but a backlog from the start is worked off all
+through the round, so how long one waits is not measured. Beside 4000 a new one took up to 2.4 s to be answered (single
+probes, `e803ac6` too): it waits in the
 listen queue behind the load's own 4000 connects. std has no multishot accept.
 
 ## Phase 11 acceptance
