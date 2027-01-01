@@ -22,7 +22,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
 | 9 A cheaper hand-over to helpers | done, measured and reviewed, findings fixed |
-| 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | 10a and 10b being written, not in `main` yet |
+| 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | 10a done and checked, not reviewed; 10b being written |
 | 11 Many connections | specified; drafts in `bench/draft/`, to be removed when done |
 | 12 to 17 | outlined in PLAN.md |
 
@@ -45,8 +45,8 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. Phase 10 of PLAN.md, made from an audit of the whole tree. Two coders work in worktrees, so a session that ends before
-   the merge loses their work: start 10a and 10b again from PLAN.md.
+2. Phase 10 of PLAN.md, made from an audit of the whole tree. 10b is written in a worktree, so a session that ends before
+   the merge loses it: start it again from PLAN.md. Then the review of both, and 10c.
 3. Phase 11. New connections wait 17 to 61 ms beside 256 busy ones on the ring (short probes), which may also explain the
    p99 at 256 connections.
 
@@ -647,9 +647,7 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 
 ## Known limits
 
-- With more than one worker the listeners use `SO_REUSEPORT`, so a second server on the same port starts and
-  shares the connections instead of failing.
-- A worker that cannot open its ring says nothing while the others live: `serve` reports it when all have ended.
+- Two servers started on one port at the same instant can still share it. Otherwise the second fails to start.
 - A close that the client asked for is immediate: if it sends more after that request, the reset can cut the reply.
 - After a refusal, and during a stop, a client can make its worker read and drop what it sends for up to two seconds.
   A client that does not close delays a stop by that. One that is still sending after that can lose the reply.
@@ -659,11 +657,13 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - A stop closes the listener once no connection waits in it. Clients that connect faster than a worker accepts would
   keep it open until `stop_secs`. Not reproduced.
 - A parked request's reply does not say `Connection: close` during a stop; the connection closes when quiet.
-- The idle timeout also closes a connection whose request takes longer than `idle_secs` to arrive, and one whose
-  client takes that long to read one `SEND`. While a file is sent it is 8 times `idle_secs`: a client that reads
-  nothing holds its connection that long, and one slower than about 1.2 MB in that time is cut.
-- Idle time is wall-clock time: a forward step of the clock closes quiet connections, a backward step delays the
-  timeout.
+- A request body slower than 64 KiB per `idle_secs` is cut once it takes longer than `idle_secs`. While a reply is sent the
+  limit is 8 times `idle_secs`: a client that reads nothing holds its connection and the reply that long, and one
+  slower than about 1.2 MB of a file in that time is cut.
+- `max_buffered` counts the bytes of unfinished bodies, not the capacity of buffers, replies, or requests that wait for a
+  helper (up to `queue_max` times `max_body`).
+- `queue_secs` counts whole seconds. A request queued behind a handler that blocked its worker for longer than that, in
+  the same turn, is answered 503.
 - A quiet server closes expired connections about a second after its next event, not on time.
 - `json_of` and `write` pad `Content-Length` with up to 9 spaces. `write` trusts its closure to only append: it
   notices a buffer that came back shorter, without its first reply or without the end of the head, and no other

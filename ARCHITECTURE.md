@@ -322,7 +322,7 @@ the `needs` of the function around it, so this handler can. What was checked wit
   The helper function lists the services it uses, `std.sys.Dns`, `Poll`, `Random`, `TlsRoots`, `crypto.Crypto` and
   `tls.Tls`, in its `needs`, and `main` provides the layers. It cannot provide them itself. The workspace has to grant
   `tls.io` its `caps`. One run of a second took 17 us of CPU per request, `/` beside it 3.6.
-- **`needs` can name a group.** `pub layer blud.Io = { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Poll }` holds what a
+- **`needs` can name a group.** `pub layer blud.Io = { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio }` holds what a
   worker function needs, and `needs { blud.Io }` stays true when a service is added (tried, also from a fetched package).
   Phase 8 brings it, because each new service would otherwise break every application.
 - **Layers with state work too**, with a `provide` around `run` inside the worker function (tried with a service of our
@@ -366,7 +366,10 @@ ITEM => if cached(req) { res.json(..) } else { res.later() }
   the helpers one after another.
 - Handing over costs about 3 us of CPU at 64 connections (`/pass` 6.8 against `/` 3.6 us), so what takes less than that
   belongs in the worker. With few requests each needs its own wake-up: a request that waits alone took 22 us of a helper.
-- At most 1024 requests wait. One more gets a 503, as do all when no helper could start.
+- At most `queue_max` requests wait. One more gets a 503, as do all when no helper could start. One that waited longer
+  than `queue_secs` gets a 503 without the handler: its client has likely left, and 1100 abandoned requests to a slow
+  route would otherwise keep the queue full for many minutes. Whether the client is still there is not looked up: that
+  needs shared state per job, and a client that only shut its sending side is still waiting.
 
 | Alternative | Why it loses |
 |---|---|
@@ -390,7 +393,8 @@ For the handler API itself:
 
 - **Head templates.** For each content type the whole head up to `Content-Length: ` is prebuilt. A 200 reply is:
   copy about 110 bytes, print the length, copy `\r\n\r\n`, copy the body.
-- **Date.** One wall-clock read per turn. When the second changed, 29 bytes are overwritten in each template.
+- **Date.** One read of the monotonic clock per turn, which idle timeouts use too. When its second changed, the wall
+  clock is read, so `Date` is at most a second late, and 29 bytes are overwritten in each template.
 - **One buffer, one `SEND` per turn and connection**, also for pipelined requests.
 - **Framing is the writer's job.** The application passes a body and cannot set `Content-Length`. Each request gets
   exactly one reply: a second call is ignored, a missing one becomes a 500.
@@ -447,8 +451,9 @@ buffer are answered before the send. Once 256 KiB of replies are queued, parsing
 A client that sends `Expect: 100-continue` gets its interim reply when its head is there and its body is not. That is
 the same rare branch in which chunked bodies start.
 
-Limits: head 16 KiB (431), body `max_body` 1 MiB (413), `max_conns` per worker, idle timeout `idle_secs`. While a
-file is sent the timeout is 8 times that: a connection's time moves when a `SEND` of the ring completes, and on loopback
+Limits: head 16 KiB (431), body `max_body` 1 MiB (413), unfinished bodies `max_buffered` per worker (503), `max_conns` per
+worker, idle timeout `idle_secs`. A body renews it each time it grew by 64 KiB, and a drip does not. While a
+reply is sent the timeout is 8 times that: a connection's time moves when a `SEND` of the ring completes, and on loopback
 `sendfile` moves about 1.2 MB between two of them.
 
 Idle connections are swept on the first turn of a new second, after its completions: a worker with no traffic sleeps and

@@ -58,10 +58,20 @@ of the path. Parameters are read by number, from 0. Blud answers 404 and 405 its
 A handler that blocks stops its whole worker: see the next section.
 
 `Options` has `addr` (127.0.0.1), `port` (8080), `workers` (1), `helpers` (0), `max_conns` per worker (16384),
-`max_body` (1 MiB), `idle_secs` (60) and `stop_secs` (10).
+`max_body` (1 MiB), `stop_secs` (10), and:
 
-A worker function says `needs { blud.Io }`: the group of services that Blud uses, today `std.sys.Net`, `Clock`, `Fs`
-and `Poll`. What Blud needs later is added to the group, so the line stays. A function of your own that calls `serve` or
+| Option | Default | Does |
+|---|---|---|
+| `idle_secs` | 75 | Closes a quiet connection. A request must arrive whole within it; a larger one also counts as traffic each 64 KiB. While a reply is sent it is 8 times this |
+| `queue_max` | 1024 | Requests that may wait for a helper; one more is answered 503 and closed. At least 1 |
+| `queue_secs` | 10 | A request that waited longer for a helper is answered 503 without the handler. 0 = no limit |
+| `max_buffered` | 256 MiB | Bytes of unfinished request bodies per worker; a request that goes over is answered 503 and closed. Keep it above `max_body`. 0 = no limit |
+
+`serve` fails if something already listens on the port, after trying for a second. It warns on stderr when `ulimit -n`
+is too low for `max_conns`. A server that loses a worker, or all its helpers, drains and returns the error.
+
+A worker function says `needs { blud.Io }`: the group of services that Blud uses, today `std.sys.Net`, `Clock`, `Fs`,
+`Poll` and `Stdio`. What Blud needs later is added to the group, so the line stays. A function of your own that calls `serve` or
 `serve_with` needs `{ blud.Io, std.sys.Threads, std.sys.Signals }`; `main` with `provide { std.sys.Host,
 std.sys.Threads.Live }` has them all.
 
@@ -145,7 +155,7 @@ blud.serve_with(blud.Options { workers: 2, helpers: 16 }, routes, worker, helper
   the worker. A handed request starts at the latest when the worker ends its turn.
 - The helper's handler gets the whole request, with the same route and parameters, and replies as usual. It does not
   see the worker's locals, and headers added before `later` are dropped.
-- At most 1024 requests wait for a helper. One more is answered 503 and closed, as are all when no helper could start.
+- At most `queue_max` requests wait for a helper. One more is answered 503 and closed, as are all when no helper could start.
 - A connection that waits for a helper is never idle, so a helper needs its own time limits.
 
 ## Files
@@ -188,11 +198,11 @@ Limits:
   being sent changes what the client gets, and truncating it ends the connection. A small file is served as it was at
   start.
 - There are no ranges: a `Range` header is ignored, which HTTP allows, but a browser cannot seek in a video.
-- While a file is sent the idle timeout is 8 times `idle_secs`, 8 minutes by default, and a client that takes nothing
+- While a reply is sent the idle timeout is 8 times `idle_secs`, 10 minutes by default, and a client that takes nothing
   for that long is closed. A very slow one is closed too: the server sees it take data only when a piece of the file
   goes through its ring, on loopback about every 1.2 MB. Measured there with a 20 MB file, for two minutes each: with
   `idle_secs` 2 a reader of 100 KB/s went on and one of 75 KB/s was cut, with 3 one of 75 went on and 50 was cut, with
-  10 one of 25 went on and 10 was cut. By that, the default of 60 cuts below about 3 KB/s (computed, not tried). All of
+  10 one of 25 went on and 10 was cut. By that, the former default of 60 cuts below about 3 KB/s (computed, not tried). All of
   this was measured on the ring only. On `epoll` each partial write counts as traffic, and where the bound lies there
   was not measured.
 
