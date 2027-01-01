@@ -167,7 +167,7 @@ allows.
 | `src/` | The library |
 | `examples/hello/` | A small application |
 | `examples/items/` | A JSON API over SQLite, with a helper thread |
-| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept.py` checks, `load.c` client, `run.sh` driver, `probe.c` C reference server |
+| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks, `load.c` client, `run.sh` driver, `probe.c` C reference server |
 
 ## Build and run
 
@@ -186,11 +186,11 @@ blood build bench_app.main --release -o /tmp/blud/app
 /tmp/blud/app 8080 1
 
 # from another shell, against a running bench app
-python3 -I bench/accept.py 8080           # app PORT 1
-python3 -I bench/accept.py 8080 workers   # app PORT 2
-python3 -I bench/accept.py 8080 idle      # app PORT 1 2
-python3 -I bench/accept.py 8080 helpers   # app PORT 1 1 4
-python3 -I bench/accept.py 8080 rival 8081  # app PORT 1 and rival 8081
+python3 -I bench/accept 8080              # app PORT 1
+python3 -I bench/accept 8080 workers      # app PORT 2
+python3 -I bench/accept 8080 idle         # app PORT 1 2
+python3 -I bench/accept 8080 helpers      # app PORT 1 1 4
+python3 -I bench/accept 8080 rival 8081   # app PORT 1 and rival 8081
 
 # the server it is compared with: rival PORT [SHARDS], 1 shard by default
 bench/rival/stage.sh /tmp/blood /tmp/blud/rival

@@ -136,40 +136,6 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs 
     }
 }
 
-priv fn arm_accept(mut w: Loop) needs { std.sys.Net } {
-    if std.sys.Net.native_fd(w.listener) is .Some(native) {
-        let ud = user_data(OP_ACCEPT, 0, 0)
-        w.accepting = w.ring.push_accept(native, ud)
-        if !w.accepting {
-            let _ = w.ring.submit_and_wait(0)
-            w.accepting = w.ring.push_accept(native, ud)
-        }
-    }
-}
-
-priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net } {
-    w.accepting = false
-    if result >= 0 {
-        match move w.ring.take_accepted_fd() {
-            .Some(fd) => {
-                if w.live >= w.options.max_conns {
-                    std.sys.Net.close_quiet(move fd)
-                } else {
-                    let slot = open_slot(mut w.conns, mut w.free, move fd)
-                    w.conns[slot].seen = w.res.second
-                    w.live += 1
-                    arm_poll(mut w, slot)
-                }
-            }
-            .None => ()
-        }
-    } else if result == -std.os.EMFILE || result == -std.os.ENFILE || result == -std.os.ENOMEM || result == -std.os.ENOBUFS {
-        // Tried again when a connection closes or the second changes.
-        return
-    }
-    arm_accept(mut w)
-}
-
 /// Queues the multishot poll of `slot`, or closes the connection if the ring takes nothing.
 priv fn arm_poll(mut w: Loop, slot: u64) needs { std.sys.Net } {
     let ud = user_data(OP_POLL, w.conns[slot].gen, slot)

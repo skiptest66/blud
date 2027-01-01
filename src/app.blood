@@ -52,7 +52,7 @@ priv fn bind_all(options: Options, workers: u64) -> Vec<std.os.Fd> needs { std.s
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(options.addr), options.port)
     let listeners: Vec<std.os.Fd> = []
     for _ in 0..workers {
-        match (try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: workers > 1, backlog: 1024 })) {
+        match (try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: workers > 1, backlog: 4096 })) {
             .Ok(fd) => listeners.push(move fd)
             .Err(e) => {
                 close_listeners(move listeners)

@@ -2,7 +2,7 @@
 /// `/users/{id}/posts/{post}` the post, with the same bytes as `bench/rival`. `/allocs` answers the
 /// worker's heap allocation count, `/worker` its id, and every other route its id and parameters.
 /// `/json` answers the object of `bench/table`, `POST /json` decodes it, and `/big` answers its
-/// 100 KB of text. For `bench/accept.py`,
+/// 100 KB of text. For `bench/accept`,
 /// `POST /?echo` puts the request body into the header `X-Echo`, `POST /?build` only builds the
 /// object, to tell its allocations from those of writing it, and `POST /?sleep` blocks for 5 s.
 /// `/slow/{ms}` sleeps and answers `ok`: on a helper if there are any, else on the worker.

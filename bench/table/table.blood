@@ -1,5 +1,5 @@
 /// The 40 patterns both bench servers register as `GET` routes, in the syntax of `pkg/http` and
-/// `blud`. The index is the route id. `bench/accept.py` reads the literals below, one per line.
+/// `blud`. The index is the route id. `bench/accept` reads the literals below, one per line.
 namespace table
 
 /// The patterns. Ids 0 to 5 are the routes with their own replies.
