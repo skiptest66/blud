@@ -2,7 +2,26 @@
 
 ## Unreleased
 
+**Breaking**
+
+- `std.sys.Fs` is in the `needs` of `Worker.run`, `serve` and `serve_with`, and `.Fs` in the `caps` of Blud. An
+  application adds `std.sys.Fs` to the `needs` of its worker function and of whoever calls `serve` or `serve_with`, and
+  `.Fs` to the `caps` of its `Dep` for Blud, also when it sends no file.
+
+**Added**
+
+- `Routes.files(dir)` and `Res.file(req, name)`: files of a directory, read or opened at start. `ETag` and 304, `HEAD`,
+  `.br` and `.gz` files that lie beside a file. Files over 36 KiB go from the page cache to the socket with `sendfile`.
+  Also from a helper.
+
+**Changed**
+
 - Framing headers are recognised with fewer instructions.
+
+**Limits of files**
+
+- The directory is read once, at start. There are no ranges, and nothing is compressed on the fly. A file that is not
+  in the page cache makes its worker wait. More under "Files" in [README.md](README.md).
 
 ## v0.1.0
 

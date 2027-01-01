@@ -3,9 +3,9 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: phase 5b. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
+**State: phase 7. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
 out, large replies, several workers, helper threads for handlers that wait, decoded parameters and cookies, chunked
-request bodies, `Expect: 100-continue` and a graceful stop run. Measured against
+request bodies, `Expect: 100-continue`, a graceful stop and files from a directory run. Measured against
 `pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).** See [PROGRESS.md](PROGRESS.md).
 
 ## Example
@@ -102,7 +102,7 @@ reply. Like a worker, a helper has a function of its own, which opens what the t
 
 ```blood
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { std.sys.Net, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
 {
     w.run() { req, mut res =>
         match req.route() {
@@ -140,6 +140,57 @@ blud.serve_with(blud.Options { workers: 2, helpers: 16 }, routes, worker, helper
 - At most 1024 requests wait for a helper. One more is answered 503 and closed, as are all when no helper could start.
 - A connection that waits for a helper is never idle, so a helper needs its own time limits.
 
+## Files
+
+```blood
+const STATIC: u32 = 3
+
+// in main, before `serve`:
+routes.files("public")
+routes.get("/static/*path", STATIC)
+
+// in the handler:
+STATIC => res.file(req, req.param(0))
+```
+
+`routes.files(dir)` reads the directory when `serve` starts, before it binds, and `serve` fails if it cannot. Files
+added later are not found. Names that begin with a dot and links to directories are left out, a link to a file counts.
+`res.file(req, name)` sends the file of that name, a path below `dir` without a leading slash. The name is only looked up
+in the list made at start, so `..` and links in a request reach nothing. It is compared as it is: for names with
+escapes pass `req.param_str(0) ?? ""`.
+
+- The content type comes from the extension, with `charset=utf-8` for `text/*`, and is `application/octet-stream`
+  otherwise. An unknown name is 404.
+- The `ETag` is the length and the modification time. A request that names it in `If-None-Match` gets 304. `HEAD` works.
+- Headers such as `Cache-Control` are added before, with `res.header`.
+- If `app.js.br` or `app.js.gz` lies beside `app.js`, a client whose `Accept-Encoding` takes `br` or `gzip` gets that
+  one, `br` first, and every reply for `app.js` says `Vary: Accept-Encoding`. Blud compresses nothing itself. `*` counts
+  for neither, and only the first `Accept-Encoding` line is read.
+- It works in a helper too, for a download that needs a database lookup first.
+
+Limits:
+
+- Files up to 36 KiB are read at start and kept in memory, once per worker and helper. Larger ones are sent from the
+  page cache with `sendfile`, and each holds a descriptor.
+- A file that is not in the page cache is read from the disk by the worker, up to 1 MiB at a time, and its other
+  connections wait for that.
+- Replace a file by renaming another over it, and restart the server to serve the new one. Writing into a file that is
+  being sent changes what the client gets, and truncating it ends the connection. A small file is served as it was at
+  start.
+- There are no ranges: a `Range` header is ignored, which HTTP allows, but a browser cannot seek in a video.
+- The idle timeout also applies while a file is sent: a client that takes no data for that long is closed. A very slow
+  one may be closed too, because the next piece waits until much of the socket's buffer is free (expected, not tried).
+
+At 100 KB a file took 45% less CPU per request than the same bytes from memory ([bench/RESULTS.md](bench/RESULTS.md)).
+
+**What changed for every application**, also one that sends no file: `.Fs` is in the `caps` of Blud and of every `Dep`
+for it, and `std.sys.Fs` is in the `needs` of the worker function and of whoever calls `serve` or `serve_with`.
+
+## Running in a container
+
+io_uring is blocked by Docker's default seccomp profile, according to Docker's documentation (not tried here), and then
+`serve` fails at start. Allow `io_uring_setup`, `io_uring_enter` and `io_uring_register` in the profile.
+
 ## A database
 
 `examples/items/main.blood` is a JSON API over a SQLite file with the `bsqlite` package. Each worker opens the file
@@ -154,6 +205,10 @@ curl -i -X POST -d '{"name":"first"}' http://127.0.0.1:8080/items    # 201 {"id"
 curl -i http://127.0.0.1:8080/items/1                                # 200
 ```
 
+PostgreSQL with the `pg` package works in a helper. Its function lists the services `pg` uses in its `needs`, `main`
+provides the layers, and the workspace grants `tls.io` its `caps`: see [ARCHITECTURE.md](ARCHITECTURE.md), section 7.
+Tried without a password and without TLS.
+
 ## Using Blud from another project
 
 ```sh
@@ -161,6 +216,9 @@ blood pkg add github:skiptest66/blud@0e0406fb00fea6a43704583b5cc2367fdb6fea5510d
 ```
 
 Blud needs `.Process` to take over the two signals. A package that lists its own `caps` adds it there too.
+
+This line gives v0.1.0, whose API is the one before files: no `Routes.files` and no `Res.file`, and neither `.Fs` in
+`caps` nor `std.sys.Fs` in `needs`. The text above describes `main`.
 
 Blud alone is fetched, not what the examples need. The commit is the one of v0.1.0: once the tag exists on GitHub, `@v0.1.0`
 works in its place. While this repository is private,
@@ -191,7 +249,7 @@ and closes. The length of a
 `json_of` or `write` reply is written after the body, so `Content-Length` has spaces before the number, which HTTP
 allows.
 
-## Files
+## Repository
 
 | File | Holds |
 |---|---|
@@ -204,7 +262,7 @@ allows.
 | `src/` | The library |
 | `examples/hello/` | A small application |
 | `examples/items/` | A JSON API over SQLite, with a helper thread |
-| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks, `check.sh` what CI runs, `load.c` client, `run.sh` driver, `headers.txt` browser headers for it, `micro/` `answer_all` without sockets, `probe.c` C reference server |
+| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks (`accept/www.py` writes the files for them and for the benchmark), `check.sh` what CI runs, `load.c` client, `run.sh` driver, `headers.txt` browser headers for it, `micro/` `answer_all` without sockets, `probe.c` C reference server |
 
 ## Build and run
 
@@ -219,7 +277,7 @@ bench/check.sh    # check, lint, tests and the accept modes but `rival`, as CI r
 blood build hello.main --release -o /tmp/blud/hello
 /tmp/blud/hello
 
-# the benchmark app: app PORT WORKERS [IDLE_SECS [HELPERS]]
+# the benchmark app: app PORT WORKERS [IDLE_SECS [HELPERS [DIR]]], with DIR the routes /file and /copy
 blood build bench_app.main --release -o /tmp/blud/app
 /tmp/blud/app 8080 1
 
@@ -230,10 +288,11 @@ python3 -I bench/accept 8080 idle         # app PORT 1 2
 python3 -I bench/accept 8080 helpers      # app PORT 1 1 4
 python3 -I bench/accept 8080 rival 8081   # app PORT 1 and rival 8081
 
-# how the server stops: starts the app itself, on the ports after 24000
+# how the server stops, and what it does with files: both start the app themselves, on the ports after 24000
 python3 -I bench/accept 24000 stop /tmp/blud/app
+python3 -I bench/accept 24000 files /tmp/blud/app
 
-# the server it is compared with: rival PORT [SHARDS], 1 shard by default
+# the server it is compared with: rival PORT [SHARDS [DIR]], 1 shard by default
 bench/rival/stage.sh /tmp/blood /tmp/blud/rival
 /tmp/blud/rival 8081
 
@@ -242,7 +301,8 @@ LOAD_PATH=/users/42/posts/7 bench/run.sh 2 0.7 "3 64 1" "blud=/tmp/blud/app %P 1
 ```
 
 `workers` is best set to the number of cores the server may use. The `cores` column of `bench/run.sh` is the median of
-busy server cores: below the number of server CPUs, the client was the bottleneck. `LOAD_ALSO="16 /path"` runs a
+busy server cores: below the number of server CPUs, the client was the bottleneck. `NAME@PATH=COMMAND` asks
+that contender for a path of its own. `LOAD_ALSO="16 /path"` runs a
 second client beside the first and prints its row as `NAME+`.
 
 The first `blood check` on a machine fetches `bsqlite`, which `examples/items` needs, from GitHub.

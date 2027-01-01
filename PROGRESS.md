@@ -4,7 +4,7 @@ Toolchain pin: Blood **v0.0.30** (source read at tag `v0.0.30`, commit `c28f090`
 the install. It was installed from the official installer on a cloud machine (Ubuntu 24.04, Clang 18.1.3), where a new
 `blood new` project checks, tests and runs. A new machine needs the steps in README.md.
 
-Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
+Phases 1 to 5b and 7 are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
 
 ## State
 
@@ -19,7 +19,7 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 | 5b What applications still lack | done, measured and reviewed |
 | 5c First tagged release, with tests | done and CI is green, except for the tag: see "Next" |
 | 6 The last percent | done: both parts stopped by their rules |
-| 7 Files without a copy | in progress |
+| 7 Files without a copy | coded and measured, not reviewed |
 | 8, 9 | outlined in PLAN.md |
 
 ## Done
@@ -33,14 +33,65 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
   timeout and `bench/table`.
 - Phase 5: `Res.later`, `serve_with` and `Helper` (`src/helper.blood`, `src/answer.blood`), `examples/items`, and
   `accept.py PORT helpers`.
+- Phase 7: `Routes.files` and `Res.file` (`src/files.blood`), and `bench/accept PORT files APP`.
 
 ## Next
 
 1. The tag `v0.1.0` on commit `0e0406fb00fe`. This session may push branches but not tags (403), so the user creates it on
    GitHub. Then check `blood pkg add github:skiptest66/blud@v0.1.0` from an empty directory and name the tag in README.md.
    The same check with a commit in place of the tag passed: it fetched, built and answered.
-2. Phase 7, files without a copy. It adds `std.sys.Fs` to the `needs` of `serve` and breaks v0.1.0 applications, so the
-   tag goes on its commit above, not on `main`.
+2. Review phase 7. It adds `std.sys.Fs` to the `needs` of `serve` and breaks v0.1.0 applications, so the tag goes on its
+   commit above, not on `main`.
+3. Phase 8, running where io_uring is blocked.
+
+## Phase 7 acceptance
+
+Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, uncommitted tree on `ddda3f5`.
+`bench/check.sh` passes in 35 to 38 s with cached test results: check, lint with no findings, 51 tests, 7 of them also
+with `--fuzz 100`, and six accept modes at the same time. The new one:
+
+```text
+$ accept PORT files /tmp/blud/app           exit 0, about 10 s; it starts the app itself
+ok  14 files by /file/: the same bytes, length, type and ETag, and the same head for HEAD
+ok  14 files by /file-later/: the same bytes, length, type and ETag, and the same head for HEAD
+ok  14 requests by /file/ get the variant their Accept-Encoding asks for, with Vary
+ok  14 requests by /file-later/ get the variant their Accept-Encoding asks for, with Vary
+ok  8 requests for /, files and a miss written at once by /file/: whole, in order, then the end
+ok  8 requests for /, files and a miss written at once by /file-later/: whole, in order, then the end
+ok  40 large files asked at once before a shutdown of the sender: all arrive, then the end
+ok  9 names that are not served give 404 and keep the connection
+ok  304 with ETag and Cache-Control for the ETag alone, in a list, with W/ and for *, else 200
+ok  /allocs rose by 0 over 2000 requests of each of 10 kinds and 20 of 20 MB
+ok  300 clients that leave in the middle of 20 MB, half with a reset: answers, no descriptor is left
+ok  20 MB arrive while another connection asks for / without pause: 1.5 ms at worst
+ok  50 clients that ask for 20 MB and do not read: / is answered, and they are closed after 2.6 s
+ok  SIGTERM during a download of 20 MB: it ends whole, exit 0 after 3.4 s
+ok  a file cut short while it is sent ends that connection only, after 2129920 of 20971520 bytes
+ok  a missing directory: exit 1, and the message names it
+```
+
+Benchmark (bench/RESULTS.md, top): `/` and `answer_all` cost what they did before (3892 / 3953 against 3980 ns at 64
+connections, 300 / 302 against 301 ns at depth 16). At 100 KB a file takes 12779 ns against 23280 / 23552 for the copy,
+45% less, so the stop rule keeps `sendfile`.
+
+Deviations:
+
+- `SMALL_FILE` is 36 KiB, not 48: at 48 KB `sendfile` took 17% less than the copy, at 32 KB 8% more, and from 36 to
+  40 KB they are near. The accept files at the limit are 36,864 and 36,865 bytes.
+- The prototype closed a connection when the last piece of a file had gone through the ring: `send_part` then asked
+  `sendfile` for 0 bytes. It now looks first whether anything is left. The accept file `step.bin`, 1 MiB and 1000 bytes,
+  takes that way on a fresh connection; with the test weakened the check fails.
+- `send_part` is split into `send_once` and `send_piece`, and `end_last` (`linger.blood`) is what `sent` and
+  `send_with_file` share. `sendfile` and sending also live in `files.blood`, as PLAN.md's file list has it.
+- The table and the reference to the descriptors travel through `serve_with` as one `Site`. Descriptors of files are
+  closed with `std.sys.Net.close_quiet`, so that `Worker.close` keeps its `needs`.
+- A link that leads nowhere is left out; `serve` does not fail on it.
+- `bench/app` passes a file name to `param_str` only when it has a `%`, adds `Cache-Control` for the query `cc`, and
+  `/copy/{kb}` answers up to 256 KB. `bench/rival` takes `DIR` as its third argument.
+- `bench/accept files` starts its own servers, as `stop` does, because two checks need the process and one a signal.
+  Beyond PLAN.md it checks 40 files asked at once, the variant of a large file, and `step.bin`. Its client takes a 304
+  as a reply without a body.
+- After commit 1 of the plan alone, `blood lint` advises that `Worker.run` does not use `std.sys.Fs`; commit 2 does.
 
 ## Phase 6, user-space path
 
@@ -409,6 +460,8 @@ Intel Xeon 2.30 GHz, 4 virtual CPUs, loopback, in ns. The two Blud numbers are t
 | 1.1 KB JSON request, 1 core, 64 connections, 16 pipelined | 1554 / 1587 | 4057 | 657565c |
 | 100 KB reply, 1 core, 64 connections | 22500 / 22480 | 26271 | 97d23d9 |
 
+| 100 KB file, 1 core, 64 connections | 12779 | 30848 (`serve_file`) | phase 7 |
+
 Weak spots: at 256 connections on one core the ranges overlap, and on two cores the rival has the lower p99 there.
 
 ## Deviations from the plan
@@ -511,6 +564,12 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - `header` does not filter `Content-Type`, `Date` or `Connection`: setting one writes a second line, and
   `Connection: close` set this way does not close. Use `send` for the content type and not these two.
 
+- A file not in the page cache is read by the worker, and its other connections wait.
+- `Res.file` answers 304 for any method whose `If-None-Match` names the file; RFC 9110 asks for 412 beyond `GET` and
+  `HEAD`. Only the first `Accept-Encoding` and `If-None-Match` lines are read.
+- Large files asked for in one write are answered one per pass of `pump`, so a connection gets at most 16 per turn.
+  Their CPU cost with pipelining was not measured.
+- A failing `sendfile` or a file that became shorter closes the connection without a word in any log.
 - The helper's handler runs after the worker's: what the first one did before `later`, apart from headers, stays done.
 - A helper that hangs holds its connection for good, and a client that leaves does not cancel the helper's work.
 - Not run: a helper or worker thread that cannot be spawned.

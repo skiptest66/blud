@@ -3,6 +3,93 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### Phase 7: files
+
+The tree of phase 7 on ddda3f5; `prev` is ddda3f5 itself. Server CPU ns per request, median [min-max] of 14 rounds of
+0.7 s, one worker on CPU 0, client on 1-3. `blood build bench_app.main --release -o /tmp/blud/app_p7`,
+`bench/rival/stage.sh /tmp/blood /tmp/blud/rival_p7`, `python3 -I bench/accept/www.py /tmp/blud/www bench`.
+
+**Requests without a file cost the same.** `bench/micro`, `answer_all` alone, minimum of 400 samples, median of 14
+interleaved runs, before and after: 31.7 and 31.7 ns for `GET /`, 118.3 and 117.8 ns for the parameter route with
+browser headers. Through the server:
+
+```text
+$ LOAD_PATH=/ bench/run.sh 14 0.7 "3 64 1;3 64 16" "blud=/tmp/blud/app_p7 %P 1" "blud-again=/tmp/blud/app_p7 %P 1" \
+      "prev=/tmp/blud/app_p6 %P 1"
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     blud         14  3892 [3650-4953]         256028 [198959-277178]           431     1.00  103
+3 64 1     blud-again   14  3953 [3425-8451]         253122 [119989-291959]           401     1.00  103
+3 64 1     prev         14  3980 [3606-5702]         253106 [175334-274558]           402     1.00  103
+3 64 16    blud         14  300 [263-376]            3313288 [2656244-3800141]        509     1.00  103
+3 64 16    blud-again   14  302 [281-415]            3287286 [2444252-3562782]        547     1.00  103
+3 64 16    prev         14  301 [270-497]            3317848 [2011455-3701799]        542     1.00  103
+```
+
+**Files.** `copy` is `res.text` of that many KB from one buffer in memory, measured twice. `file` is `res.file`: up to
+36 KiB from memory, above that `send` of the head and `sendfile`. `rival` is `http.serve_file` of `pkg/http`, which opens
+and reads the file for each request and sends about 100 bytes more of head.
+
+| Size | Copy | File | `pkg/http` | File against the faster copy |
+|---|---|---|---|---|
+| 16 KB | 6844 / 6561 | 7152 | 13426 | +9%, both from memory, ranges overlap |
+| 40 KB | 11750 / 10758 | 10566 | 17682 | -2%, within the noise |
+| 56 KB | 14064 / 14600 | 10630 | 20222 | -24% |
+| 100 KB | 23280 / 23552 | 12779 | 30848 | **-45%** |
+| 240 KB | 55728 / 52456 | 18409 | 62160 | -65% |
+
+The stop rule asked for 20% at 100 KB, so large files are sent with `sendfile`.
+
+```text
+$ A="/tmp/blud/app_p7 %P 1 60 0 /tmp/blud/www"
+$ for kb in 16 40 56 100 240; do bench/run.sh 14 0.7 "3 64 1" "copy@/copy/$kb=$A" "copy-again@/copy/$kb=$A" \
+      "file@/file/f$kb.txt=$A" "rival@/file/f$kb.txt=/tmp/blud/rival_p7 %P 1 /tmp/blud/www"; done
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /, paths copy=/copy/16 copy-again=/copy/16 file=/file/f16.txt rival=/file/f16.txt
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     copy         14  6844 [6196-10607]        145013 [92914-159045]            740     0.99  16489
+3 64 1     copy-again   14  6561 [6096-9304]         152433 [107456-161654]           706     0.99  16489
+3 64 1     file         14  7152 [6239-10339]        140904 [96696-160252]            738     1.00  16539
+3 64 1     rival        14  13426 [12326-21206]      74848 [47146-81114]              1396    1.00  16638
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /, paths copy=/copy/40 copy-again=/copy/40 file=/file/f40.txt rival=/file/f40.txt
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     copy         14  11750 [10477-17829]      84504 [56069-95415]              1168    1.00  41065
+3 64 1     copy-again   14  10758 [10329-13460]      92925 [74273-96774]              988     1.00  41065
+3 64 1     file         14  10566 [9736-11913]       94908 [82726-101616]             920     1.00  41115
+3 64 1     rival        14  17682 [17165-28131]      56542 [35034-58501]              1598    1.00  41214
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /, paths copy=/copy/56 copy-again=/copy/56 file=/file/f56.txt rival=/file/f56.txt
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     copy         14  14064 [12122-28667]      71090 [34874-81299]              1205    1.00  57449
+3 64 1     copy-again   14  14600 [12766-18740]      68478 [52589-79424]              1215    1.00  57449
+3 64 1     file         14  10630 [9871-12389]       94049 [80702-99833]              893     1.00  57499
+3 64 1     rival        14  20222 [19294-30911]      49516 [32345-51820]              1825    1.00  57598
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /, paths copy=/copy/100 copy-again=/copy/100 file=/file/f100.txt rival=/file/f100.txt
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     copy         14  23280 [21363-34892]      41414 [26607-45555]              1907    0.97  102506
+3 64 1     copy-again   14  23552 [20242-32353]      40724 [29137-47978]              1960    0.96  102506
+3 64 1     file         14  12779 [11578-20550]      77673 [48653-85120]              1080    1.00  102557
+3 64 1     rival        14  30848 [29111-43254]      31608 [22454-32872]              3146    0.97  102656
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /, paths copy=/copy/240 copy-again=/copy/240 file=/file/f240.txt rival=/file/f240.txt
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     copy         14  55728 [48205-67931]      17087 [14085-19851]              4608    0.94  245866
+3 64 1     copy-again   14  52456 [50068-57215]      18225 [16973-18907]              4352    0.96  245866
+3 64 1     file         14  18409 [17638-28085]      53938 [35090-55871]              1558    1.00  245917
+3 64 1     rival        14  62160 [59821-73636]      15262 [12800-15981]              5888    0.94  246016
+```
+
+**Where `sendfile` begins to pay** (`SMALL_FILE`). The plan had 48 KiB. The copy of a build with that limit against
+`sendfile` of one with 16 KiB, same command, one run per size and two at 40 KB:
+
+| Size | Copy | `sendfile` |
+|---|---|---|
+| 24 KB | 9430 / 7860 | 10200 |
+| 32 KB | 9254 / 9430 | 10164 |
+| 36 KB | 10478 / 11116 | 10766 |
+| 40 KB | 11739 / 10832, 11900 / 11252 | 10229, 10682 |
+| 48 KB | 12770 / 12522 | 10398 |
+
+So the limit is 36 KiB. Not measured: pipelined file requests, where a large file ends the batch and the copy does not,
+files that are not in the page cache, and `/file-later`.
+
 ### Phase 6, user-space path: requests as a browser sends them
 
 `GET /users/42/posts/7` with the 13 header lines of `bench/headers.txt` (542 bytes), on the 40-route table. "v1" is the
