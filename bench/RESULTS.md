@@ -3,6 +3,164 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### Phase 9: fewer wake-ups for the helpers
+
+The tree of phase 9 (`blud`) against `82afe92` (`prev`, `/tmp/blud/app_v2`, byte for byte what that tree builds to).
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, two workers on CPUs 0-1, client on 2-3, nothing else
+running. `blood build bench_app.main --release -o /tmp/blud/app_p9`, then
+`SERVER_CPUS=0-1 CLIENT_CPUS=2-3 LOAD_PATH=P [LOAD_ALSO=A] bench/run.sh ROUNDS SECONDS LOAD "prev=/tmp/blud/app_v2 %P 2 60 H" "blud=/tmp/blud/app_p9 %P 2 60 H" ...`,
+each contender twice. Server CPU ns per request, median [min-max].
+
+**What changed.** Helpers wait on a second channel that holds at most one call, not on the jobs. A worker calls once at
+the end of a turn in which it handed something over. A helper that takes a job while more are queued calls the next, so
+a handler that blocks does not hold up the jobs behind it. Before, every job woke a sleeping helper.
+
+**Where the time went** (old tree, `/pass`, 4 and 16 helpers, 64 connections): helpers made 0.60 and 1.00 voluntary
+context switches per request, which the change brings to 0.08 and 0.09. Under `strace -f -c`: 2.6 and 3.2 futex calls per
+request before, 0.34 and 0.68 after; one eventfd write per request before and after. Per thread, helpers took 3.7 and
+5.3 us per request. Under callgrind (`epoll`, one worker, 4 helpers) the user-space instructions were 3207 in the worker
+and 2774 in the helpers, against 1886 for `/`: most of the cost was the kernel's wake, sleep and switch.
+
+**`/pass`, 14 rounds: 22% less CPU with 4 helpers, 37% with 16.** The stop rule asked for 20%.
+
+```text
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+# 4 helpers, 0.5 s
+2 64 1     prev         14  8797 [8167-10620]        226066 [188273-242381]           639     1.99  103
+2 64 1     blud         14  6824 [6524-7311]         274504 [251541-291147]           512     1.88  103
+2 64 1     prev-again   14  8737 [7666-11156]        226472 [177434-258172]           638     1.98  103
+2 64 1     blud-again   14  6873 [6299-7166]         274302 [262077-295155]           514     1.86  103
+# 16 helpers, 0.5 s
+2 64 1     prev         14  10722 [9930-11674]       184128 [167844-201349]           718     1.99  103
+2 64 1     blud         14  6694 [6435-7373]         278369 [240757-289405]           510     1.86  103
+2 64 1     prev-again   14  10592 [8797-12798]       188716 [153076-218172]           644     1.98  103
+2 64 1     blud-again   14  6726 [6477-7186]         278352 [259759-291590]           518     1.88  103
+```
+
+**`/`, and `/` beside `/slow/5`.** `/` costs the same. Beside 16 `/slow/5` on 16 helpers, `/` keeps its CPU and rate. Its
+p99 reads 314 and 302 against 297 and 290 us here and 311 and 302 against 325 and 326 in an earlier table, so no
+difference is claimed. **The slow route itself got slower at the tail:** p99 7.4 to 7.8 ms against 6.7 to 7.0, and about
+1% fewer replies.
+
+```text
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+# /, 4 helpers, 14 rounds of 0.5 s
+2 64 1     prev         14  3800 [3176-4133]         523632 [481953-629450]           250     1.98  103
+2 64 1     blud         14  3651 [3216-4443]         542270 [445556-615519]           255     1.98  103
+2 64 1     prev-again   14  3566 [3141-4488]         544054 [445512-636552]           248     1.98  103
+2 64 1     blud-again   14  3608 [3307-5264]         548647 [376053-610700]           245     1.98  103
+2 64 16    prev         14  328 [277-362]            6002048 [4528043-7145530]        319     1.98  103
+2 64 16    blud         14  324 [272-395]            6114190 [5060762-7343321]        298     2.00  103
+2 64 16    prev-again   14  334 [281-364]            5855996 [5445141-6963272]        278     1.98  103
+2 64 16    blud-again   14  299 [255-346]            6493046 [5757619-7847492]        296     1.98  103
+# / beside 16 /slow/5, 16 helpers, 14 rounds of 0.6 s
+2 64 1     prev         14  4282 [3420-5185]         464142 [378928-579875]           297     1.98  103
+2 64 1     prev+        14  -                        2940 [2848-2959]                 7040    1.51  103
+2 64 1     blud         14  4274 [3504-6763]         454138 [293152-565839]           314     1.98  103
+2 64 1     blud+        14  -                        2892 [2788-2932]                 7808    1.51  103
+2 64 1     prev-again   14  4430 [3421-5982]         444814 [325838-579615]           290     1.98  103
+2 64 1     prev-again+  14  -                        2922 [2847-2954]                 6656    1.50  103
+2 64 1     blud-again   14  4240 [3695-5233]         463769 [375724-532177]           302     1.97  103
+2 64 1     blud-again+  14  -                        2908 [2799-2936]                 7424    1.51  103
+```
+
+**A fast job behind slow ones.** `/pass` beside `/slow/50`, with more helpers than slow requests, is no worse, and the
+slow route keeps its 320 and 60 replies per second. The p99 of `/pass` swings between runs of either tree (with 17
+helpers, 500 to 1700 us in an earlier table), so only the slow route's 51 ms and the absence of a jump count.
+
+```text
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+# 64 helpers, beside 16 /slow/50
+2 64 1     prev         14  10186 [9787-11088]       192187 [175824-202602]           660     1.98  103
+2 64 1     prev+        14  -                        320 [320-320]                    51072   1.37  103
+2 64 1     blud         14  6934 [6591-7881]         266412 [234657-290743]           580     1.86  103
+2 64 1     blud+        14  -                        320 [320-320]                    50944   1.29  103
+2 64 1     prev-again   14  10595 [9523-12611]       186365 [155912-208211]           736     1.98  103
+2 64 1     prev-again+  14  -                        320 [320-320]                    50944   1.36  103
+2 64 1     blud-again   14  6862 [6425-7258]         271072 [257087-298203]           511     1.87  103
+2 64 1     blud-again+  14  -                        320 [320-320]                    50944   1.29  103
+# 17 helpers, beside 16 /slow/50
+2 64 1     prev         14  6862 [6438-7170]         266858 [232643-286424]           524     1.83  103
+2 64 1     prev+        14  -                        320 [320-320]                    50944   1.28  103
+2 64 1     blud         14  6688 [6306-7087]         283306 [223273-299688]           518     1.87  103
+2 64 1     blud+        14  -                        320 [320-320]                    51200   1.28  103
+2 64 1     prev-again   14  6979 [6596-7231]         261108 [220070-282893]           680     1.83  103
+2 64 1     prev-again+  14  -                        320 [320-320]                    51712   1.25  103
+2 64 1     blud-again   14  6576 [6167-7104]         280214 [236872-305290]           490     1.85  103
+2 64 1     blud-again+  14  -                        320 [320-320]                    51584   1.30  103
+# 4 helpers, beside 3 /slow/50
+2 64 1     prev         14  6616 [6381-7014]         274769 [245098-284481]           586     1.81  103
+2 64 1     prev+        14  -                        60 [60-60]                       51200   1.25  103
+2 64 1     blud         14  6652 [6190-7326]         279467 [231984-296219]           536     1.87  103
+2 64 1     blud+        14  -                        60 [60-60]                       51840   1.27  103
+2 64 1     prev-again   14  6842 [6418-7250]         255918 [221931-294099]           824     1.79  103
+2 64 1     prev-again+  14  -                        60 [60-60]                       51968   1.23  103
+2 64 1     blud-again   14  6669 [6236-6821]         266938 [238074-312627]           738     1.79  103
+2 64 1     blud-again+  14  -                        60 [60-60]                       51840   1.21  103
+```
+
+**Where it gains nothing, or costs.** At 4 connections the cores are idle and there is little to batch: the same CPU,
+and 3 to 8% fewer requests/s in medians whose ranges overlap.
+
+```text
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+# /pass, 4 helpers, 4 connections, 14 rounds of 0.6 s
+2 4 1      prev         14  27236 [24590-31473]      55229 [50140-57839]              168     1.48  103
+2 4 1      blud         14  26489 [21966-29434]      53376 [46359-57935]              160     1.43  103
+2 4 1      prev-again   14  26958 [23552-29984]      56098 [45815-60140]              165     1.49  103
+2 4 1      blud-again   14  27045 [22754-30897]      51470 [40995-57688]              164     1.43  103
+```
+
+A handler that waits needs a wake-up of its own, as before. At `/slow/1` the rate is unchanged (bound by the sleep); CPU
+is about 10% higher with 16 helpers, with ranges that overlap, and 6% lower with 64. With 16 `/slow/5` and nothing else a
+helper takes 22 to 23 us per request against 16 (`schedstat`, 3 alternating runs of 4 s): 6 to 7 us more for a request
+that waits on an idle server. A handler that only makes a short call, `/slow/0`, gets the whole gain.
+
+```text
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+# 16 helpers, /slow/0, 8 rounds of 0.6 s
+2 64 1     prev          8  11130 [9075-12087]       178169 [165373-214813]           717     1.98  103
+2 64 1     blud          8  7049 [6550-7127]         270301 [265578-284888]           504     1.90  103
+2 64 1     prev-again    8  11145 [10687-13741]      177157 [144296-185508]           776     1.98  103
+2 64 1     blud-again    8  6919 [6806-7389]         271610 [257054-281496]           497     1.89  103
+# 16 helpers, /slow/1
+2 64 1     prev          8  25630 [23663-31619]      14070 [13700-14126]              5632    0.36  103
+2 64 1     blud          8  26920 [19923-34666]      13953 [13456-14217]              5632    0.38  103
+2 64 1     prev-again    8  23760 [22480-33385]      14028 [13938-14103]              5504    0.33  103
+2 64 1     blud-again    8  27466 [22517-29872]      13997 [13644-14197]              5888    0.38  103
+# 64 helpers, /slow/1
+2 64 1     prev          8  26496 [24719-30665]      49862 [46730-51233]              1830    1.33  103
+2 64 1     blud          8  25546 [24484-26768]      50352 [47928-51722]              1757    1.28  103
+2 64 1     prev-again    8  27080 [26355-28970]      49775 [47740-50036]              1818    1.35  103
+2 64 1     blud-again    8  24906 [24478-25978]      50622 [49381-51033]              1722    1.26  103
+# epoll (under bench/noring), /pass, 4 helpers, 8 rounds of 0.5 s
+2 64 1     prev          8  15124 [14584-15692]      132476 [127410-135623]           952     2.00  103
+2 64 1     blud          8  9498 [9008-10556]        206322 [182996-215301]           605     1.94  103
+2 64 1     prev-again    8  14918 [13670-15496]      134029 [127723-147725]           904     2.00  103
+2 64 1     blud-again    8  9874 [9270-11156]        196289 [173844-209663]           664     1.94  103
+```
+
+**Tried and dropped** (screening, 8 rounds of 0.5 s, `/pass`, one table per helper count):
+
+| Change | 4 helpers, CPU ns | 16 helpers | Why not |
+|---|---|---|---|
+| Old tree | 9532 / 9116 | 10997 / 11489 | |
+| Helpers look again before they sleep (`std.os.cpu_count` turns std's spin on) | 9285 / 9452 | 11912 / 12205 | No gain, and `serve` would need the FFI capability |
+| Jobs sent at the end of the turn, one by one | 9056 / 9260 | 10986 / 11369 | No gain: still a wake-up each |
+| A helper drains the queue, then signals each worker once | 9016 / 8954 | 10716 / 10926 | No gain |
+| A turn's jobs as one channel item | 6778 / 6572 | 6374 / 6651 | A fast job waits behind a slow one: `/slow/50` p99 100 to 201 ms, not 51 to 53 |
+| The same, and one signal per batch | 6126 / 5963 | 5815 / 6000 | The same, and replies wait for the batch |
+| One call at a time, made at the hand-over, not at the end of the turn | 7563 / 7562 | 7242 / 7132 | Deferred is 5 to 11% cheaper from 64 connections on |
+| Room for two calls | | 7238 / 6998 against 6540 / 6636 | `/slow/5` p99 a little lower, `/pass` 7% dearer |
+
+The hand-over row is from a version with a flag beside the channel that counted the call under way; calling at the end
+of the turn it gave 7086 / 7168 and 6888 / 6776. The flag gave nothing over the channel alone (6659 / 6726 against
+6588 / 6524 with 16 helpers), so there is none.
+
+**One trap.** With the body of `Helper.run`'s loop in a function of its own, `GET /` at depth 16 took 30 to 41 more
+instructions per request (899 against 867 on `epoll`, 931 against 890 on the ring; 4% in time, seen in three runs).
+Inline, as it is, the count is 866.5 to 867.0.
+
 ### Phase 8: the epoll fallback
 
 The tree of phase 8 (`blud`) against `145f634` (`prev`, `/tmp/blud/app_p7`, byte for byte what `145f634` builds to).

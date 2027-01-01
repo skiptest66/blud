@@ -26,7 +26,7 @@ priv linear struct Loop {
     live: u64 = 0
     accepting: bool = false
     /// Takes the requests of `Res.later` to the helpers.
-    jobs: std.sync.Sink<Job>
+    helpers: ToHelpers
     port: std.sync.Shared<Port>
     /// The poll for finished jobs is queued.
     waking: bool = false
@@ -43,7 +43,7 @@ priv linear struct Loop {
 priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
     needs { Io }
 {
-    let Worker { listener, options, routes, jobs, port, files, opened, poller, .. } = move w
+    let Worker { listener, options, routes, helpers, port, files, opened, poller, .. } = move w
     let ring: Vec<std.sys.Uring> = []
     let epoll: Vec<Epoll> = []
     if move poller is .Some(p) {
@@ -68,7 +68,7 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
         pool: pool_new(),
         conns: [],
         free: [],
-        jobs: move jobs,
+        helpers: move helpers,
         port: move port,
         opened: move opened,
     }
@@ -82,7 +82,7 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
 }
 
 priv fn shut_down(move w: Loop) needs { std.sys.Net, std.sys.Poll } {
-    let Loop { ring, epoll, listener, conns, jobs, port, opened, .. } = move w
+    let Loop { ring, epoll, listener, conns, helpers, port, opened, .. } = move w
     // Closing the ring first ends every operation that still names a descriptor.
     ring.drain_with { move r => std.sys.Uring.close(move r) }
     epoll.drain_with { move e => epoll_close(move e) }
@@ -93,7 +93,7 @@ priv fn shut_down(move w: Loop) needs { std.sys.Net, std.sys.Poll } {
         close_fd(move fd)
     }
     // Helpers that still have a job of this worker find the channel closed.
-    jobs.release()
+    to_release(move helpers)
     std.sync.Shared.with<Port, ()>(port) { p => p.done.close() }
     port_release(move port)
 }
@@ -151,6 +151,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             w.late = !w.late && w.res.second - before > 1
             if !w.late { sweep(mut w, handle) }
         }
+        if w.helpers.due { call_due(mut w.helpers) }
         if w.res.draining && (w.halt || (w.live == 0 && w.listener is .None)) { return .Ok(()) }
     }
 }

@@ -91,7 +91,7 @@ is no atomic on the request path.
 |---|---|
 | `fork` on `std.tasks.PoolTasks` (what `pkg/grpc` and sharded `pkg/http` do) | Inside a live task scope every ring wait is sliced, with two more clock reads, and an empty `recv` costs an extra `fcntl` (read from the source). Dedicated threads take the short path in both functions. For `pkg/http` itself the choice made no difference that six rounds could show. |
 | One acceptor handing sockets to workers | A cross-thread hand-over per connection and a shared queue, for a balance that the kernel nearly gives already (next table). |
-| One reactor plus a worker pool for every request | Two thread hops per request, about 6 us of CPU, which is more than a whole request for `/` costs. Only requests that wait take that way (section 7). |
+| One reactor plus a worker pool for every request | Two thread hops per request, about 3 us of CPU under load and far more on an idle server, when a whole request for `/` costs 3.6. Only requests that wait take that way (section 7). |
 
 **How even `SO_REUSEPORT` is.** The connections of the busiest worker over its fair share, 60 sets of connections
 each, counted through the `/worker` route of `bench/app` (median, and what 9 of 10 sets stay below):
@@ -347,13 +347,18 @@ ITEM => if cached(req) { res.json(..) } else { res.later() }
 - A request that is not parked pays nothing that could be measured: the branch that stops parsing for
   `Connection: close` also covers `later`. Helper threads that are started and idle cost about 2% at 64 connections (20
   rounds, inside the noise).
-- Handing over costs about 6 us of CPU (`/pass` 9540 against `/` 3328 ns with 16 helpers), so what takes less than that
-  belongs in the worker.
+- Helpers do not sleep on the jobs but on a second channel that holds one call. A worker calls once at the end of a turn
+  in which it handed something over, and a helper that takes a job while more are queued calls the next one. A woken
+  helper takes all it finds, so a busy server has few wake-ups (0.09 context switches per request, 1.00 when each job
+  woke a helper), and a handler that blocks holds up only its own job (phase 9).
+- Handing over costs about 3 us of CPU at 64 connections (`/pass` 6.8 against `/` 3.6 us), so what takes less than that
+  belongs in the worker. With few requests each needs its own wake-up: a request that waits alone took 22 us of a helper.
 - At most 1024 requests wait. One more gets a 503, as do all when no helper could start.
 
 | Alternative | Why it loses |
 |---|---|
 | A closure given to `later`, with what the handler already knows | A closure that captures can neither be stored nor sent to another thread. |
+| A turn's jobs as one channel item | 10% cheaper still, but a fast job waits behind a slow one: p99 of a 50 ms route 100 to 201 ms (phase 9). |
 | Helpers of each worker's own | No shared queue, but the slow requests of one worker wait while the helpers of another are idle. |
 | Marking routes as slow in the route table | Less: a handler could not answer from a cache first. |
 | `fork` inside the handler, or fibers | A scope joins before the handler returns, so the worker waits anyway. Native Blood has no fibers. |

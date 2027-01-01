@@ -21,7 +21,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 6 The last percent | done: both parts stopped by their rules |
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
-| 9 A cheaper hand-over to helpers | screening |
+| 9 A cheaper hand-over to helpers | coded and measured, to be reviewed |
 
 ## Done
 
@@ -42,7 +42,27 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. Phase 9 of PLAN.md, a cheaper hand-over to helpers, if its screening reaches the 20% of its stop rule.
+2. Review of phase 9, the last phase of PLAN.md.
+
+## Phase 9 acceptance
+
+Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, on `82afe92` with the phase's changes. `bench/check.sh` passes in
+43 s: check, lint with no findings, 51 tests, 7 also with `--fuzz 100`, and the accept modes on the ring and on `epoll`.
+`/allocs` rose by 1 once over 100000 requests, the single allocation seen before; over 20000 `/pass` it rose by 0.
+
+The stop rule holds: `/pass` at 64 connections, 14 rounds, takes 22% less CPU with 4 helpers and 37% less with 16, `/`
+is unchanged, and `/` beside `/slow/5` is not worse. The slow route there has a p99 about 0.8 ms higher. Tables, what was
+dropped and what it costs: bench/RESULTS.md, phase 9.
+
+Also tried, with throwaway copies of `bench/app` (3 runs each): with some of 8 helpers calling `close` at start, `/pass`
+answers 200; with all of them, 503; SIGTERM ends both with status 0. An idle server used no CPU tick in 3 s after
+handed requests.
+
+Not in PLAN.md, or different from it:
+- PLAN.md named two things to screen. Signalling the eventfd once was not retried alone (phase 5 review: nothing).
+  `std.sync.Channel` has no batch send, and a batch as one item made fast jobs wait behind slow ones, so a second
+  channel wakes the helpers, which wake each other (`helper.blood`).
+- `bench/app` is unchanged, and so is the public API.
 
 ## Phase 8 acceptance
 

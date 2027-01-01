@@ -30,7 +30,7 @@ pub linear struct Worker {
     priv listener: std.os.Fd
     priv options: Options
     priv routes: Routes
-    priv jobs: std.sync.Sink<Job>
+    priv helpers: ToHelpers
     priv port: std.sync.Shared<Port>
     priv files: Vec<File>
     priv opened: std.sync.Shared<Opened>
@@ -54,13 +54,13 @@ pub fn Worker.run(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), st
 
 /// For a worker function that cannot start.
 pub fn Worker.close(move w: Worker) needs { std.sys.Net, std.sys.Poll } {
-    let Worker { listener, jobs, port, opened, poller, .. } = move w
+    let Worker { listener, helpers, port, opened, poller, .. } = move w
     if move poller is .Some(p) {
         let poll = move p
         let _ = (try std.sys.Poll.close(mut poll)).is_ok()
     }
     release_opened(move opened)
-    jobs.release()
+    to_release(move helpers)
     port_release(move port)
     std.sys.Net.close_quiet(move listener)
 }
@@ -161,10 +161,23 @@ priv fn attend(
     }
 }
 
+/// Tells the helpers to answer what they have and end, and waits for them.
+priv fn join_helpers(
+    move calls: std.sync.Channel<bool>,
+    move helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
+    mut failure: Option<std.sys.IoError>,
+) {
+    calls.close()
+    join_all(move helpers, mut failure)
+    std.sync.Channel.release<bool>(move calls)
+}
+
 /// Starts `count` helper threads, up to the first that cannot start.
 priv fn start_helpers(
     count: u64,
     jobs: std.sync.Channel<Job>,
+    calls: std.sync.Channel<bool>,
+    call: std.sync.Sink<bool>,
     routes: Routes,
     files: Vec<File>,
     helper: (move Helper) -> Result<(), std.sys.IoError>,
@@ -173,15 +186,18 @@ priv fn start_helpers(
 ) needs { std.sys.Threads } {
     // The channel closes with its last receiver, so a request then gets a 503.
     jobs.with_receiver() { receiver =>
-        for _ in 0..count {
-            if failure is .Some(_) { break }
-            let args = Helper { jobs: receiver.share(), routes: routes.clone(), files: files.clone() }
-            match std.sys.Thread.spawn(move args, helper) {
-                .Ok(t) => helpers.push(move t)
-                .Err(e) => {
-                    let std.sys.Thread.SpawnError { arg, error } = move e
-                    arg.close()
-                    failure = .Some(error)
+        calls.with_receiver() { called =>
+            for _ in 0..count {
+                if failure is .Some(_) { break }
+                let from = FromWorkers { jobs: receiver.share(), calls: called.share(), next: call.share() }
+                let args = Helper { from: move from, routes: routes.clone(), files: files.clone() }
+                match std.sys.Thread.spawn(move args, helper) {
+                    .Ok(t) => helpers.push(move t)
+                    .Err(e) => {
+                        let std.sys.Thread.SpawnError { arg, error } = move e
+                        arg.close()
+                        failure = .Some(error)
+                    }
                 }
             }
         }
@@ -217,6 +233,7 @@ priv fn start_workers(
     routes: Routes,
     mut listeners: Vec<std.os.Fd>,
     sink: std.sync.Sink<Job>,
+    call: std.sync.Sink<bool>,
     worker: (move Worker) -> Result<(), std.sys.IoError>,
     site: Site,
     mut ports: Vec<std.sync.Shared<Port>>,
@@ -238,7 +255,7 @@ priv fn start_workers(
             .Ok((poller, wake)) => {
                 let port = port_new(move wake)
                 ports.push(port.share())
-                let args = Worker { id, listener: move listener, options, routes: routes.clone(), jobs: sink.share(), port: move port, files: site.files.clone(), opened: site.opened.share(), poller: move poller }
+                let args = Worker { id, listener: move listener, options, routes: routes.clone(), helpers: ToHelpers { jobs: sink.share(), calls: call.share() }, port: move port, files: site.files.clone(), opened: site.opened.share(), poller: move poller }
                 // `worker` itself is the entry: a thread entry captures nothing, callbacks included.
                 match std.sys.Thread.spawn(move args, worker) {
                     .Ok(t) => threads.push(move t)
@@ -282,14 +299,18 @@ pub fn serve_with(
     }
     let jobs = std.sync.Channel.new<Job>(JOBS_MAX)
     let sink = jobs.sink()
+    // Wakes the helpers, which wait here and not for a job.
+    let calls = std.sync.Channel.new<bool>(1)
+    let call = calls.sink()
     let ports: Vec<std.sync.Shared<Port>> = []
     let threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>> = []
     let helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>> = []
     let failure: Option<std.sys.IoError> = .None
-    start_helpers(options.helpers, jobs, routes, site.files, helper, mut helpers, mut failure)
-    start_workers(options, routes, mut listeners, sink, worker, site, mut ports, mut threads, mut failure)
+    start_helpers(options.helpers, jobs, calls, call, routes, site.files, helper, mut helpers, mut failure)
+    start_workers(options, routes, mut listeners, sink, call, worker, site, mut ports, mut threads, mut failure)
     close_listeners(move listeners)
     sink.release()
+    call.release()
     // A server that could not start whole does not start at all.
     if failure is .Some(_) { tell(ports, HALT) }
     attend(signals, options.stop_secs, ports, threads, helpers, jobs, failure is .Some(_))
@@ -301,7 +322,7 @@ pub fn serve_with(
     // The workers first: after a `HALT` the jobs still queued are dropped, not worked off.
     join_all(move threads, mut failure)
     drop_jobs(jobs)
-    join_all(move helpers, mut failure)
+    join_helpers(move calls, move helpers, mut failure)
     jobs.close_drain() { move job =>
         let Job { slot, req, out, port } = move job
         job_finish(slot, move req, move out, Part {}, true, move port)

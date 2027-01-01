@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Requests handed over with `Res.later` cost less CPU on a busy server: 22% less with 4 helpers and 37% less with 16, for
+  a handler that returns at once, at 64 connections. Nothing changes in an application. A request that waits on an
+  otherwise idle server costs a helper 6 to 7 us more.
+
 ## v0.2.0
 
 **Breaking.** An application that used v0.1.0 changes two lines:

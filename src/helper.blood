@@ -61,6 +61,47 @@ priv fn port_release(move port: std.sync.Shared<Port>) {
     }
 }
 
+/// A worker's end of the way to the helpers.
+priv linear struct ToHelpers {
+    jobs: std.sync.Sink<Job>
+    /// Wakes a helper. It holds one call at most: whoever takes it calls the next while jobs are left.
+    calls: std.sync.Sink<bool>
+    /// A job was handed over in this turn.
+    due: bool = false
+}
+
+/// A helper's end.
+priv linear struct FromWorkers {
+    jobs: std.sync.Receiver<Job>
+    calls: std.sync.Receiver<bool>
+    next: std.sync.Sink<bool>
+}
+
+/// A call that waits already is enough, so a full channel is fine.
+priv fn call_helper(calls: std.sync.Sink<bool>) {
+    let _ = calls.try_send(true).is_ok()
+}
+
+/// Calls for the jobs of a turn. Once a turn and not once a job, because a woken helper takes all it
+/// finds, and waking one for each cost a context switch per request.
+priv fn call_due(mut to: ToHelpers) {
+    to.due = false
+    call_helper(to.calls)
+}
+
+priv fn to_release(move to: ToHelpers) {
+    let ToHelpers { jobs, calls, .. } = move to
+    jobs.release()
+    calls.release()
+}
+
+priv fn from_release(move from: FromWorkers) {
+    let FromWorkers { jobs, calls, next } = move from
+    jobs.release()
+    calls.release()
+    next.release()
+}
+
 /// Gives the reply back to the worker that handed the request over.
 priv fn job_finish(
     slot: u64,
@@ -93,11 +134,12 @@ priv fn park(mut w: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
     let (a, b) = (pool_take(mut w.pool), pool_take(mut w.pool))
     let req = std.mem.replace(mut w.res.parked, move a)
     let out = std.mem.replace(mut w.res.out, move b)
-    match w.jobs.try_send(Job { slot, req: move req, out: move out, port: w.port.share() }) {
+    match w.helpers.jobs.try_send(Job { slot, req: move req, out: move out, port: w.port.share() }) {
         .Ok(_) => {
             // As with a `SEND` in flight, nothing is read and the slot is not reused. Never idle.
             w.conns[slot].busy = true
             w.conns[slot].seen = std.i64.MAX
+            w.helpers.due = true
         }
         .Err(.Full { item }) => refuse(mut w, slot, move item)
         .Err(.Closed { item }) => refuse(mut w, slot, move item)
@@ -146,7 +188,7 @@ priv fn finished(mut w: Loop) needs { std.sys.Net, std.sys.Poll } {
 
 /// What one helper thread serves with. The application's helper function gets it.
 pub linear struct Helper {
-    priv jobs: std.sync.Receiver<Job>
+    priv from: FromWorkers
     priv routes: Routes
     priv files: Vec<File>
 }
@@ -154,30 +196,37 @@ pub linear struct Helper {
 /// Answers requests that were handed over with `Res.later`, on the calling thread. Returns when
 /// every worker has ended.
 pub fn Helper.run(move h: Helper, handle: (Req, mut Res) -> ()) needs { std.sys.Clock } {
-    let Helper { jobs, routes, files } = move h
+    let Helper { from, routes, files } = move h
     let res = res_new(false)
     res.files = move files
     loop {
-        let job = match (try jobs.recv()) {
-            .Ok(j) => j
-            .Err(_) => break
+        // Refused once `serve` has closed the calls. What is still queued is answered first.
+        let open = (try from.calls.recv()).is_ok()
+        loop {
+            let job = match move from.jobs.try_recv() {
+                .Ok(j) => j
+                .Err(_) => break
+            }
+            // This handler may block, so another helper has to look after what is left.
+            if from.jobs.len() > 0 { call_helper(from.next) }
+            let Job { slot, req, out, port } = move job
+            let _ = res_tick(mut res, std.sys.Clock.wall())
+            res.out = move out
+            let to = req.len()
+            req.resize(to + 32, 0)
+            // The whole request is scanned and routed again, so no offset crosses the threads.
+            let (_, close, _) = answer_all(routes, req.view_of(), to, std.u64.MAX, mut res, handle)
+            let reply = std.mem.replace(mut res.out, std.bytes.Bytes.new())
+            let part = std.mem.replace(mut res.part, Part {})
+            job_finish(slot, move req, move reply, part, close, move port)
         }
-        let Job { slot, req, out, port } = move job
-        let _ = res_tick(mut res, std.sys.Clock.wall())
-        res.out = move out
-        let to = req.len()
-        req.resize(to + 32, 0)
-        // The whole request is scanned and routed again, so no offset crosses the threads.
-        let (_, close, _) = answer_all(routes, req.view_of(), to, std.u64.MAX, mut res, handle)
-        let reply = std.mem.replace(mut res.out, std.bytes.Bytes.new())
-        let part = std.mem.replace(mut res.part, Part {})
-        job_finish(slot, move req, move reply, part, close, move port)
+        if !open { break }
     }
-    jobs.release()
+    from_release(move from)
 }
 
 /// For a helper function that cannot start.
 pub fn Helper.close(move h: Helper) {
-    let Helper { jobs, .. } = move h
-    jobs.release()
+    let Helper { from, .. } = move h
+    from_release(move from)
 }
