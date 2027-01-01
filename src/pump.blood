@@ -1,0 +1,135 @@
+/// Reading a connection, answering what it sent and sending that.
+namespace blud
+
+/// One `recv` onto `rx`: 1 when bytes arrived, 0 when none are waiting, -1 at the end of the
+/// connection. Kept out of line: inlined into `pump`, the compiler leaves `recv_upto` out of line
+/// instead, which takes 2 instructions more per request (callgrind, depth 16).
+@inline(never)
+priv fn read_some(conns: Vec<Conn>, slot: u64, mut rx: std.bytes.Bytes) -> i32 needs { std.sys.Net } {
+    if conns[slot].fd is .Some(fd) {
+        match (try std.sys.Net.recv_upto(fd, mut rx, RECV_MAX)) {
+            .Ok(n) => if n == 0 { -1 } else { 1 }
+            .Err(e) => if e.kind is .WouldBlock { 0 } else { -1 }
+        }
+    } else {
+        -1
+    }
+}
+
+/// Reads and answers what `slot` has. Never called while busy or closing. A reply that went out at
+/// once, with its file, leaves the slot free, and then what came behind its request is answered too,
+/// up to `FILE_STEP` bytes of files: then the other connections get their turn.
+priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { Io } {
+    let sent: u64 = 0
+    for _ in 0..READS_MAX {
+        let .Some(file) = pump_once(mut w, slot, handle) else { return }
+        // What was not read yet is an event of the next turn.
+        if w.ring.is_empty() && !w.conns[slot].ready { return }
+        sent += file
+        if sent >= FILE_STEP { break }
+    }
+    if !resume_later(mut w, slot) { start_close(mut w, slot) }
+}
+
+/// Reads and answers what `slot` has, with one send at most. If that send is done and the slot may be
+/// read on, the length of the file that went with it.
+priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Option<u64> needs { Io } {
+    if w.conns[slot].lingering {
+        discard(mut w, slot)
+        return .None
+    }
+    let had = !w.conns[slot].tail.is_empty()
+    if had {
+        w.buffered -= w.conns[slot].tail.len()
+        std.mem.swap(mut w.conns[slot].tail, mut w.rx)
+    } else {
+        w.rx.clear()
+    }
+    let ready = w.conns[slot].ready
+    let reads: u64 = 0
+    let eof = false
+    let last = false
+    let waits = had && w.conns[slot].body.step != .None
+    loop {
+        if !ready {
+            if reads >= READS_MAX && resume_later(mut w, slot) { break }
+            // A multishot poll reports a new event, not remaining data, so read until none is left.
+            let got = read_some(w.conns, slot, mut w.rx)
+            if got <= 0 {
+                eof = got < 0
+                break
+            }
+            reads += 1
+        }
+        if waits {
+            let status = more_body(mut w, slot)
+            if status == 0 {
+                ready = false
+                continue
+            }
+            waits = false
+            if status != 200 {
+                last = true
+                break
+            }
+        }
+        let to = w.rx.len()
+        w.rx.resize(to + 32, 0)
+        let (used, close, more) = answer_all(w.routes, w.rx.view_of(), to, w.options.max_body, mut w.res, handle)
+        if used == 0 && !close {
+            ready = false
+            if more {
+                // The head is whole. The body is not, or it is chunked.
+                w.conns[slot].body = await_body(w.rx.view_of(), to, w.options.max_body, mut w.res.out)
+                waits = true
+                // Chunks may be here already.
+                ready = w.conns[slot].body.step != .Length
+            }
+            w.rx.truncate(to)
+            if !w.res.out.is_empty() { break }
+            continue
+        }
+        w.rx.truncate(to)
+        w.rx.consume(used)
+        last = close
+        ready = more
+        break
+    }
+    w.conns[slot].ready = ready
+    settle(mut w, slot, had, reads > 0 && !had, last, eof)
+}
+
+/// Ends a `pump`: keeps the unfinished bytes of `rx` with the slot and sends what was answered.
+/// `had` says that `rx` was the slot's own buffer, `started` that a request began to arrive. Returns as
+/// `pump_once`.
+priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof: bool) -> Option<u64>
+    needs { Io }
+{
+    // A request that starts or is answered counts as traffic, and see `hold_tail`.
+    if started || !w.res.out.is_empty() { w.conns[slot].seen = w.now }
+    if had {
+        std.mem.swap(mut w.conns[slot].tail, mut w.rx)
+    } else if !w.rx.is_empty() {
+        w.conns[slot].tail.push_bytes(w.rx.view_of())
+    }
+    let over = false
+    if !w.conns[slot].tail.is_empty() {
+        over = !hold_tail(mut w, slot)
+    } else if w.conns[slot].tail.cap() > TAIL_KEEP {
+        w.conns[slot].tail = std.bytes.Bytes.new()
+    }
+    if w.res.later {
+        park(mut w, slot)
+    } else if !w.res.out.is_empty() {
+        w.conns[slot].last = last || over
+        // After a refusal, and while draining, the client may not expect the close.
+        w.conns[slot].gentle = std.mem.replace(mut w.res.rejected, false) || w.res.draining
+        let fresh = pool_take(mut w.pool)
+        let out = std.mem.replace(mut w.res.out, move fresh)
+        if w.ring.is_empty() || w.res.part.fd != NO_FILE { return send_with_file(mut w, slot, move out) }
+        push_reply(mut w, slot, move out, 0)
+    } else if eof || last {
+        start_close(mut w, slot)
+    }
+    .None
+}

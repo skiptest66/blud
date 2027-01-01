@@ -2,6 +2,7 @@
 import json
 import pathlib
 import re
+import socket
 import time
 
 import bodies
@@ -56,6 +57,22 @@ def check_framing():
         print(f"ok  {name}: {status} and close")
     expect_ok([GET], 1)
     print("ok  still answers /")
+
+
+def check_end_with_request():
+    """A request and the end of the client in one segment: the reply, then the end."""
+    for answered in [False, True] * 20:
+        with dial() as s, s.makefile("rb") as f:
+            if answered:
+                s.sendall(GET)
+                assert OK.fullmatch(reply(f)[1])
+                time.sleep(0.02)
+            s.settimeout(1)
+            assert s.send(GET, socket.MSG_MORE) == len(GET)
+            s.shutdown(socket.SHUT_WR)
+            assert OK.fullmatch(reply(f)[1])
+            assert f.read() == b"", "more bytes than expected"
+    print("ok  a request with the client's end in one segment: reply and close, on 20 new and 20 used connections")
 
 
 def check_table():
@@ -199,6 +216,7 @@ def check_forms():
 
 def run():
     check_framing()
+    check_end_with_request()
     check_forms()
     check_table()
     check_unmatched()
