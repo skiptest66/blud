@@ -17,8 +17,9 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 | 4 Several workers | done, measured and reviewed |
 | 5 Handlers that wait | done, measured and reviewed. The review fixes below are not in the measurements |
 | 5b What applications still lack | done, measured and reviewed |
-| 5c First tagged release, with tests | tests, CI and CHANGELOG written. Tag and the `blood pkg add` check open |
-| 6, 7 | outlined in PLAN.md |
+| 5c First tagged release, with tests | done and CI is green, except for the tag: see "Next" |
+| 6 The last percent | in progress |
+| 7 | outlined in PLAN.md |
 
 ## Done
 
@@ -34,8 +35,10 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 
 ## Next
 
-1. CI green, `/` measured after the 5b review fixes, then the tag `v0.1.0` and `blood pkg add` from an empty directory.
-2. Phase 6.
+1. The tag `v0.1.0` on commit `0e0406fb00fe`. This session may push branches but not tags (403), so the user creates it on
+   GitHub. Then check `blood pkg add github:skiptest66/blud@v0.1.0` from an empty directory and name the tag in README.md.
+   The same check with a commit in place of the tag passed: it fetched, built and answered.
+2. Phase 6, first the C probe of other socket patterns.
 
 ## Phase 5c
 

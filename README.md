@@ -157,12 +157,13 @@ curl -i http://127.0.0.1:8080/items/1                                # 200
 ## Using Blud from another project
 
 ```sh
-blood pkg add github:skiptest66/blud@v0.1.0 --caps Clock,Net,Process,Scheduler
+blood pkg add github:skiptest66/blud@0e0406fb00fea6a43704583b5cc2367fdb6fea5510defb408886ea2b09fa9d82 --caps Clock,Net,Process,Scheduler
 ```
 
 Blud needs `.Process` to take over the two signals. A package that lists its own `caps` adds it there too.
 
-Blud alone is fetched, not what the examples need. A commit works in place of the tag. While this repository is private,
+Blud alone is fetched, not what the examples need. The commit is the one of v0.1.0: once the tag exists on GitHub, `@v0.1.0`
+works in its place. While this repository is private,
 `gh auth setup-git` is needed too.
 
 ## JSON and large replies
