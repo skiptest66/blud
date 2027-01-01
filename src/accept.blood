@@ -56,7 +56,7 @@ priv fn stop(mut w: Loop, order: u32) needs { std.sys.Net } {
 
 /// One accept has ended. While draining, one that took a connection is followed by `last_accept`, and
 /// the listener closes once none is left: from there new connections are refused.
-priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net, std.sys.Poll } {
+priv fn accepted(mut w: Loop, result: i32, handle: (Req, mut Res) -> ()) needs { Io } {
     // `epoll` may report its one twice while draining.
     w.accepting = w.accepting.saturating_sub(1)
     if result >= 0 {
@@ -69,7 +69,7 @@ priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net, std.sys.Poll } {
                     let slot = open_slot(mut w.conns, mut w.free, move fd)
                     w.conns[slot].seen = w.now
                     w.live += 1
-                    arm_poll(mut w, slot)
+                    greet(mut w, slot, handle)
                 }
             }
             .None => ()
@@ -85,4 +85,16 @@ priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net, std.sys.Poll } {
     } else if w.accepting == 0 && !(w.short && w.live > 0) {
         close_fd(std.mem.replace(mut w.listener, .None))
     }
+}
+
+/// Reads a new connection before it is polled, because its request is usually here: one that ends with its
+/// reply never needs a poll. On `epoll` the registration comes first, as `await_room` only changes it.
+priv fn greet(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { Io } {
+    if w.ring.is_empty() {
+        arm_poll(mut w, slot)
+        if !w.conns[slot].armed { return }
+    }
+    pump(mut w, slot, handle)
+    // A busy one gets its poll when the reply is out, see `sent`.
+    if w.conns[slot].fd is .Some(_) && !w.conns[slot].armed && !w.conns[slot].busy { arm_poll(mut w, slot) }
 }

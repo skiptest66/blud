@@ -161,7 +161,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             if op >= OP_ACCEPT {
                 // A timer only ends the wait, and is no sign of work.
                 if op == OP_TIMER { handled -= 1 }
-                if op == OP_ACCEPT { accepted(mut w, c.res) }
+                if op == OP_ACCEPT { accepted(mut w, c.res, handle) }
                 if op == OP_WAKE {
                     w.waking = false
                     finished(mut w)
