@@ -50,7 +50,8 @@ with pipelining, and `mshot` had the lowest at 256. At 256 the ranges overlap wi
 
 **Phase 1 against it** (another machine: 2.30 GHz Xeon, commit `dda2bfb`, 14 rounds, table in bench/RESULTS.md). For
 `GET /` Blud takes about half the CPU of `pkg/http` at 64 connections, with and without pipelining, 17% less at 16 and
-11% less at 256, where the ranges overlap. It is within about 6% of the C floor at 16 and 64 connections.
+11% less at 256, where the ranges overlap. It is within about 6% of the C floor at 16 and 64 connections. On GitHub's
+runners (phase 12) the lead is much smaller: 6 to 14% without pipelining, 19 and 25% with it.
 
 **Other patterns, screened on that machine** (8 rounds of 0.5 s, so a direction only, CPU ns per request):
 

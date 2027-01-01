@@ -3,12 +3,22 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: before 1.0, phases 1 to 11 of [PLAN.md](PLAN.md).** Routes with path parameters, handlers that can do I/O,
+**State: before 1.0, phases 1 to 12 of [PLAN.md](PLAN.md).** Routes with path parameters, handlers that can do I/O,
 reply headers, an idle timeout, JSON in and out, large replies, several workers, helper threads for handlers that wait,
 decoded parameters and cookies, chunked request bodies, `Expect: 100-continue`, a graceful stop, files from a directory
 with ranges, limits on what clients can hold, counts of refusals and a fallback to `epoll` where io_uring is blocked
 run. [CHANGELOG.md](CHANGELOG.md) lists what came after v0.2.0. Measured
 against `pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).
+
+**How much less depends on the machine.** CPU per request for `/`, against `pkg/http` on its ring, one worker, 14 rounds:
+
+| | 16 conns | 64 conns | 256 conns | 64 conns, 16 pipelined |
+|---|---|---|---|---|
+| AMD EPYC 7763 (GitHub runner, phase 12) | -14% | -7% | -6% | -19% |
+| Neoverse-V3, arm64 (GitHub runner, phase 12) | -11% | -8% | -6% | -25% |
+| 2.3 GHz Xeon (virtual machine, phase 8) | -31% | -54% | -43% | -44% |
+
+The p99 is often higher than that of `pkg/http`, above all at 16 connections.
 
 ## Example
 
@@ -450,7 +460,8 @@ The first `blood check` on a machine fetches `bsqlite`, which `examples/items` n
 
 ## Toolchain
 
-Linux x86-64 with AVX2, glibc 2.27+ and Clang 16+. `bench/check.sh` also needs io_uring, for the runs on the ring.
+Linux x86-64 with AVX2, glibc 2.27+ and Clang 16+. Linux on arm64 works too, with Clang 18: `bench/check.sh` passed on a
+Neoverse-V3 (phase 12), but CI only covers x86-64. `bench/check.sh` also needs io_uring, for the runs on the ring.
 Blood is pinned to **v0.0.30**:
 
 ```sh

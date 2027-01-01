@@ -1,7 +1,76 @@
 # Blud measurements
 
-Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
-machine over loopback, so it compares servers with each other and says nothing absolute.
+Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Everything ran over loopback, and but for
+phase 12 on one shared 4-CPU virtual machine: it compares servers with each other and says nothing absolute.
+
+### Phase 12: two other machines
+
+GitHub's runners for private repositories, 2 CPUs each, Linux 7.0.0-1020-azure, commit `d071809`, run 53213561853 of
+`.github/workflows/bench.yml`. `base` is v0.2.0. Server on CPU 0, client on CPU 1, 14 rounds of 0.7 s. **These numbers and those
+of the sections below are from different machines: compare only inside one table.**
+
+- **Blud takes less CPU than `pkg/http` at every load, but not half as much.** On the AMD EPYC 7763 14% less at 16
+  connections, 7 at 64, 6 at 256 and 19 at depth 16. On the Neoverse-V3 (arm64) 11, 8, 6 and 25. The gap of about half at 64
+  connections belongs to the 2.3 GHz Xeon VM of the other sections. Why it is so wide there was not looked into.
+- **The p99 is not Blud's strength here:** at 16 connections `pkg/http` has 88 and 254 us against 123 and 333, at 64 and 256 on
+  arm64 410 and 1424 against 470 and about 1760. On x86-64 Blud's is lower at 64, and at 256 they are level.
+- **Blud since v0.2.0 costs 1 to 2% more,** 4% at depth 16 on arm64: the price of phases 9 to 11 on these loads. At 256
+  connections the p99 on arm64 fell from 4078 to about 1760 us for it.
+- **The ring beats `epoll` by little:** 0 to 2% on x86-64 (level at 16 and 256), 2 to 6% on arm64, at depth 16 10 and 12%.
+- **Two runs of one binary differ by under 1%,** against up to 25% on the Xeon VM. So these runners decide small differences from here on.
+- The kernel's limit is here too: `bench/waits` gets 20 completions per wait with `min_complete` 0 and 1, and 64 with 64.
+- **arm64 works:** `bench/check.sh` passes there on the ring and on `epoll` (62 s). `micro`, ns per request for the head parser and
+  the reply without sockets: 119 (x86-64) and 112 (arm64) with three short headers, 209 and 222 with browser headers.
+
+```text
+# AMD EPYC 7763, x86-64
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+1 16 1     base         14  10507 [10348-10641]      94226 [89666-96439]              327     0.99  103         152     318-350         391      0.0
+1 16 1     blud         14  10675 [10615-10712]      93132 [86898-93631]              333     0.99  103         157     330-346         372      0.0
+1 16 1     blud-again   14  10678 [10597-10905]      92800 [88793-93945]              334     0.99  103         158     329-341         386      0.0
+1 16 1     rival        14  12482 [12387-12552]      79727 [76086-80301]              254     0.99  103         198     243-327         344      0.0
+1 16 1     noring       14  10654 [10522-10738]      93241 [87848-94184]              336     0.99  103         157     330-347         390      0.0
+1 256 1    base         14  10265 [10204-10510]      97097 [89251-97761]              3691    1.00  103         2610    2867-9216       8832     0.0
+1 256 1    blud         14  10398 [10353-10574]      95738 [85856-96548]              3602    0.99  103         2650    2999-9216       5888     0.0
+1 256 1    blud-again   14  10372 [10210-10534]      95968 [89512-97831]              3364    1.00  103         2644    2826-7424       5632     0.0
+1 256 1    rival        14  11072 [10957-11200]      89788 [88818-91172]              3791    1.00  103         3080    3304-5888       7296     0.0
+1 256 1    noring       14  10308 [10191-10561]      96118 [94382-97980]              4352    0.99  103         2637    2803-5120       6400     0.0
+1 64 1     base         14  10436 [10308-10549]      94650 [90621-96487]              930     0.99  103         664     741-1909        2143     0.0
+1 64 1     blud         14  10536 [10452-10691]      94434 [91851-95444]              792     0.99  103         672     731-1916        2061     0.0
+1 64 1     blud-again   14  10546 [10467-10955]      94075 [87019-95122]              827     0.99  103         672     744-2524        2652     0.0
+1 64 1     rival        14  11356 [11265-11784]      87683 [82743-88696]              1121    0.99  103         785     1101-2783       2972     0.0
+1 64 1     noring       14  10740 [10662-10878]      92884 [91501-93405]              1158    0.99  103         686     801-1180        2022     0.0
+1 64 16    base         14  786 [780-793]            1266876 [1252481-1275706]        882     1.00  103         802     860-1018        3245     0.0
+1 64 16    blud         14  788 [784-793]            1264318 [1256711-1269627]        898     1.00  103         803     862-1174        3296     0.0
+1 64 16    blud-again   14  790 [785-800]            1262714 [1182343-1269399]        888     1.00  103         805     858-2792        3116     0.0
+1 64 16    rival        14  974 [963-1028]           1024079 [934916-1034665]         1426    0.99  103         1120    1397-2917       3160     0.0
+1 64 16    noring       14  876 [855-896]            1133753 [1029654-1167285]        1030    0.99  103         893     957-3119        3446     0.0
+```
+
+```text
+# Neoverse-V3, arm64
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+1 16 1     base         14  4104 [4053-4162]         242729 [233598-245731]           118     1.00  103         56      110-124         134      0.0
+1 16 1     blud         14  4139 [4094-4192]         240492 [232647-243606]           123     1.00  103         58      120-127         138      0.0
+1 16 1     blud-again   14  4150 [4068-4387]         238667 [225130-245171]           124     1.00  103         57      117-127         148      0.0
+1 16 1     rival        14  4668 [4598-4939]         212916 [201621-216176]           88      0.99  103         75      86-135          162      0.0
+1 16 1     noring       14  4247 [4158-4275]         234496 [232955-239843]           123     1.00  103         59      110-125         138      0.0
+1 256 1    base         14  3626 [3601-3911]         275212 [255021-277059]           4078    1.00  103         542     3228-4096       4608     0.0
+1 256 1    blud         14  3658 [3632-3693]         272788 [268221-274657]           1772    1.00  103         864     1723-2033       1890     0.0
+1 256 1    blud-again   14  3667 [3615-3715]         271796 [258369-275610]           1748    1.00  103         852     1667-2962       1904     0.0
+1 256 1    rival        14  3913 [3888-4182]         255203 [237995-256852]           1424    1.00  103         1066    1162-4013       3404     0.0
+1 256 1    noring       14  3882 [3863-4204]         256918 [237567-258405]           1918    1.00  103         966     1888-2686       2063     0.0
+1 64 1     base         14  3773 [3737-4074]         264249 [244551-267107]           460     1.00  103         224     445-469         497      0.0
+1 64 1     blud         14  3832 [3798-3885]         260288 [256474-262155]           470     1.00  103         230     465-477         504      0.0
+1 64 1     blud-again   14  3828 [3791-4070]         260110 [237398-263147]           471     1.00  103         232     463-865         503      0.0
+1 64 1     rival        14  4170 [4154-4199]         238918 [232751-240079]           410     1.00  103         266     407-434         738      0.0
+1 64 1     noring       14  4016 [3979-4047]         248534 [246485-250626]           498     1.00  103         248     494-504         533      0.0
+1 64 16    base         14  305 [303-307]            3270864 [3124446-3296926]        335     1.00  103         311     326-872         688      0.0
+1 64 16    blud         14  316 [314-330]            3155886 [3004367-3185949]        346     1.00  103         323     338-1128        578      0.0
+1 64 16    blud-again   14  316 [314-318]            3154019 [3076633-3177010]        390     1.00  103         323     339-590         596      0.0
+1 64 16    rival        14  422 [420-434]            2366940 [2294856-2375441]        586     1.00  103         485     584-732         883      0.0
+1 64 16    noring       14  360 [358-365]            2769166 [2736126-2788870]        411     1.00  103         367     397-421         677      0.0
+```
 
 ### Phase 11b: turns that end, several accepts
 

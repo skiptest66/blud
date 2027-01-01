@@ -22,9 +22,9 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
 | 9 A cheaper hand-over to helpers | done, measured and reviewed, findings fixed |
-| 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | merged and checked; 10a and 10b reviewed, 10c not |
+| 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | merged and checked; all reviewed |
 | 11 Many connections | done, measured and reviewed, 11b too |
-| 12 A second machine, and arm64 | steps 1 to 5 done; the runs of `bench.yml` are not read yet, step 6 is open |
+| 12 A second machine, and arm64 | done, one run read |
 | 13 to 17 | outlined in PLAN.md |
 
 ## Done
@@ -46,32 +46,16 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. Review of 10c and 11b. Then phase 12 of PLAN.md, which the owner details first.
+2. Phase 13 is being coded. Its stop rules are decided on the runners. Then 14, 16, 17 and 15 of PLAN.md; the owner
+   details each first.
 
 Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
 
-## Phase 12: steps 2 to 5
+## Phase 12: two other machines
 
-`bench/waits.c`, `.github/workflows/bench.yml` and the machine line of `bench/run.sh`. Nothing ran on a runner yet.
-
-**Dry run** on this machine, every command of step 4 in a full-history checkout of `a76a6c2` from GitHub (SHA-256),
-with paths under `/tmp/blud/p12` and 1 round:
-- Install, into a fresh `HOME`: `blood 0.0.30`. `git worktree add --detach` of `BASE` works. All builds pass.
-- `waits 200 0`, `1` and `64`: `20` ten times, the same, `64 64 64 8`, as the owner's `tw.c` prints.
-- `micro` and the benchmark (20 runs, 25 s) print their lines. One round: no result.
-- `bench/check.sh` on CPUs 0-1: `all passed (49s)`. A first run, beside another benchmark that did not hold the
-  lock, ended with `FAILED: files-ring idle-epoll`: `/` waited 63 ms, and 13 of 100 were answered.
-- `--target linux-arm64 --emit ir` of `bench_app`, the rival and `micro` passes, and clang 18 compiles every
-  shard for aarch64. Linking was not tried.
-- Estimated from this, not measured: 7 minutes for the x86-64 job, 10 for arm64.
-
-**Deviation.** The `command -v clang-18 || sudo apt-get install` line is in the install step from the start, so that
-no run is spent on finding out.
-
-**Found, not fixed** (`src/`, older than this phase): after a silence the sweep can be due microseconds later, not a
-second later, because `late` waits for the next whole second. A request 15 ms behind the first one was closed
-unanswered when the first came 0.995 into a second, and answered when it came 0.5 into one (3 connections,
-`idle_secs` 2). That is how `idle` can fail on a busy runner.
+Done with one run (53213561853): bench/RESULTS.md, "Phase 12". Blud runs on arm64, and `bench/check.sh` passes there. The
+lead over `pkg/http` is 6 to 14% on `/` without pipelining, not the half of the Xeon VM. Since v0.2.0 these loads cost 1 to 2%
+more. Two runs of one binary differ by under 1% there, so **small differences are decided on the runners**, no longer here.
 
 ## Phase 11b: the review of phase 11
 
