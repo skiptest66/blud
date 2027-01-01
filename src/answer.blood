@@ -1,0 +1,54 @@
+/// From received bytes to queued replies. Workers and helpers both answer through here.
+namespace blud
+
+priv const MAX_HEAD: u64 = 16_384
+/// Parsing stops once this many reply bytes are queued, and resumes after the send.
+priv const REPLY_LIMIT: u64 = 262_144
+
+/// Answers every whole request in `buf[0..to]`, up to one that closes or is handed to a helper.
+/// Returns the bytes used, whether nothing more may be parsed before the replies are out (a close,
+/// or a request for a helper), and whether requests are left unparsed.
+priv fn answer_all(routes: Routes, buf: [u8], to: u64, max_body: u64, mut res: Res, handle: (Req, mut Res) -> ()) -> (u64, bool, bool) {
+    let params: [std.bytes.Span; 8] = [std.bytes.Span { off: 0, len: 0 }; 8]
+    let at: u64 = 0
+    while at < to {
+        if res.out.len() >= REPLY_LIMIT { return (at, false, true) }
+        match scan_head(buf, at, to, max_body) {
+            .More => {
+                if to - at < MAX_HEAD { break }
+                res_reject(mut res, 431)
+                return (to, true, false)
+            }
+            .Bad { status } => {
+                res_reject(mut res, status)
+                return (to, true, false)
+            }
+            .Done { head, end } => {
+                if end - at > MAX_HEAD {
+                    res_reject(mut res, 431)
+                    return (to, true, false)
+                }
+                let next = end + head.body_len
+                if next > to { break }
+                res_begin(mut res, head.method == Method.Head, !head.keep_alive)
+                let path = head.target.off.to_u64()
+                let m = find_route(routes, head.method, buf, path, path + head.path_len.to_u64(), mut params)
+                if m.id != NO_ID {
+                    handle(Req { buf, head, body_at: end, route: m.id, params: params[0..m.params] }, mut res)
+                } else {
+                    res_unmatched(mut res, routes, m.leaf)
+                }
+                res_finish(mut res)
+                // The request asked for the close, `Res.write` broke the queued replies, or a helper
+                // answers this one.
+                if res.close {
+                    if !res.later { return (next, true, false) }
+                    res.parked.push_bytes(buf[at..next])
+                    return (next, true, next < to)
+                }
+                at = next
+            }
+        }
+    }
+    (at, false, false)
+}

@@ -5,8 +5,10 @@
 /// 100 KB of text. For `bench/accept.py`,
 /// `POST /?echo` puts the request body into the header `X-Echo`, `POST /?build` only builds the
 /// object, to tell its allocations from those of writing it, and `POST /?sleep` blocks for 5 s.
+/// `/slow/{ms}` sleeps and answers `ok`: on a helper if there are any, else on the worker.
+/// `/pass` answers `ok` from a helper, and needs one.
 ///
-/// Run: `app PORT WORKERS [IDLE_SECS]`, listening on 127.0.0.1.
+/// Run: `app PORT WORKERS [IDLE_SECS [HELPERS]]`, listening on 127.0.0.1.
 namespace bench_app
 
 const ROOT: u32 = 0
@@ -15,6 +17,10 @@ const ALLOCS: u32 = 2
 const WORKER: u32 = 3
 const JSON: u32 = 4
 const BIG: u32 = 5
+// Past the ids of `bench/table`.
+const SLOW: u32 = 40
+const SLOW_LATER: u32 = 41
+const PASS: u32 = 42
 
 /// The route id and the parameters, with spaces between.
 priv fn describe(mut out: std.bytes.Bytes, req: blud.Req) {
@@ -33,6 +39,24 @@ priv fn decode_page(req: blud.Req, mut res: blud.Res) {
         .Ok(page) => if page.items.len() == page.total { res.text("ok") } else { res.status(400) }
         .Err(_) => res.status(400)
     }
+}
+
+/// `/slow/{ms}`: waits on the calling thread, at most a minute.
+priv fn nap(req: blud.Req, mut res: blud.Res) needs { std.sys.Clock } {
+    let ms = std.num.min(req.param_u64(0) ?? 0, 60_000)
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    res.text("ok")
+}
+
+priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError> needs { std.sys.Clock } {
+    h.run() { req, mut res =>
+        match req.route() {
+            SLOW_LATER => nap(req, mut res)
+            PASS => res.text("ok")
+            _ => res.status(404)
+        }
+    }
+    .Ok(())
 }
 
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
@@ -74,6 +98,8 @@ priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
                 res.json_of(200, table.page())
             }
             BIG => res.write(200, "text/plain") { mut body => table.push_big(mut body) }
+            SLOW => nap(req, mut res)
+            SLOW_LATER | PASS => res.later()
             _ => {
                 out.clear()
                 describe(mut out, req)
@@ -86,12 +112,13 @@ priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let args: Vec<str> = std.os.args()
-        let given = args.len() == 2 || args.len() == 3
+        let given = args.len() >= 2 && args.len() <= 4
         let port: u16 = if given { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
         let workers: u64 = if given { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
-        let idle: i64 = if args.len() == 3 { std.num.parse_i64(args[2]) ?? 0 } else { 60 }
+        let idle: i64 = if given && args.len() >= 3 { std.num.parse_i64(args[2]) ?? 0 } else { 60 }
+        let helpers: u64 = if args.len() == 4 { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
         if port == 0 || workers == 0 || idle <= 0 {
-            std.sys.Stdio.eprintln("usage: app PORT WORKERS [IDLE_SECS]")
+            std.sys.Stdio.eprintln("usage: app PORT WORKERS [IDLE_SECS [HELPERS]]")
             return 2
         }
         let routes = blud.Routes.new()
@@ -99,8 +126,11 @@ pub fn main() -> u8 {
         for i in 0..patterns.len() { routes.get(patterns[i], i.to_u32()) }
         routes.post("/", ROOT)
         routes.post("/json", JSON)
+        routes.get("/slow/{ms}", if helpers == 0 { SLOW } else { SLOW_LATER })
+        routes.get("/pass", PASS)
         try {
-            blud.serve(blud.Options { port, workers, idle_secs: idle }, routes, worker)?
+            let options = blud.Options { port, workers, idle_secs: idle, helpers }
+            blud.serve_with(options, routes, worker, helper)?
             0
         } catch {
             std.sys.IoError { kind, path } => {

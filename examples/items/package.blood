@@ -1,0 +1,10 @@
+/// A Blud application with a database: a JSON API over a SQLite file.
+Package {
+    name: "items"
+    version: "0.1.0"
+    entry: "items.main"
+    deps: [
+        Dep { name: "blud", caps: [.Clock, .Net, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

@@ -26,6 +26,12 @@ pub struct Res {
     priv close: bool = false
     /// The bytes `json_of` gives a value at the first try: what recent values needed.
     priv room: u64 = MIN_ROOM
+    /// Whether `later` can hand a request over.
+    priv helped: bool
+    /// The current request is for a helper.
+    priv later: bool = false
+    /// The request `later` was called for, until the worker has handed it over.
+    priv parked: std.bytes.Bytes
 }
 
 priv fn content_type(kind: Kind) -> str {
@@ -45,7 +51,7 @@ priv fn head_template(kind: Kind) -> std.bytes.Bytes {
     t
 }
 
-priv fn res_new() -> Res {
+priv fn res_new(helped: bool) -> Res {
     // In the order of `Kind`.
     let heads: Vec<std.bytes.Bytes> = []
     heads.push(head_template(.Text))
@@ -54,7 +60,9 @@ priv fn res_new() -> Res {
     heads.push(head_template(.Bytes))
     let date = std.bytes.Bytes.with_capacity(32)
     date.push_str("Thu, 01 Jan 1970 00:00:00 GMT")
-    Res { out: std.bytes.Bytes.with_capacity(4096), heads, date, extra: std.bytes.Bytes.with_capacity(256) }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let extra = std.bytes.Bytes.with_capacity(256)
+    Res { out, heads, date, extra, helped, parked: std.bytes.Bytes.new() }
 }
 
 /// The template whose content type is `name`.
@@ -312,4 +320,15 @@ pub fn Res.status(mut r: Res, code: u16) {
     if r.done { return }
     r.done = true
     write_other(mut r, code, "", "")
+}
+
+/// Hands the request to a helper thread, which answers it. The next request of this connection waits
+/// for the reply, the other connections do not. Headers added before are dropped. Without helpers,
+/// and in a helper, this does nothing.
+pub fn Res.later(mut r: Res) {
+    if r.done || !r.helped { return }
+    r.extra.clear()
+    r.done = true
+    r.close = true
+    r.later = true
 }

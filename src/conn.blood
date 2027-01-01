@@ -1,10 +1,12 @@
 namespace blud
 
-priv const OP_ACCEPT: u64 = 1
-priv const OP_POLL: u64 = 2
-priv const OP_SEND: u64 = 3
+priv const OP_POLL: u64 = 1
+priv const OP_SEND: u64 = 2
+/// From here on: the operations whose completion is not about one connection's poll or send.
+priv const OP_ACCEPT: u64 = 3
 priv const OP_CANCEL: u64 = 4
 priv const OP_TIMER: u64 = 5
+priv const OP_WAKE: u64 = 6
 
 /// The bits of `gen` that travel in `user_data`.
 priv const GEN_MASK: u32 = 0xff_ffff
@@ -21,7 +23,7 @@ priv struct Conn {
     sent: u64 = 0
     /// A multishot `POLL` names this descriptor.
     armed: bool = false
-    /// A `SEND` names this descriptor.
+    /// Someone else holds the reply: a `SEND` names this descriptor, or a helper has the request.
     busy: bool = false
     /// `tail` may already hold a whole request.
     ready: bool = false

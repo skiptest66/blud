@@ -1,7 +1,7 @@
 # Blud architecture
 
-Written against Blood v0.0.30 and checked with it. Phases 1 to 3 are in the code and measured (PROGRESS.md). What
-belongs to phase 5 is designed and ran as a prototype, but is not in the code yet. What is still open is marked
+Written against Blood v0.0.30 and checked with it. Phases 1 to 3 are in the code and measured (PROGRESS.md). Phase 5
+is in the code and passes its functional acceptance, but is not measured yet. What is still open is marked
 **UNVERIFIED** and listed at the end.
 Paths without a prefix are in the Blood repository.
 

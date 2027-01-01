@@ -1,0 +1,133 @@
+/// A JSON API over a SQLite file: `POST /items` with `{"name":"..."}` adds an item and
+/// `GET /items/{id}` answers it. A read takes microseconds, so each worker does it itself, on its
+/// own connection. An insert waits for the disk, so the worker passes it to the one helper thread.
+/// Listens on 127.0.0.1:8080.
+namespace items
+
+const ITEM: u32 = 0
+const ADD: u32 = 1
+
+priv const PATH: str = "/tmp/blud/items.db"
+
+@derive(std.Json)
+struct Item {
+    id: u64
+    name: str
+}
+
+@derive(std.Json)
+struct NewItem { name: str }
+
+priv fn no_database() -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: PATH }
+}
+
+/// Opens the file. While another thread is opening it the answer is `Busy`, so it tries for a
+/// second.
+priv fn open_db(writes: bool) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..100 {
+        match move if writes { try bsqlite.Database.open_rw(PATH) } else { try bsqlite.Database.open(PATH) } {
+            .Ok(db) => return .Some(move db)
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(10))
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+priv fn find(mut db: bsqlite.Database, id: u64) -> Option<Item> needs { std.sys.Fs } fails { bsqlite.Error } {
+    // SQLite's ids are `i64`: a larger one is clamped, and matches nothing in practice.
+    let row = std.num.min(id, 9_223_372_036_854_775_807).to_i64()
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(row)]
+    let rows = db.query_params("SELECT name FROM items WHERE id = ?", params)?
+    match rows.cell(0, 0) {
+        .Some(.Text(name)) => .Some(Item { id, name: std.text.from_utf8_slice(name) ?? "" })
+        _ => .None
+    }
+}
+
+priv fn add(mut db: bsqlite.Database, name: str) -> Item needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name)]
+    let _ = db.exec_params("INSERT INTO items(name) VALUES (?)", params)?
+    Item { id: db.last_insert_rowid().to_u64(), name: name.clone() }
+}
+
+priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+{
+    let db = match move open_db(false) {
+        .Some(opened) => opened
+        .None => {
+            w.close()
+            return .Err(no_database())
+        }
+    }
+    let ended = w.run() { req, mut res =>
+        match req.route() {
+            ITEM => match req.param_u64(0) {
+                .Some(id) => match move (try find(mut db, id)) {
+                    .Ok(.Some(item)) => res.json_of(200, item)
+                    .Ok(.None) => res.status(404)
+                    .Err(_) => res.status(500)
+                }
+                .None => res.status(400)
+            }
+            ADD => res.later()
+            _ => res.status(404)
+        }
+    }
+    db.close()
+    ended
+}
+
+/// One helper, because SQLite has one writer at a time. Without it `POST` is answered 503.
+priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let db = match move open_db(true) {
+        .Some(opened) => opened
+        .None => {
+            // `serve_with` returns only when the workers end, so say it here.
+            std.sys.Stdio.eprintln("items: cannot write $PATH")
+            h.close()
+            return .Err(no_database())
+        }
+    }
+    h.run() { req, mut res =>
+        match (try req.json<NewItem>()) {
+            .Ok(item) => match move (try add(mut db, item.name)) {
+                .Ok(added) => res.json_of(201, added)
+                .Err(_) => res.status(500)
+            }
+            .Err(_) => res.status(400)
+        }
+    }
+    db.close()
+    .Ok(())
+}
+
+/// WAL lets the readers go on while the writer writes.
+priv fn create() needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(PATH)?
+    defer db.close()
+    let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        if (try create()) is .Err(_) {
+            std.sys.Stdio.eprintln("items: cannot open $PATH")
+            return 1
+        }
+        let routes = blud.Routes.new()
+        routes.get("/items/{id}", ITEM)
+        routes.post("/items", ADD)
+        try {
+            blud.serve_with(blud.Options { workers: 2, helpers: 1 }, routes, worker, helper)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("items: $path: ${kind.message()}")
+                1
+            }
+        }
+    }
+}

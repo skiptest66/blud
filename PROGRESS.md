@@ -4,7 +4,7 @@ Toolchain pin: Blood **v0.0.30** (source read at tag `v0.0.30`, commit `c28f090`
 the install. It was installed from the official installer on a cloud machine (Ubuntu 24.04, Clang 18.1.3), where a new
 `blood new` project checks, tests and runs. A new machine needs the steps in README.md.
 
-Phases 1 to 3 are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
+Phases 1 to 3 and 5 are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
 
 ## State
 
@@ -14,8 +14,8 @@ Phases 1 to 3 are written: `blood check` passes, `blood lint` has no findings an
 | 1 One worker that serves HTTP | coded and reviewed, findings fixed. Acceptance 1 to 4 pass. Item 5, the benchmark, ran before the fixes |
 | 2 Routes, handlers that do I/O, lasting connections | done and reviewed, findings fixed. Measured before the fixes |
 | 3 JSON and large replies | done, measured and reviewed, findings fixed. Measured before the fixes |
-| 4 Several workers | in progress |
-| 5 Handlers that wait | in progress |
+| 4 Several workers | tools committed (`f143d70`), measurement not recorded yet |
+| 5 Handlers that wait | coded, functional acceptance passes. Not reviewed, not measured |
 | 5b, 6, 7 | outlined in PLAN.md |
 
 ## Done
@@ -27,12 +27,14 @@ Phases 1 to 3 are written: `blood check` passes, `blood lint` has no findings an
 - Phase 1: `src/`, `examples/hello`, `bench/app`, `bench/accept.py`, `workspace.blood`.
 - Phase 2: the entry point without the `App` trait, `src/routes.blood`, `Res.header` and `Res.send`, the idle
   timeout and `bench/table`.
+- Phase 5: `Res.later`, `serve_with` and `Helper` (`src/helper.blood`, `src/answer.blood`), `examples/items`, and
+  `accept.py PORT helpers`.
 
 ## Next
 
-1. Phase 4 (sharded rival, benchmark tools) and phase 5 (`Res.later`) are being coded at the same time.
-2. Measure both, and `/` and `/big` again after the phase 3 review fixes (the rival got faster on `/big`).
-3. Review, then phase 5b.
+1. Measure phase 4 and the three tables of phase 5, and `/` and `/big` again after the phase 3 review fixes (the
+   rival got faster on `/big`).
+2. Review phase 5, then phase 5b.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
@@ -50,6 +52,50 @@ Blood 0.0.30. Items 2 to 6 and 9 of phase 1 were tried in throwaway programs fir
 | 11 | Holds: `/allocs` rose by 0 over 100,000 requests on 8 warm connections |
 | 1, 7, 8 | Not checked (they need the assembly) |
 | 12 | Holds for `GET /` with one worker, weakly at 256 connections. See "Measured numbers" |
+
+## Phase 5 acceptance
+
+Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, uncommitted tree on `f143d70`.
+Build: `blood build bench_app.main --release -o /tmp/blud/app`.
+
+```text
+$ app 38441 1 1 4; accept.py 38441 helpers
+ok  /slow/5, then / on the same connection; beside /slow/200 another gets / in 0.1 ms
+ok  /, /slow/5, a parameter route, /slow/5 and / written at once come back in order
+ok  100 KB replies before a handed request, and a handed request with a 100 KB body
+ok  /slow/5 with Connection: close, HEAD, a byte at a time, and before a shutdown of the sender
+ok  /slow/3000 answered after 3.0 s with an idle timeout of 1 s
+ok  250 clients that leave while parked, half with a reset: the server still answers
+ok  1300 connections ask for /slow/5 at once: 1051 get 200, 249 get 503
+ok  /allocs rose by 0 over 20000 /pass
+exit 0
+```
+
+The other modes, each without and with helpers (`app PORT 1` and `app PORT 1 60 4`, `2` and `2 60 4`, `1 2` and
+`1 2 4`): every line `ok`, exit 0 for all eight. In short: `accept.py PORT` 22 lines, `workers` shows both workers,
+`idle` answers 100 of 100 after each quiet spell and blocking handler and closes quiet connections after 2.5 s,
+`rival` finds the same 1151 bytes of `/json`. The two `/allocs` growth checks over 100,000 requests mostly read 0;
+in some runs one of them read 1, once also without helpers (a single allocation, cause not looked up).
+
+`examples/items` (`blood build items.main --release -o /tmp/blud/items`), by `curl`:
+
+```text
+POST /items {"name":"first"}     201 {"id":1,"name":"first"}
+GET /items/1                     200 {"id":1,"name":"first"}
+GET /items/999999                404
+POST /items {"nam":1}            400
+GET /items/abc                   400
+GET /items/18446744073709551615  404
+200 POSTs at once                200 times 201
+integrity_check of SQLite        ok, 201 rows
+```
+
+With a throwaway copy whose helper opens a file that is not a database: `items: cannot write /tmp/blud/items.db`,
+`POST` 503 twice, `GET /items/1` 200.
+
+Also tried: an idle server with 2 workers and 4 helpers used no CPU tick in 3 s after 80 handed requests; an
+application outside the workspace, with Blud as a Git dependency on a local copy of this tree, builds; the helper
+snippet of README.md builds and answers both routes.
 
 ## Phase 3 acceptance
 
@@ -416,6 +462,19 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 - `bench/accept.py` takes `rival PORT2` for the byte comparison. `POST /?build` of `bench/app` only builds the
   object, so that `accept.py` can subtract its allocations. `pkg/http` needs its own id for `POST /json`.
 - `/json` and `/big` replace `/tags` and `/search` in the route table and have ids 4 and 5.
+- Phase 4: `rival PORT SHARDS` refuses more shards than the task pool has carriers. `NAME+` rows print `-` for CPU per
+  request and the second client gets no `LOAD_BODY`. `load.c` keeps 8192 buckets instead of 65536, since its 256 us
+  range above 4 ms is enough for p99.
+- Phase 5: `answer_all` moved to `src/answer.blood`, because `worker.blood` would have passed 400 lines.
+- `pump` also leaves its read loop on `last`, as a handed request writes nothing.
+- A refused job (503) sets the connection's time, so that the idle sweep does not cut the 503 off.
+- `bench/app` caps `/slow/{ms}` at a minute. Without helpers `/pass` answers 500, because `later` does nothing.
+- `accept.py helpers` checks three cases more than PLAN.md lists: bytes sent while parked, 100 KB replies before a
+  handed request, and a handed request with a 100 KB body.
+- `examples/items` listens on 8080. An id that is no number gets 400, and one over `i64` is clamped before it is
+  converted.
+- `bsqlite` opens a file in a missing directory for writing without an error and fails at the first insert (500, not
+  503), so the 503 case was tried with a file that is not a database.
 
 ## Phase 2 review
 
@@ -449,7 +508,12 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 - `header` does not filter `Content-Type`, `Date` or `Connection`: setting one writes a second line, and
   `Connection: close` set this way does not close. Use `send` for the content type and not these two.
 
+- The helper's handler runs after the worker's: what the first one did before `later`, apart from headers, stays done.
+- A helper that hangs holds its connection for good, and a client that leaves does not cancel the helper's work.
+- Not run: a helper or worker thread that cannot be spawned, and the end of `serve_with` with jobs still queued
+  (workers end only when their ring fails).
+
 ## Open questions
 
-- A handler that blocks stalls its whole worker until phase 5. Does `pg` work inside a worker?
+- Does `pg` work inside a worker or a helper?
 - The items marked UNVERIFIED in ARCHITECTURE.md section 12.

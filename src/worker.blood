@@ -4,9 +4,6 @@ namespace blud
 
 priv const RX_CAP: u64 = 65_536
 priv const RECV_MAX: u64 = 16_384
-priv const MAX_HEAD: u64 = 16_384
-/// Parsing stops once this many reply bytes are queued, and resumes after the send.
-priv const REPLY_LIMIT: u64 = 262_144
 /// A connection drops an empty request buffer that grew larger than this.
 priv const TAIL_KEEP: u64 = 65_536
 
@@ -23,6 +20,9 @@ priv linear struct Loop {
     free: Vec<u32>
     live: u64 = 0
     accepting: bool = false
+    /// Takes the requests of `Res.later` to the helpers.
+    jobs: std.sync.Sink<Job>
+    port: std.sync.Shared<Port>
     /// The sweep of the last tick was put off.
     late: bool = false
 }
@@ -30,17 +30,27 @@ priv linear struct Loop {
 priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
     needs { std.sys.Net, std.sys.Clock }
 {
-    let Worker { listener, options, routes, .. } = move w
-    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
-        .Some(native) => std.sys.Uring.open(native)
+    let Worker { listener, options, routes, jobs, .. } = move w
+    let opened: Option<(std.sys.Uring, std.sync.Shared<Port>)> = match std.sys.Net.native_fd(listener) {
+        .Some(native) => match move std.sys.Uring.open(native) {
+            .Some(ring) => match move port_new(native) {
+                .Some(port) => .Some((move ring, move port))
+                .None => {
+                    std.sys.Uring.close(move ring)
+                    .None
+                }
+            }
+            .None => .None
+        }
         .None => .None
     }
     match move opened {
         .None => {
             std.sys.Net.close_quiet(move listener)
+            jobs.release()
             .Err(std.sys.io_of(std.os.ENOSYS, "io_uring is unavailable"))
         }
-        .Some(ring) => {
+        .Some((ring, port)) => {
             // Accepted sockets inherit TCP_NODELAY from the listener.
             if std.sys.Net.native_fd(listener) is .Some(native) { ring.tune_tcp(native) }
             let lp = Loop {
@@ -48,11 +58,13 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
                 listener: move listener,
                 options,
                 routes,
-                res: res_new(),
+                res: res_new(options.helpers > 0),
                 rx: std.bytes.Bytes.with_capacity(RX_CAP),
                 pool: pool_new(),
                 conns: [],
                 free: [],
+                jobs: move jobs,
+                port: move port,
             }
             let error = run(mut lp, handle)
             shut_down(move lp)
@@ -62,7 +74,7 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
 }
 
 priv fn shut_down(move w: Loop) needs { std.sys.Net } {
-    let Loop { ring, listener, conns, .. } = move w
+    let Loop { ring, listener, conns, jobs, port, .. } = move w
     // Closing the ring first ends every operation that still names a descriptor.
     std.sys.Uring.close(move ring)
     std.sys.Net.close_quiet(move listener)
@@ -70,11 +82,16 @@ priv fn shut_down(move w: Loop) needs { std.sys.Net } {
         let Conn { fd, .. } = move c
         close_fd(move fd)
     }
+    // Helpers that still have a job of this worker find the channel closed.
+    jobs.release()
+    std.sync.Shared.with<Port, ()>(port) { p => p.done.close() }
+    port_release(move port)
 }
 
 /// Turns the ring until `io_uring_enter` fails.
 priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs { std.sys.Net, std.sys.Clock } {
     arm_accept(mut w)
+    arm_wake(mut w.ring, w.port)
     loop {
         // A paused accept and a late sweep wait for the next second, and nothing else may wake the worker.
         if !w.accepting || w.late { let _ = w.ring.push_timeout(500_000_000, user_data(OP_TIMER, 0, 0)) }
@@ -89,18 +106,18 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs 
             let c = w.ring.pop_cqe()
             if !c.ok { break }
             let op = c.user_data >> 56
-            // The timer only ends the wait: `res_tick` does the rest.
-            if op == OP_TIMER { continue }
-            if op == OP_ACCEPT {
-                accepted(mut w, c.res)
+            if op >= OP_ACCEPT {
+                // A timer only ends the wait: `res_tick` does the rest.
+                if op == OP_ACCEPT { accepted(mut w, c.res) }
+                if op == OP_WAKE { finished(mut w) }
                 continue
             }
             let slot = c.user_data & 0xffff_ffff
             let gen = (c.user_data >> 32).to_u32() & GEN_MASK
-            if op == OP_CANCEL || slot >= w.conns.len() || w.conns[slot].gen != gen { continue }
+            if slot >= w.conns.len() || w.conns[slot].gen != gen { continue }
             if op == OP_POLL {
                 polled(mut w, slot, c.res, c.flags, handle)
-            } else if op == OP_SEND {
+            } else {
                 sent(mut w, slot, c.res, handle)
             }
         }
@@ -329,7 +346,7 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
         w.rx.consume(used)
         last = close
         ready = more
-        if !w.res.out.is_empty() { break }
+        if last || !w.res.out.is_empty() { break }
     }
     if had {
         std.mem.swap(mut w.conns[slot].tail, mut w.rx)
@@ -342,7 +359,9 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
     w.conns[slot].ready = ready
     // A request that starts or is answered counts as traffic; more bytes of an unfinished one do not.
     if (heard && !had) || !w.res.out.is_empty() { w.conns[slot].seen = w.res.second }
-    if !w.res.out.is_empty() {
+    if w.res.later {
+        park(mut w, slot)
+    } else if !w.res.out.is_empty() {
         w.conns[slot].last = last
         let fresh = pool_take(mut w.pool)
         let out = std.mem.replace(mut w.res.out, move fresh)
@@ -350,46 +369,4 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
     } else if eof || last {
         start_close(mut w, slot)
     }
-}
-
-/// Answers every whole request in `buf[0..to]`. Returns the bytes used, whether the connection
-/// must close after the replies, and whether the reply limit left requests unparsed.
-priv fn answer_all(routes: Routes, buf: [u8], to: u64, max_body: u64, mut res: Res, handle: (Req, mut Res) -> ()) -> (u64, bool, bool) {
-    let params: [std.bytes.Span; 8] = [std.bytes.Span { off: 0, len: 0 }; 8]
-    let at: u64 = 0
-    while at < to {
-        if res.out.len() >= REPLY_LIMIT { return (at, false, true) }
-        match scan_head(buf, at, to, max_body) {
-            .More => {
-                if to - at < MAX_HEAD { break }
-                res_reject(mut res, 431)
-                return (to, true, false)
-            }
-            .Bad { status } => {
-                res_reject(mut res, status)
-                return (to, true, false)
-            }
-            .Done { head, end } => {
-                if end - at > MAX_HEAD {
-                    res_reject(mut res, 431)
-                    return (to, true, false)
-                }
-                let next = end + head.body_len
-                if next > to { break }
-                res_begin(mut res, head.method == Method.Head, !head.keep_alive)
-                let path = head.target.off.to_u64()
-                let m = find_route(routes, head.method, buf, path, path + head.path_len.to_u64(), mut params)
-                if m.id != NO_ID {
-                    handle(Req { buf, head, body_at: end, route: m.id, params: params[0..m.params] }, mut res)
-                } else {
-                    res_unmatched(mut res, routes, m.leaf)
-                }
-                res_finish(mut res)
-                at = next
-                // The request asked for the close, or `Res.write` broke the queued replies.
-                if res.close { return (at, true, false) }
-            }
-        }
-    }
-    (at, false, false)
 }

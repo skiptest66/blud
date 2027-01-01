@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Acceptance checks of phases 1 to 3 against a running bench app.
+"""Acceptance checks of phases 1 to 5 against a running bench app.
 
     python3 bench/accept.py PORT           against `app PORT 1`
     python3 bench/accept.py PORT workers   against `app PORT 2`: both workers serve
     python3 bench/accept.py PORT idle      against `app PORT 1 2`: quiet connections are closed
+    python3 bench/accept.py PORT helpers   against `app PORT 1 1 4`: handlers that wait
     python3 bench/accept.py PORT rival P2  `/json` has the same bytes as the rival on port P2
 """
 import json
@@ -144,6 +145,108 @@ def body_of(port, target):
         return body
 
 
+def check_helpers():
+    """With `idle_secs` 1 and 4 helpers: requests that are handed over."""
+    slow = b"GET /slow/5 HTTP/1.1\r\n\r\n"
+    with dial() as s, s.makefile("rb") as f:
+        assert ask(s, f, "GET", "/slow/5")[2] == b"ok"
+        assert ask(s, f, "GET", "/")[2] == b"ok"
+    with dial() as a, a.makefile("rb") as fa, dial() as b, b.makefile("rb") as fb:
+        a.sendall(b"GET /slow/200 HTTP/1.1\r\n\r\n")
+        time.sleep(0.01)
+        start = time.monotonic()
+        assert ask(b, fb, "GET", "/")[2] == b"ok"
+        took = time.monotonic() - start
+        assert took < 0.05 and not select.select([a], [], [], 0)[0], took
+        a.sendall(GET)  # arrives while `a` is parked
+        assert OK.fullmatch(reply(fa)[1]) and OK.fullmatch(reply(fa)[1])
+    print(f"ok  /slow/5, then / on the same connection; beside /slow/200 another gets / in {took * 1000:.1f} ms")
+
+    with dial() as s, s.makefile("rb") as f:
+        targets = [b"/", b"/slow/5", b"/users/1/posts/7", b"/slow/5", b"/"]
+        s.sendall(b"".join(b"GET %s HTTP/1.1\r\n\r\n" % target for target in targets))
+        bodies = [reply(f)[1].partition(b"\r\n\r\n")[2] for _ in targets]
+        assert bodies == [b"ok", b"ok", b"7", b"ok", b"ok"], bodies
+    print("ok  /, /slow/5, a parameter route, /slow/5 and / written at once come back in order")
+
+    with dial() as s, s.makefile("rb") as f:
+        big = b"GET /big HTTP/1.1\r\n\r\n"
+        body = b"GET /slow/5 HTTP/1.1\r\nContent-Length: 102400\r\n\r\n" + b"x" * 102400
+        s.sendall(big + big + slow + big + big + big + body + GET)
+        sizes = [len(reply(f)[1].partition(b"\r\n\r\n")[2]) for _ in range(8)]
+        assert sizes == [102400, 102400, 2, 102400, 102400, 102400, 2, 2], sizes
+    print("ok  100 KB replies before a handed request, and a handed request with a 100 KB body")
+
+    with dial() as s, s.makefile("rb") as f:
+        s.sendall(b"GET /slow/5 HTTP/1.1\r\nConnection: close\r\n\r\n")
+        status, whole = reply(f)
+        assert status == 200 and b"Connection: close" in whole and f.read() == b"", whole
+    with dial() as s, s.makefile("rb") as f:
+        s.sendall(b"HEAD /slow/5 HTTP/1.1\r\n\r\n")
+        status, head = reply(f, head_only=True)
+        assert status == 200 and b"Content-Length: 2\r\n" in head, head
+        assert OK.fullmatch((s.sendall(GET), reply(f)[1])[1])
+    with dial() as s, s.makefile("rb") as f:
+        for i in range(len(slow)):
+            s.sendall(slow[i:i + 1])
+        assert OK.fullmatch(reply(f)[1])
+    with dial() as s, s.makefile("rb") as f:
+        s.sendall(slow)
+        s.shutdown(socket.SHUT_WR)
+        assert OK.fullmatch(reply(f)[1]) and f.read() == b""
+    print("ok  /slow/5 with Connection: close, HEAD, a byte at a time, and before a shutdown of the sender")
+
+    with dial() as s, s.makefile("rb") as f, dial() as busy, busy.makefile("rb") as g:
+        start = time.monotonic()
+        s.sendall(b"GET /slow/3000 HTTP/1.1\r\n\r\n")
+        while not select.select([s], [], [], 0.1)[0]:
+            assert time.monotonic() - start < 5
+            assert ask(busy, g, "GET", "/")[2] == b"ok"
+        assert OK.fullmatch(reply(f)[1])
+    print(f"ok  /slow/3000 answered after {time.monotonic() - start:.1f} s with an idle timeout of 1 s")
+
+    for i in range(250):
+        with dial() as s:
+            if i % 2:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+                s.sendall(slow + GET)
+            else:
+                s.sendall(slow)
+    with dial() as s, s.makefile("rb") as f:
+        assert ask(s, f, "GET", "/")[2] == b"ok"
+        assert ask(s, f, "GET", "/slow/5")[2] == b"ok"
+    print("ok  250 clients that leave while parked, half with a reset: the server still answers")
+
+    conns = [dial() for _ in range(1300)]
+    for s in conns:
+        s.sendall(slow)
+    got = {}
+    for s in conns:
+        with s, s.makefile("rb") as f:
+            status = reply(f)[0]
+            got[status] = got.get(status, 0) + 1
+    assert set(got) <= {200, 503} and sum(got.values()) == 1300, got
+    print(f"ok  1300 connections ask for /slow/5 at once: {got.get(200, 0)} get 200, {got.get(503, 0)} get 503")
+
+    conns = [dial() for _ in range(8)]
+    files = [s.makefile("rb") for s in conns]
+
+    def passes(n):
+        for _ in range(n):
+            for s in conns:
+                s.sendall(b"GET /pass HTTP/1.1\r\n\r\n")
+            for f in files:
+                assert reply(f)[0] == 200
+
+    passes(63)
+    allocs(conns[0], files[0])
+    before = allocs(conns[0], files[0])
+    passes(2500)
+    grew = allocs(conns[0], files[0]) - before
+    assert grew == 0, f"/allocs rose by {grew}"
+    print("ok  /allocs rose by 0 over 20000 /pass")
+
+
 if sys.argv[2:3] == ["rival"]:
     ours, theirs = body_of(PORT, "/json"), body_of(int(sys.argv[3]), "/json")
     assert ours == theirs, (ours, theirs)
@@ -151,6 +254,9 @@ if sys.argv[2:3] == ["rival"]:
     sys.exit()
 if sys.argv[2:] == ["workers"]:
     check_workers()
+    sys.exit()
+if sys.argv[2:] == ["helpers"]:
+    check_helpers()
     sys.exit()
 if sys.argv[2:3] == ["idle"]:
     check_idle()

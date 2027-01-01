@@ -13,6 +13,8 @@ pub struct Options {
     /// A connection is closed when it had no traffic for longer than this. One request must arrive
     /// whole within it. 0 or less means no timeout.
     pub idle_secs: i64 = 60
+    /// Threads that answer what handlers pass on with `Res.later`, for all workers together.
+    pub helpers: u64 = 0
 }
 
 /// What one worker thread serves with. The application's worker function gets it.
@@ -21,6 +23,7 @@ pub linear struct Worker {
     priv listener: std.os.Fd
     priv options: Options
     priv routes: Routes
+    priv jobs: std.sync.Sink<Job>
 }
 
 /// This worker's number, from 0.
@@ -35,7 +38,8 @@ pub fn Worker.run(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), st
 
 /// For a worker function that cannot start.
 pub fn Worker.close(move w: Worker) needs { std.sys.Net } {
-    let Worker { listener, .. } = move w
+    let Worker { listener, jobs, .. } = move w
+    jobs.release()
     std.sys.Net.close_quiet(move listener)
 }
 
@@ -59,23 +63,61 @@ priv fn bind_all(options: Options, workers: u64) -> Vec<std.os.Fd> needs { std.s
     listeners
 }
 
-/// Runs `worker` on `options.workers` threads, each with its own listener and ring, and returns
-/// only when every worker has ended.
-pub fn serve(options: Options, routes: Routes, worker: (move Worker) -> Result<(), std.sys.IoError>)
+priv fn no_helper(move h: Helper) -> Result<(), std.sys.IoError> {
+    h.close()
+    .Ok(())
+}
+
+/// Waits for `threads` and keeps the first error, if `failure` has none yet.
+priv fn join_all(move threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>, mut failure: Option<std.sys.IoError>) {
+    threads.drain_with { move t =>
+        match move std.sys.Thread.join(move t) {
+            .Err(e) => if failure is .None { failure = .Some(e) }
+            .Ok(_) => ()
+        }
+    }
+}
+
+/// `serve` with a function for the helper threads: `options.helpers` of them run `helper`, which
+/// answers the requests passed on with `Res.later`. Returns only when every thread has ended.
+pub fn serve_with(
+    options: Options,
+    routes: Routes,
+    worker: (move Worker) -> Result<(), std.sys.IoError>,
+    helper: (move Helper) -> Result<(), std.sys.IoError>,
+)
     needs { std.sys.Net, std.sys.Threads } fails { std.sys.IoError }
 {
     if routes.bad is .Some(pattern) { fail std.sys.IoError { kind: .Invalid, path: pattern.clone() } }
     let workers = std.num.max(options.workers, 1)
     let listeners = bind_all(options, workers)?
+    let jobs = std.sync.Channel.new<Job>(JOBS_MAX)
+    let sink = jobs.sink()
     let threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>> = []
+    let helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>> = []
     let failure: Option<std.sys.IoError> = .None
+    // The channel closes with its last receiver, so a request then gets a 503.
+    jobs.with_receiver() { receiver =>
+        for _ in 0..options.helpers {
+            if failure is .Some(_) { break }
+            let args = Helper { jobs: receiver.share(), routes: routes.clone() }
+            match std.sys.Thread.spawn(move args, helper) {
+                .Ok(t) => helpers.push(move t)
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    arg.close()
+                    failure = .Some(error)
+                }
+            }
+        }
+    }
     for id in 0..workers {
         if failure is .Some(_) { break }
         let listener = match (try listeners.pop()) {
             .Ok(fd) => fd
             .Err(_) => break
         }
-        let args = Worker { id, listener: move listener, options, routes: routes.clone() }
+        let args = Worker { id, listener: move listener, options, routes: routes.clone(), jobs: sink.share() }
         // `worker` itself is the entry: a thread entry captures nothing, callbacks included.
         match std.sys.Thread.spawn(move args, worker) {
             .Ok(t) => threads.push(move t)
@@ -87,11 +129,24 @@ pub fn serve(options: Options, routes: Routes, worker: (move Worker) -> Result<(
         }
     }
     close_listeners(move listeners)
-    threads.drain_with { move t =>
-        match move std.sys.Thread.join(move t) {
-            .Err(e) => if failure is .None { failure = .Some(e) }
-            .Ok(_) => ()
-        }
+    sink.release()
+    // Helpers end when every worker has, or earlier when they cannot start. Then nobody takes what
+    // still waits: it goes back to close its connection.
+    join_all(move helpers, mut failure)
+    jobs.close_drain() { move job =>
+        let Job { slot, req, out, port } = move job
+        job_finish(slot, move req, move out, true, move port)
     }
+    join_all(move threads, mut failure)
     if failure is .Some(e) { fail e }
+}
+
+/// Runs `worker` on `options.workers` threads, each with its own listener and ring, and returns
+/// only when every worker has ended. There are no helpers: `Res.later` does nothing.
+pub fn serve(options: Options, routes: Routes, worker: (move Worker) -> Result<(), std.sys.IoError>)
+    needs { std.sys.Net, std.sys.Threads } fails { std.sys.IoError }
+{
+    let alone = options
+    alone.helpers = 0
+    serve_with(alone, routes, worker, no_helper)?
 }

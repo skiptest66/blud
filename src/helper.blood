@@ -1,0 +1,148 @@
+/// Requests that a handler hands over with `Res.later`, and the threads that answer them.
+namespace blud
+
+/// Requests that may wait for a helper, over all workers. One more gets a 503.
+priv const JOBS_MAX: u64 = 1_024
+
+/// Where a worker gets its finished jobs back. Every job it has out holds a reference.
+priv struct Port {
+    done: std.sync.Channel<Done>
+    wake: std.sys.UringWake
+}
+
+/// One whole request, and the buffer its reply is appended to, behind the replies that go before it.
+priv linear struct Job {
+    slot: u64
+    req: std.bytes.Bytes
+    out: std.bytes.Bytes
+    port: std.sync.Shared<Port>
+}
+
+priv struct Done {
+    slot: u64
+    req: std.bytes.Bytes
+    out: std.bytes.Bytes
+    close: bool
+}
+
+priv fn port_new(listener: std.sys.NativeSocketFd) -> Option<std.sync.Shared<Port>> needs { std.sys.Net } {
+    match move std.sys.UringWake.open(listener) {
+        .Some(wake) => .Some(std.sync.Shared.new<Port>(Port { done: std.sync.Channel.new<Done>(JOBS_MAX), wake: move wake }))
+        .None => .None
+    }
+}
+
+priv fn port_release(move port: std.sync.Shared<Port>) {
+    std.sync.Shared.release_with<Port>(move port) { move p =>
+        let Port { done, wake } = move p
+        std.sync.Channel.release<Done>(move done)
+        std.sys.UringWake.close(move wake)
+    }
+}
+
+/// Gives the reply back to the worker that handed the request over.
+priv fn job_finish(slot: u64, move req: std.bytes.Bytes, move out: std.bytes.Bytes, close: bool, move port: std.sync.Shared<Port>) {
+    let done: Option<Done> = .Some(Done { slot, req: move req, out: move out, close })
+    std.sync.Shared.with<Port, ()>(port) { p =>
+        // Refused only when the worker has ended.
+        if std.mem.take(mut done) is .Some(d) { let _ = p.done.send(move d).is_ok() }
+        p.wake.signal()
+    }
+    port_release(move port)
+}
+
+/// Queues the poll that reports finished jobs. It fires once.
+priv fn arm_wake(mut ring: std.sys.Uring, port: std.sync.Shared<Port>) {
+    std.sync.Shared.with<Port, ()>(port) { p =>
+        if !ring.push_poll_wake(p.wake, user_data(OP_WAKE, 0, 0)) {
+            let _ = ring.submit_and_wait(0)
+            let _ = ring.push_poll_wake(p.wake, user_data(OP_WAKE, 0, 0))
+        }
+    }
+}
+
+/// Hands the request in `res.parked` to the helpers, with the replies that go before its own.
+@cold
+priv fn park(mut w: Loop, slot: u64) needs { std.sys.Net } {
+    w.res.later = false
+    let (a, b) = (pool_take(mut w.pool), pool_take(mut w.pool))
+    let req = std.mem.replace(mut w.res.parked, move a)
+    let out = std.mem.replace(mut w.res.out, move b)
+    match w.jobs.try_send(Job { slot, req: move req, out: move out, port: w.port.share() }) {
+        .Ok(_) => {
+            // As with a `SEND` in flight, nothing is read and the slot is not reused. Never idle.
+            w.conns[slot].busy = true
+            w.conns[slot].seen = std.i64.MAX
+        }
+        .Err(.Full { item }) => refuse(mut w, slot, move item)
+        .Err(.Closed { item }) => refuse(mut w, slot, move item)
+    }
+}
+
+/// Answers 503 and closes when no helper can take the job.
+priv fn refuse(mut w: Loop, slot: u64, move job: Job) needs { std.sys.Net } {
+    let Job { req, out, port, .. } = move job
+    port_release(move port)
+    pool_put(mut w.pool, move req)
+    let fresh = std.mem.replace(mut w.res.out, move out)
+    res_reject(mut w.res, 503)
+    let reply = std.mem.replace(mut w.res.out, move fresh)
+    w.conns[slot].last = true
+    w.conns[slot].seen = w.res.second
+    push_reply(mut w, slot, move reply, 0)
+}
+
+/// Queues the replies of the helpers.
+@cold
+priv fn finished(mut w: Loop) needs { std.sys.Net } {
+    // Drained before the channel is read, so that a later signal is not lost.
+    std.sync.Shared.with<Port, ()>(w.port) { p => p.wake.drain() }
+    loop {
+        let next = std.sync.Shared.with<Port, Option<Done>>(w.port) { p =>
+            match p.done.try_recv() { .Ok(d) => .Some(d), .Err(_) => .None }
+        }
+        let Done { slot, req, out, close } = match move next { .Some(d) => d, .None => break }
+        pool_put(mut w.pool, move req)
+        // The slot was busy all along, so it still holds the same connection.
+        w.conns[slot].busy = false
+        w.conns[slot].seen = w.res.second
+        w.conns[slot].last = close
+        push_reply(mut w, slot, move out, 0)
+    }
+    arm_wake(mut w.ring, w.port)
+}
+
+/// What one helper thread serves with. The application's helper function gets it.
+pub linear struct Helper {
+    priv jobs: std.sync.Receiver<Job>
+    priv routes: Routes
+}
+
+/// Answers requests that were handed over with `Res.later`, on the calling thread. Returns when
+/// every worker has ended.
+pub fn Helper.run(move h: Helper, handle: (Req, mut Res) -> ()) needs { std.sys.Clock } {
+    let Helper { jobs, routes } = move h
+    let res = res_new(false)
+    loop {
+        let job = match (try jobs.recv()) {
+            .Ok(j) => j
+            .Err(_) => break
+        }
+        let Job { slot, req, out, port } = move job
+        let _ = res_tick(mut res, std.sys.Clock.wall())
+        res.out = move out
+        let to = req.len()
+        req.resize(to + 32, 0)
+        // The whole request is scanned and routed again, so no offset crosses the threads.
+        let (_, close, _) = answer_all(routes, req.view_of(), to, std.u64.MAX, mut res, handle)
+        let reply = std.mem.replace(mut res.out, std.bytes.Bytes.new())
+        job_finish(slot, move req, move reply, close, move port)
+    }
+    jobs.release()
+}
+
+/// For a helper function that cannot start.
+pub fn Helper.close(move h: Helper) {
+    let Helper { jobs, .. } = move h
+    jobs.release()
+}

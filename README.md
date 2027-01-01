@@ -3,9 +3,9 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: phase 3. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
-out and large replies run. Phases 2 and 3 are measured against `pkg/http`.** See
-[PROGRESS.md](PROGRESS.md).
+**State: phase 5. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
+out, large replies, several workers and helper threads for handlers that wait run. Phases 2 and 3 are measured against
+`pkg/http`; phases 4 and 5 are not in PROGRESS.md as measured yet.** See [PROGRESS.md](PROGRESS.md).
 
 ## Example
 
@@ -52,7 +52,84 @@ blud.serve(blud.Options {}, routes, worker)?
 A pattern has literal segments, `{name}` for one non-empty segment and, as its last segment, `*name` for the rest
 of the path. Parameters are read by number, from 0. Blud answers 404 and 405 itself. A handler adds headers with
 `res.header(name, value)` before it replies, and `res.send(code, content_type, body)` replies with any status and type.
-A handler that blocks stops its whole worker.
+A handler that blocks stops its whole worker: see the next section.
+
+`Options` has `addr` (127.0.0.1), `port` (8080), `workers` (1), `helpers` (0), `max_conns` per worker (16384),
+`max_body` (1 MiB) and `idle_secs` (60).
+
+## Handlers that wait
+
+A handler that waits for a disk, a database or another server passes the request to a helper thread with
+`res.later()`. Its worker goes on with the other connections; the next request of the same connection waits for the
+reply. Like a worker, a helper has a function of its own, which opens what the thread needs:
+
+```blood
+priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    w.run() { req, mut res =>
+        match req.route() {
+            HOME => res.text("ok")          // answered here
+            SLOW => res.later()             // answered by a helper
+            _ => res.status(404)
+        }
+    }
+}
+
+priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError>
+    needs { std.sys.Clock }
+{
+    h.run() { req, mut res =>
+        std.sys.Clock.sleep(std.time.millis(5))   // blocks this helper only
+        res.text("done")
+    }
+    .Ok(())
+}
+
+// in main:
+blud.serve_with(blud.Options { workers: 2, helpers: 16 }, routes, worker, helper)?
+```
+
+| API | Does |
+|---|---|
+| `blud.serve_with(options, routes, worker, helper)` | `serve`, and `options.helpers` threads that run `helper`, shared by all workers |
+| `res.later()` | Hands the request to a helper. Without helpers (plain `serve`) and inside a helper it does nothing, so a handler that only calls it answers 500 there |
+| `h.run(handle)` | Answers handed requests on this thread; returns when every worker has ended |
+| `h.close()` | For a helper function that cannot start. It should print why: `serve_with` returns the error only when the workers end |
+
+- The helper's handler gets the whole request, with the same route and parameters, and replies as usual. It does not
+  see the worker's locals, and headers added before `later` are dropped.
+- At most 1024 requests wait for a helper. One more is answered 503 and closed, as are all when no helper could start.
+- A connection that waits for a helper is never idle, so a helper needs its own time limits.
+- Handing over has a price, so quick work belongs in the worker.
+
+## A database
+
+`examples/items/main.blood` is a JSON API over a SQLite file with the `bsqlite` package. Each worker opens the file
+and answers `GET /items/{id}` itself; `POST /items` waits for the disk, so one helper with a writing connection
+answers it.
+
+```sh
+blood build items.main --release -o /tmp/blud/items
+/tmp/blud/items    # 127.0.0.1:8080, file /tmp/blud/items.db
+
+curl -i -X POST -d '{"name":"first"}' http://127.0.0.1:8080/items    # 201 {"id":1,"name":"first"} on a new file
+curl -i http://127.0.0.1:8080/items/1                                # 200
+```
+
+## Using Blud from another project
+
+There is no release tag yet, so name a commit of this repository in the application's `package.blood`:
+
+```blood
+deps: [
+    Dep { name: "blud", source: .Git { url: "https://github.com/skiptest66/blud", rev: "FULL_SHA" }, caps: [.Clock, .Net, .Scheduler] }
+    Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }    // only if you use it
+]
+```
+
+Then `blood pkg lock` and `blood build`. Blud alone is fetched, not what the examples need. A private repository also
+needs `gh auth setup-git`.
 
 ## JSON and large replies
 
@@ -89,6 +166,7 @@ allows.
 | [PROGRESS.md](PROGRESS.md) | What is done, what is next, measured numbers |
 | `src/` | The library |
 | `examples/hello/` | A small application |
+| `examples/items/` | A JSON API over SQLite, with a helper thread |
 | `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept.py` checks, `load.c` client, `run.sh` driver, `probe.c` C reference server |
 
 ## Build and run
@@ -103,7 +181,7 @@ blood check
 blood build hello.main --release -o /tmp/blud/hello
 /tmp/blud/hello
 
-# the benchmark app: app PORT WORKERS [IDLE_SECS]
+# the benchmark app: app PORT WORKERS [IDLE_SECS [HELPERS]]
 blood build bench_app.main --release -o /tmp/blud/app
 /tmp/blud/app 8080 1
 
@@ -111,15 +189,22 @@ blood build bench_app.main --release -o /tmp/blud/app
 python3 -I bench/accept.py 8080           # app PORT 1
 python3 -I bench/accept.py 8080 workers   # app PORT 2
 python3 -I bench/accept.py 8080 idle      # app PORT 1 2
+python3 -I bench/accept.py 8080 helpers   # app PORT 1 1 4
 python3 -I bench/accept.py 8080 rival 8081  # app PORT 1 and rival 8081
 
-# the server it is compared with: rival PORT
+# the server it is compared with: rival PORT [SHARDS], 1 shard by default
 bench/rival/stage.sh /tmp/blood /tmp/blud/rival
 /tmp/blud/rival 8081
 
 # 2 rounds of CPU per request for both; LOAD_PATH picks the path, LOAD_BODY is POSTed to it if set
 LOAD_PATH=/users/42/posts/7 bench/run.sh 2 0.7 "3 64 1" "blud=/tmp/blud/app %P 1" "rival=/tmp/blud/rival %P"
 ```
+
+`workers` is best set to the number of cores the server may use. The `cores` column of `bench/run.sh` is the median of
+busy server cores: below the number of server CPUs, the client was the bottleneck. `LOAD_ALSO="16 /path"` runs a
+second client beside the first and prints its row as `NAME+`.
+
+The first `blood check` on a machine fetches `bsqlite`, which `examples/items` needs, from GitHub.
 
 ## Toolchain
 
