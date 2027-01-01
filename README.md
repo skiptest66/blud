@@ -435,6 +435,12 @@ busy server cores: below the number of server CPUs, the client was the bottlenec
 that contender for a path of its own. `LOAD_ALSO="16 /path"` runs a
 second client beside the first and prints its row as `NAME+`.
 
+To compare latency, give every server the same rate: a load may have the requests per second as a fourth number,
+`"2 256 1 200000"`, and the second client takes `LOAD_ALSO="64 / 500"`, or `"64 / 500 close"` for a connection per
+request. It spins, so give it a CPU of its own with `ALSO_CPUS`. `bench/load.c` reads `LOAD_RATE` and `LOAD_CLOSE`.
+Below the table a line per contender says in how many rounds the rate was missed or the client itself sent late:
+those rounds say nothing about latency.
+
 The first `blood check` on a machine fetches `bsqlite`, which `examples/items` needs, from GitHub.
 
 ## Toolchain
