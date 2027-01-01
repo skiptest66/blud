@@ -1,0 +1,7 @@
+/// `rival`: `pkg/http` serving the same reply as `bench/app`. Built only by `stage.sh`, which puts it
+/// in a temporary workspace beside a Blood checkout's packages.
+Package {
+    name: "rival"
+    entry: "rival.main"
+    deps: [Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

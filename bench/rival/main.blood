@@ -1,0 +1,50 @@
+/// The server Blud is measured against: `pkg/http`'s `App` on `serve_on`, one shard, no task pool,
+/// every option at its default. Same shape as `App.Ok` and `serve_http_fd` in the Blood
+/// repository's `bench/io-uring/src/server.blood`.
+///
+/// Run: `rival PORT`, listening on 127.0.0.1.
+namespace rival
+
+priv const ROUTE_OK: u32 = 1
+
+priv layer App.Ok: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_OK)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == ROUTE_OK {
+            http.Response.text(200, "ok")
+        } else {
+            http.unmatched_response(req) ?? http.Response.status(404)
+        }
+    }
+}
+
+priv fn serve(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1024 })?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { App.Ok } {
+        http.serve_on(listener, http.ServeOptions {}) { _ => .Continue }?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let port: u16 = if args.len() == 1 { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
+        if port == 0 {
+            std.sys.Stdio.eprintln("usage: rival PORT")
+            return 2
+        }
+        std.sys.Process.ignore_sigpipe()
+        try {
+            serve(port)?
+            0
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("rival: cannot serve on port $port")
+                1
+            }
+        }
+    }
+}
