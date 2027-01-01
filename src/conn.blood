@@ -16,8 +16,8 @@ priv const GEN_MASK: u32 = 0xff_ffff
 priv struct Conn {
     fd: Option<std.os.Fd> = .None
     gen: u32 = 0
-    /// The second in which the slot was opened, a request of it started or was answered, or a `SEND`
-    /// of it completed.
+    /// The second in which the slot was opened, a request of it started or was answered, the body of
+    /// one grew by `GROWTH`, or a `SEND` of it completed.
     seen: i64 = 0
     /// Received bytes of an unfinished request.
     tail: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -110,8 +110,35 @@ priv fn start_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
     }
 }
 
+/// Queues the multishot poll of `slot`, or closes the connection if the ring takes nothing.
+priv fn arm_poll(mut w: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if w.ring.is_empty() {
+        w.conns[slot].armed = await_bytes(mut w, slot)
+        if !w.conns[slot].armed { start_close(mut w, slot) }
+        return
+    }
+    let ud = user_data(OP_POLL, w.conns[slot].gen, slot)
+    let queued = if w.conns[slot].fd is .Some(fd) {
+        if std.sys.Net.native_fd(fd) is .Some(native) {
+            if w.ring[0].push_poll_mshot(native, ud) {
+                true
+            } else {
+                let _ = w.ring[0].submit_and_wait(0)
+                w.ring[0].push_poll_mshot(native, ud)
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    w.conns[slot].armed = queued
+    if !queued { start_close(mut w, slot) }
+}
+
 priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
     if w.conns[slot].lingering { w.lingering -= 1 }
+    w.buffered -= w.conns[slot].tail.len()
     if w.ring.is_empty() { drop_held(mut w, slot) }
     close_slot(mut w.conns, mut w.free, slot)
     w.live -= 1
@@ -121,16 +148,16 @@ priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
 /// Whether `slot` holds an open connection that has been quiet for too long. While draining, one
 /// without a request may be quiet for a second: its client may be about to send the next one, and
 /// learns from that reply that the connection ends. A lingering one has one to two seconds in all, and
-/// one that a file is being sent to 8 times `idle_secs`.
+/// one with a reply in flight 8 times `idle_secs`.
 priv fn expired(w: Loop, slot: u64) -> bool {
     if w.conns[slot].fd is .None || w.conns[slot].closing { return false }
-    let quiet = w.res.second - w.conns[slot].seen
+    let quiet = w.now - w.conns[slot].seen
     if w.conns[slot].lingering { return quiet > 1 }
     let idle = w.options.idle_secs
-    // While a file is sent, `seen` moves only when a piece has gone through the ring, and on a fast link
-    // `sendfile` moves about 1.2 MB between two pieces. A slow reader takes long for that.
-    let sending = w.conns[slot].busy && w.conns[slot].part.fd != NO_FILE
-    (idle > 0 && quiet > if sending { std.num.min(idle, 1_000_000_000) * 8 } else { idle })
+    // While a reply is sent, `seen` moves only when a `SEND` completes: when a whole reply is out, or,
+    // for a file on a fast link, about every 1.2 MB. A slow reader takes long for either. A slot that
+    // waits for a helper is busy too, and its `seen` is in the future.
+    (idle > 0 && quiet > if w.conns[slot].busy { std.num.min(idle, 1_000_000_000) * 8 } else { idle })
         || (w.res.draining && quiet > 1 && !w.conns[slot].busy && w.conns[slot].tail.is_empty())
 }
 

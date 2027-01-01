@@ -7,7 +7,7 @@ priv const RECV_MAX: u64 = 16_384
 /// The reads one connection gets before the others have their turn: 256 KiB at most.
 priv const READS_MAX: u64 = 16
 /// A connection drops an empty request buffer that grew larger than this.
-priv const TAIL_KEEP: u64 = 65_536
+priv const TAIL_KEEP: u64 = 32_768
 
 priv linear struct Loop {
     /// The ring, or else `epoll`: one of the two has one element, the other none.
@@ -24,6 +24,10 @@ priv linear struct Loop {
     conns: Vec<Conn>
     free: Vec<u32>
     live: u64 = 0
+    /// The second of this turn, on the monotonic clock: idle time and the sweeps go by it.
+    now: i64 = -1
+    /// The bytes of the unfinished requests that the connections keep.
+    buffered: u64 = 0
     accepting: bool = false
     /// Takes the requests of `Res.later` to the helpers.
     helpers: ToHelpers
@@ -119,8 +123,14 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
                 return .Err(std.sys.io_of(-rc, "io_uring_enter"))
             }
         }
-        let before = w.res.second
-        let ticked = res_tick(mut w.res, std.sys.Clock.wall())
+        let before = w.now
+        let now = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+        let ticked = now != before
+        // The wall clock is read once a second, for `Date`.
+        if ticked {
+            w.now = now
+            let _ = res_tick(mut w.res, std.sys.Clock.wall())
+        }
         if ticked && !w.accepting { arm_accept(mut w) }
         loop {
             let c = if w.ring.is_empty() { poll_next(mut w) } else { w.ring[0].pop_cqe() }
@@ -148,7 +158,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
         if ticked {
             // After a silence the requests that end it are still arriving: sweep a second later.
             // Only once, because a handler may block for that long every time.
-            w.late = !w.late && w.res.second - before > 1
+            w.late = !w.late && w.now - before > 1
             if !w.late { sweep(mut w, handle) }
         }
         if w.helpers.due { call_due(mut w.helpers) }
@@ -162,32 +172,6 @@ priv fn slot_of(w: Loop, ud: u64) -> Option<u64> {
     let slot = ud & 0xffff_ffff
     let gen = (ud >> 32).to_u32() & GEN_MASK
     if slot < w.conns.len() && w.conns[slot].gen == gen { .Some(slot) } else { .None }
-}
-
-/// Queues the multishot poll of `slot`, or closes the connection if the ring takes nothing.
-priv fn arm_poll(mut w: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
-    if w.ring.is_empty() {
-        w.conns[slot].armed = await_bytes(mut w, slot)
-        if !w.conns[slot].armed { start_close(mut w, slot) }
-        return
-    }
-    let ud = user_data(OP_POLL, w.conns[slot].gen, slot)
-    let queued = if w.conns[slot].fd is .Some(fd) {
-        if std.sys.Net.native_fd(fd) is .Some(native) {
-            if w.ring[0].push_poll_mshot(native, ud) {
-                true
-            } else {
-                let _ = w.ring[0].submit_and_wait(0)
-                w.ring[0].push_poll_mshot(native, ud)
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    }
-    w.conns[slot].armed = queued
-    if !queued { start_close(mut w, slot) }
 }
 
 priv fn polled(mut w: Loop, slot: u64, result: i32, flags: u32, handle: (Req, mut Res) -> ()) needs { Io } {
@@ -214,7 +198,7 @@ priv fn polled(mut w: Loop, slot: u64, result: i32, flags: u32, handle: (Req, mu
 priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) needs { Io } {
     let buf = if w.ring.is_empty() { take_held(mut w, slot) } else { w.ring[0].take_send_buf() }
     w.conns[slot].busy = false
-    w.conns[slot].seen = w.res.second
+    w.conns[slot].seen = w.now
     if result <= 0 {
         pool_put(mut w.pool, move buf)
         start_close(mut w, slot)
@@ -302,7 +286,12 @@ priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Optio
         return .None
     }
     let had = !w.conns[slot].tail.is_empty()
-    if had { std.mem.swap(mut w.conns[slot].tail, mut w.rx) } else { w.rx.clear() }
+    if had {
+        w.buffered -= w.conns[slot].tail.len()
+        std.mem.swap(mut w.conns[slot].tail, mut w.rx)
+    } else {
+        w.rx.clear()
+    }
     let ready = w.conns[slot].ready
     let reads: u64 = 0
     let eof = false
@@ -363,20 +352,23 @@ priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Optio
 priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof: bool) -> Option<u64>
     needs { Io }
 {
-    // A request that starts or is answered counts as traffic; more bytes of an unfinished one do not.
-    if started || !w.res.out.is_empty() { w.conns[slot].seen = w.res.second }
+    // A request that starts or is answered counts as traffic, and see `hold_tail`.
+    if started || !w.res.out.is_empty() { w.conns[slot].seen = w.now }
     if had {
         std.mem.swap(mut w.conns[slot].tail, mut w.rx)
     } else if !w.rx.is_empty() {
         w.conns[slot].tail.push_bytes(w.rx.view_of())
     }
-    if w.conns[slot].tail.is_empty() && w.conns[slot].tail.cap() > TAIL_KEEP {
+    let over = false
+    if !w.conns[slot].tail.is_empty() {
+        over = !hold_tail(mut w, slot)
+    } else if w.conns[slot].tail.cap() > TAIL_KEEP {
         w.conns[slot].tail = std.bytes.Bytes.new()
     }
     if w.res.later {
         park(mut w, slot)
     } else if !w.res.out.is_empty() {
-        w.conns[slot].last = last
+        w.conns[slot].last = last || over
         // After a refusal, and while draining, the client may not expect the close.
         w.conns[slot].gentle = std.mem.replace(mut w.res.rejected, false) || w.res.draining
         let fresh = pool_take(mut w.pool)

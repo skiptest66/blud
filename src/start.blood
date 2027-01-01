@@ -1,0 +1,57 @@
+/// What `serve` looks at before it starts: whether the port is free and how many descriptors the
+/// process may open.
+namespace blud
+
+/// With `SO_REUSEPORT` a second server would bind beside a running one and take some of its
+/// connections without a word. So the port is first bound without it, which fails while anyone listens
+/// there, and closed again. Two servers that start at the same instant can still both get through.
+/// A server that was just killed holds its port some hundred milliseconds longer on the ring, so a
+/// taken port is tried for a second.
+priv fn port_free(addr: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let options = std.sys.ListenOptions { backlog: 1 }
+    for _ in 0..40 {
+        match (try std.sys.Net.listen(addr, options)) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return
+            }
+            .Err(e) => {
+                let taken = match e.kind { .Other { code } => code == std.os.EADDRINUSE, _ => false }
+                if !taken { fail e }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    let fd = std.sys.Net.listen(addr, options)?
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The soft limit of open files, from the text of `/proc/self/limits`.
+priv fn open_files(text: [u8]) -> Option<u64> {
+    let name: [u8] = "Max open files"
+    let p = std.bytes.find(text, 0, text.len(), name)
+    if p == text.len() { return .None }
+    p += name.len()
+    while p < text.len() && text[p] == ' ' { p += 1 }
+    let n: u64 = 0
+    let digits = false
+    while p < text.len() && std.num.digit_value(text[p]) < 10 {
+        n = n.saturating_mul(10).saturating_add(std.num.digit_value(text[p]).to_u64())
+        digits = true
+        p += 1
+    }
+    if digits { .Some(n) } else { .None }
+}
+
+/// Says on stderr when the process may not open as many descriptors as `max_conns` asks for. Where
+/// `/proc` is missing nothing is said.
+priv fn warn_descriptors(options: Options, workers: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into("/proc/self/limits", mut text)).is_err() { return }
+    let .Some(limit) = open_files(text.view_of()) else { return }
+    // The connections, then each worker's listener and ring, and what the process has anyway.
+    let need = workers.saturating_mul(options.max_conns).saturating_add(workers.saturating_mul(4).saturating_add(8))
+    if limit >= need { return }
+    let line = "blud: `ulimit -n` is $limit, and max_conns needs $need: past it new connections wait"
+    std.sys.Stdio.eprintln(line)
+}

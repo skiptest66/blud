@@ -1,4 +1,5 @@
 """`stop`: what a server does on SIGTERM and SIGINT. Starts the app itself, once per case."""
+import os
 import select
 import signal
 import socket
@@ -14,14 +15,14 @@ class Server:
     last = PORT
     started = []
 
-    def __init__(self, app, workers=1, helpers=0, port=None, idle=60, directory=(), descriptors=None):
+    def __init__(self, app, workers=1, helpers=0, port=None, idle=60, directory=(), descriptors=None, env={}):
         if port is None:
             Server.last += 1
             port = Server.last
         self.port = port
         limit = ["prlimit", f"--nofile={descriptors}"] if descriptors else []
         command = [*limit, *app.split(), str(port), str(workers), str(idle), str(helpers), *directory]
-        self.process = subprocess.Popen(command, stderr=subprocess.PIPE)
+        self.process = subprocess.Popen(command, stderr=subprocess.PIPE, env={**os.environ, **env})
         Server.started.append(self.process)
 
     def ready(self):

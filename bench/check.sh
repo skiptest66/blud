@@ -55,7 +55,7 @@ mode() {
     return $status
 }
 
-step "bench/accept: plain, workers, idle, helpers, stop, files, on the ring and on epoll"
+step "bench/accept: plain, workers, idle, helpers, stop, files, limits, on the ring and on epoll"
 names=()
 pids=()
 # start NAME COMMAND...: runs one mode in the background.
@@ -76,6 +76,7 @@ for run in ring epoll; do
     start stop timeout -s INT 120 python3 -I bench/accept $((base + 20)) stop "$app"
     # So does `files`, with a directory that it writes and removes.
     start files timeout -s INT 120 python3 -I bench/accept $((base + 40)) files "$app"
+    start limits timeout -s INT 120 python3 -I bench/accept $((base + 60)) limits "$app"
 done
 
 failed=()

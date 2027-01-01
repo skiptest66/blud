@@ -1,9 +1,6 @@
 /// Requests that a handler hands over with `Res.later`, and the threads that answer them.
 namespace blud
 
-/// Requests that may wait for a helper, over all workers. One more gets a 503.
-priv const JOBS_MAX: u64 = 1_024
-
 /// Where a worker gets its finished jobs back. Every job it has out holds a reference.
 priv struct Port {
     done: std.sync.Channel<Done>
@@ -35,6 +32,8 @@ priv linear struct Job {
     req: std.bytes.Bytes
     out: std.bytes.Bytes
     port: std.sync.Shared<Port>
+    /// The second it was queued in, on the monotonic clock.
+    queued: i64
 }
 
 priv struct Done {
@@ -46,8 +45,9 @@ priv struct Done {
     close: bool
 }
 
-priv fn port_new(move wake: Wake) -> std.sync.Shared<Port> {
-    let done = std.sync.Channel.new<Done>(JOBS_MAX)
+/// `cap` is the most jobs that can be out at once, so that no helper waits to give one back.
+priv fn port_new(move wake: Wake, cap: u64) -> std.sync.Shared<Port> {
+    let done = std.sync.Channel.new<Done>(cap)
     std.sync.Shared.new<Port>(Port { done: move done, wake: move wake, stop: std.sync.Atomic.new<u32>(RUN) })
 }
 
@@ -136,7 +136,8 @@ priv fn park(mut w: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
     let (a, b) = (pool_take(mut w.pool), pool_take(mut w.pool))
     let req = std.mem.replace(mut w.res.parked, move a)
     let out = std.mem.replace(mut w.res.out, move b)
-    match w.helpers.jobs.try_send(Job { slot, req: move req, out: move out, port: w.port.share() }) {
+    let job = Job { slot, req: move req, out: move out, port: w.port.share(), queued: w.now }
+    match w.helpers.jobs.try_send(move job) {
         .Ok(_) => {
             // As with a `SEND` in flight, nothing is read and the slot is not reused. Never idle.
             w.conns[slot].busy = true
@@ -158,7 +159,7 @@ priv fn refuse(mut w: Loop, slot: u64, move job: Job) needs { std.sys.Net, std.s
     let reply = std.mem.replace(mut w.res.out, move fresh)
     w.conns[slot].last = true
     w.conns[slot].gentle = std.mem.replace(mut w.res.rejected, false)
-    w.conns[slot].seen = w.res.second
+    w.conns[slot].seen = w.now
     push_reply(mut w, slot, move reply, 0)
 }
 
@@ -180,7 +181,7 @@ priv fn finished(mut w: Loop) needs { std.sys.Net, std.sys.Poll } {
         pool_put(mut w.pool, move req)
         // The slot was busy all along, so it still holds the same connection.
         w.conns[slot].busy = false
-        w.conns[slot].seen = w.res.second
+        w.conns[slot].seen = w.now
         w.conns[slot].last = close
         // `sent` goes on with the file.
         w.conns[slot].part = part
@@ -193,12 +194,19 @@ pub linear struct Helper {
     priv from: FromWorkers
     priv routes: Routes
     priv files: Vec<File>
+    priv queue_secs: u64
+}
+
+/// For a request that waited longer than `queue_secs`. Its client has likely left, and working off
+/// such requests would keep the queue full for those behind.
+priv fn overdue(req: Req, mut res: Res) {
+    res.status(503)
 }
 
 /// Answers requests that were handed over with `Res.later`, on the calling thread. Returns when
 /// every worker has ended.
 pub fn Helper.run(move h: Helper, handle: (Req, mut Res) -> ()) needs { std.sys.Clock } {
-    let Helper { from, routes, files } = move h
+    let Helper { from, routes, files, queue_secs } = move h
     let res = res_new(false)
     res.files = move files
     let open = true
@@ -216,13 +224,19 @@ pub fn Helper.run(move h: Helper, handle: (Req, mut Res) -> ()) needs { std.sys.
             }
             // This handler may block, so another helper has to look after what is left.
             if from.jobs.len() > 0 { call_helper(from.next) }
-            let Job { slot, req, out, port } = move job
+            let Job { slot, req, out, port, queued } = move job
+            let waited = (std.sys.Clock.now() / 1_000_000_000).to_i64() - queued
+            let late = queue_secs != 0 && waited.to_u64() > queue_secs
             let _ = res_tick(mut res, std.sys.Clock.wall())
             res.out = move out
             let to = req.len()
             req.resize(to + 32, 0)
             // The whole request is scanned and routed again, so no offset crosses the threads.
-            let (_, close, _) = answer_all(routes, req.view_of(), to, std.u64.MAX, mut res, handle)
+            let (_, close, _) = if late {
+                answer_all(routes, req.view_of(), to, std.u64.MAX, mut res, overdue)
+            } else {
+                answer_all(routes, req.view_of(), to, std.u64.MAX, mut res, handle)
+            }
             let reply = std.mem.replace(mut res.out, std.bytes.Bytes.new())
             let part = std.mem.replace(mut res.part, Part {})
             job_finish(slot, move req, move reply, part, close, move port)

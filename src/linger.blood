@@ -55,7 +55,8 @@ priv fn start_linger(mut w: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll }
     }
     w.conns[slot].lingering = true
     w.lingering += 1
-    w.conns[slot].seen = w.res.second
+    w.conns[slot].seen = w.now
+    w.buffered -= w.conns[slot].tail.len()
     w.conns[slot].tail = std.bytes.Bytes.new()
     discard(mut w, slot)
 }

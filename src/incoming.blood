@@ -8,6 +8,8 @@ namespace blud
 priv const CHUNKED: u64 = 4_611_686_018_427_387_904
 /// The longest line of chunk framing: a chunk size with its extensions, or one trailer.
 priv const CHUNK_LINE_MAX: u64 = 4_096
+/// A body that has grown by this much since it last counted as traffic counts again.
+priv const GROWTH: u64 = 65_536
 
 /// What comes next in an unfinished body. `None` means that `await_body` has not seen the head yet.
 @derive(Copy, Eq)
@@ -26,6 +28,8 @@ priv struct Body {
     room: u64 = 0
     /// The bytes behind the hex digits of the size lines so far. A request may have `MAX_HEAD` of them.
     extra: u64 = 0
+    /// How long the unfinished request was when it last counted as traffic.
+    mark: u64 = 0
 }
 
 /// Looks once at the whole head of the unfinished request `buf[0..to]`, and asks for the body if the
@@ -61,6 +65,31 @@ priv fn more_body(mut w: Loop, slot: u64) -> u16 {
         w.rx.clear()
     }
     status
+}
+
+/// Counts what `slot` keeps of an unfinished request. A body that keeps growing counts as traffic, so
+/// a steady upload is not cut and a drip of a few bytes is. False if it is over `max_buffered`: then
+/// the request is answered 503 and dropped.
+priv fn hold_tail(mut w: Loop, slot: u64) -> bool {
+    let len = w.conns[slot].tail.len()
+    w.buffered += len
+    // Nothing waits for a body: a head is not whole, or whole requests wait for their turn.
+    if w.conns[slot].body.step == .None { return true }
+    if w.options.max_buffered != 0 && w.buffered > w.options.max_buffered {
+        w.buffered -= len
+        w.conns[slot].tail = std.bytes.Bytes.new()
+        w.conns[slot].body = Body {}
+        w.conns[slot].seen = w.now
+        // A `100 Continue` may be waiting here.
+        w.res.out.clear()
+        res_reject(mut w.res, 503)
+        return false
+    }
+    if len >= w.conns[slot].body.mark + GROWTH {
+        w.conns[slot].body.mark = len
+        w.conns[slot].seen = w.now
+    }
+    true
 }
 
 /// Turns the line `Transfer-Encoding: chunked` of the decoded request `buf[0..to]` into a

@@ -12,7 +12,9 @@
 /// With `DIR`, `/file/*name` answers the file of that directory, `/file-later/*name` the same from a
 /// helper, which it needs, and `/copy/{kb}` that many KB from a buffer in memory.
 ///
-/// Run: `app PORT WORKERS [IDLE_SECS [HELPERS [DIR]]]`, listening on 127.0.0.1.
+/// Run: `app PORT WORKERS [IDLE_SECS [HELPERS [DIR]]]`, listening on 127.0.0.1. For `bench/accept`,
+/// `BENCH_MAX_BODY`, `BENCH_QUEUE_MAX`, `BENCH_QUEUE_SECS` and `BENCH_MAX_BUFFERED` set those options, and
+/// `BENCH_END` names what gives up shortly after the start: `worker` (the second one) or `helpers`.
 namespace bench_app
 
 const ROOT: u32 = 0
@@ -90,7 +92,29 @@ priv fn nap(req: blud.Req, mut res: blud.Res) needs { std.sys.Clock } {
     res.text("ok")
 }
 
-priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError> needs { std.sys.Clock } {
+priv fn env_u64(name: str, otherwise: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(text) => std.num.parse_u64(text) ?? otherwise
+        .None => otherwise
+    }
+}
+
+/// Whether `BENCH_END` names `what`. If so, waits until the server is up. A thread may not read the
+/// environment through `std.sys.Env`, so this reads what Linux keeps of it.
+priv fn gives_up(what: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let env = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into("/proc/self/environ", mut env)).is_err() { return false }
+    let entry: [u8] = "BENCH_END=$what"
+    let named = std.bytes.find(env.view_of(), 0, env.len(), entry) < env.len()
+    if named { std.sys.Clock.sleep(std.time.millis(300)) }
+    named
+}
+
+priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError> needs { std.sys.Clock, std.sys.Fs } {
+    if gives_up("helpers") {
+        h.close()
+        return .Err(std.sys.io_of(std.os.EIO, "helper"))
+    }
     h.run() { req, mut res =>
         match req.route() {
             SLOW_LATER => nap(req, mut res)
@@ -103,9 +127,13 @@ priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError> needs { std.s
 }
 
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { blud.Io, std.sys.Stdio }
+    needs { blud.Io }
 {
     let id = w.id()
+    if id == 1 && gives_up("worker") {
+        w.close()
+        return .Err(std.sys.io_of(std.os.EIO, "worker"))
+    }
     let out = std.bytes.Bytes.with_capacity(256)
     let kept = std.bytes.Bytes.new()
     kept.resize(COPY_MAX * 1024, 'x')
@@ -191,7 +219,13 @@ pub fn main() -> u8 {
             routes.get("/copy/{kb}", COPY)
         }
         try {
-            let options = blud.Options { port, workers, idle_secs: idle, helpers }
+            let options = blud.Options {
+                port, workers, idle_secs: idle, helpers,
+                max_body: env_u64("BENCH_MAX_BODY", 1_048_576),
+                queue_max: env_u64("BENCH_QUEUE_MAX", 1_024),
+                queue_secs: env_u64("BENCH_QUEUE_SECS", 10),
+                max_buffered: env_u64("BENCH_MAX_BUFFERED", 268_435_456),
+            }
             blud.serve_with(options, routes, worker, helper)?
             0
         } catch {

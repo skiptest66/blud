@@ -50,7 +50,7 @@ priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net, std.sys.Poll } {
                     std.sys.Net.close_quiet(move fd)
                 } else {
                     let slot = open_slot(mut w.conns, mut w.free, move fd)
-                    w.conns[slot].seen = w.res.second
+                    w.conns[slot].seen = w.now
                     w.live += 1
                     arm_poll(mut w, slot)
                 }
