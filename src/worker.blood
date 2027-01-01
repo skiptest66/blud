@@ -1,4 +1,4 @@
-/// The event loop: one multishot `POLL` per connection, `recv` until `WouldBlock`, one `SEND` per
+/// The event loop: one multishot `POLL` per connection, `recv` until the socket is empty, one send per
 /// connection at a time. Where io_uring is blocked, `poll.blood` plays the ring.
 namespace blud
 
@@ -13,6 +13,10 @@ priv const WAITS_MAX: u64 = 16
 /// The completions of one turn on the ring, the rest stays in the CQ. Without a bound a full SQ submits inside
 /// the turn, what that brings joins it, and above some 500 busy connections the turn does not end.
 priv const TURN_MAX: u64 = 1024
+/// After a turn of at most this many completions a reply is sent at once and not through the ring.
+priv const QUIET: u64 = 2
+/// `POLLRDHUP`, `POLLHUP` and `POLLERR`.
+priv const POLL_END: i32 = 0x2018
 /// A connection drops an empty request buffer that grew larger than this.
 priv const TAIL_KEEP: u64 = 32_768
 
@@ -155,7 +159,8 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             handled += 1
             let op = c.user_data >> 56
             if op >= OP_ACCEPT {
-                // A timer only ends the wait: `res_tick` does the rest.
+                // A timer only ends the wait, and is no sign of work.
+                if op == OP_TIMER { handled -= 1 }
                 if op == OP_ACCEPT { accepted(mut w, c.res) }
                 if op == OP_WAKE {
                     w.waking = false
@@ -200,6 +205,7 @@ priv fn polled(mut w: Loop, slot: u64, result: i32, flags: u32, handle: (Req, mu
         if !more { finish_close(mut w, slot) }
         return
     }
+    if result > 0 && (result & POLL_END) != 0 { w.conns[slot].hup = true }
     // While a send is in flight nothing is read. Its completion reads and re-arms.
     if w.conns[slot].busy { return }
     if result < 0 {
