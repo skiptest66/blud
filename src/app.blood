@@ -121,11 +121,15 @@ priv fn attend(
     threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
     helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
     jobs: std.sync.Channel<Job>,
+    failed: bool,
 ) needs { std.sys.Signals } {
     let until: Option<u64> = .None
+    let idle: u64 = 5_000_000
     while !all_ended(threads) {
-        // No worker can wake this thread, so it looks: once a second, and often while they stop.
-        let slice: u64 = if until is .None { 1_000_000_000 } else { 5_000_000 }
+        // No worker can wake this thread, so it looks: often at the start, after a failed start and
+        // while they stop, else once a second.
+        let slice: u64 = if until is .None && !failed { idle } else { 5_000_000 }
+        idle = std.num.min(idle * 2, 1_000_000_000)
         let got = std.sys.Signals.wait(signals, .Some(slice)) ?? .None
         let second = got is .Some(_) && until is .Some(_)
         let over = match until { .Some(t) => std.perf.now_ns() >= t, .None => false }
@@ -242,7 +246,7 @@ pub fn serve_with(
     sink.release()
     // A server that could not start whole does not start at all.
     if failure is .Some(_) { tell(ports, HALT) }
-    attend(signals, options.stop_secs, ports, threads, helpers, jobs)
+    attend(signals, options.stop_secs, ports, threads, helpers, jobs, failure is .Some(_))
     // From here a further signal ends the process.
     match (try std.sys.Signals.close(move signals)) {
         .Err(e) => if failure is .None { failure = .Some(e) }

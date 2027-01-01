@@ -2,11 +2,13 @@ namespace blud
 
 priv const OP_POLL: u64 = 1
 priv const OP_SEND: u64 = 2
-/// From here on: the operations whose completion is not about one connection's poll or send.
-priv const OP_ACCEPT: u64 = 3
-priv const OP_CANCEL: u64 = 4
-priv const OP_TIMER: u64 = 5
-priv const OP_WAKE: u64 = 6
+/// A slot that `resume_later` left is due.
+priv const OP_RESUME: u64 = 3
+/// From here on: the operations whose completion is not about one connection.
+priv const OP_ACCEPT: u64 = 4
+priv const OP_CANCEL: u64 = 5
+priv const OP_TIMER: u64 = 6
+priv const OP_WAKE: u64 = 7
 
 /// The bits of `gen` that travel in `user_data`.
 priv const GEN_MASK: u32 = 0xff_ffff
@@ -31,6 +33,12 @@ priv struct Conn {
     last: bool = false
     closing: bool = false
     body: Body = Body {}
+    /// A timer is queued that brings the slot back to `pump`.
+    resume: bool = false
+    /// The server chose to close after the reply in flight, so the client may be sending still.
+    gentle: bool = false
+    /// The sending side is shut and what arrives is dropped.
+    lingering: bool = false
 }
 
 /// `op << 56 | gen << 32 | slot`, below `std.sys.URING_USER_DATA_MAX`.
@@ -70,5 +78,8 @@ priv fn close_slot(mut conns: Vec<Conn>, mut free: Vec<u32>, slot: u64) needs { 
     conns[slot].last = false
     conns[slot].closing = false
     conns[slot].body = Body {}
+    conns[slot].resume = false
+    conns[slot].gentle = false
+    conns[slot].lingering = false
     free.push(slot.to_u32())
 }

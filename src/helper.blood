@@ -94,6 +94,7 @@ priv fn refuse(mut w: Loop, slot: u64, move job: Job) needs { std.sys.Net } {
     res_reject(mut w.res, 503)
     let reply = std.mem.replace(mut w.res.out, move fresh)
     w.conns[slot].last = true
+    w.conns[slot].gentle = std.mem.replace(mut w.res.rejected, false)
     w.conns[slot].seen = w.res.second
     push_reply(mut w, slot, move reply, 0)
 }

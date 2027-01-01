@@ -34,6 +34,8 @@ pub struct Res {
     priv parked: std.bytes.Bytes
     /// The worker is draining: every reply announces the close.
     priv draining: bool = false
+    /// A request was refused, until the worker has taken note.
+    priv rejected: bool = false
 }
 
 priv fn content_type(kind: Kind) -> str {
@@ -138,6 +140,7 @@ priv fn res_finish(mut r: Res) {
 /// Answers a request that never reaches the application, and announces the close.
 @cold
 priv fn res_reject(mut r: Res, code: u16) {
+    r.rejected = true
     res_begin(mut r, false, true)
     r.status(code)
 }

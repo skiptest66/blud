@@ -16,7 +16,7 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 | 3 JSON and large replies | done, measured and reviewed, findings fixed. Measured before the fixes |
 | 4 Several workers | done, measured and reviewed |
 | 5 Handlers that wait | done, measured and reviewed. The review fixes below are not in the measurements |
-| 5b What applications still lack | coded and measured, acceptance passes. Review is running |
+| 5b What applications still lack | done, measured and reviewed. The review fixes are not in the benchmark |
 | 5c First tagged release, with tests | in progress |
 | 6, 7 | outlined in PLAN.md |
 
@@ -34,8 +34,7 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 
 ## Next
 
-1. Review phase 5b and fix.
-2. Phase 5c of PLAN.md: a first tagged release, with tests. The user chose the MIT licence (LICENSE).
+1. Phase 5c of PLAN.md: a first tagged release, with tests. The user chose the MIT licence (LICENSE).
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
@@ -96,6 +95,51 @@ still exits 1. Also tried:
 
 `answer_all` alone, 16 pipelined `GET /`, best of 40 rounds, three interleaved runs, ns per request: 23.5 to 23.6
 before 5b, 23.5 to 23.7 after item 2, 24.0 to 24.1 after item 3, 24.0 to 24.5 at the end. Under the 1 ns of PLAN.md.
+
+## Phase 5b review
+
+Fixed, on an uncommitted tree on `d29599a`, same machine. `before` is `/tmp/blud/app_p5b`.
+
+- Chunk extensions had no limit per request (4 KiB per byte of body). What stands behind the hex digits of the size
+  lines now shares a budget of 16 KiB per request, then 431 (`incoming.blood`).
+- A connection that never ran dry held its worker. After 16 reads (256 KiB at most) `pump` leaves it, and a zero-delay
+  ring timer brings it back, because its multishot poll reports only new events (`linger.blood`). On the fast path
+  this is one compare per read and one per poll event.
+- `Transfer-Encoding-X` before the real header made a valid chunked request a 400 (`set_length`).
+- A stop reset pipelining clients and cut their last reply, and so did any refusal of a request still being sent. After
+  a refusal and while draining the server now shuts its sending side, drops what arrives, and closes at the end or
+  after one to two seconds (`start_linger`). A close the client asked for stays immediate.
+- A start that failed took a second: `attend` now starts with 5 ms and doubles up to 1 s.
+
+Latency of `GET /` on one worker (server on core 0, clients on 1 to 3) beside three clients that send costly chunked
+bodies without pause, three runs of 6 s, ms. `ext`: 4 KiB of extension per body byte. `zeros`: 20 bytes of framing
+per body byte, which the extension budget does not stop (`none`: one run). The reviewer saw 733 ms; these clients did not reach
+that.
+
+| Load | Before: median, p99, max | After: median, p99, max |
+|---|---|---|
+| none | 0.19, 2.16, 4.34 | 0.18, 0.40, 0.62 |
+| `ext` | 2.15 to 3.12, 11 to 34, 49 to 76 | 0.55 to 0.58, 0.9 to 1.3, 3.6 to 10.5 |
+| `zeros` | 43 to 73, 74 to 115, 74 to 115 | 3.1 to 6.0, 5.5 to 6.7, 5.9 to 8.2 |
+
+The new checks, run against `before`: 30 clients with 4 `GET /big` in flight lost the last reply in 2 and 4 of 90
+cases (now 0 of 90, and no reset); a refused 2 MB request gave `Connection reset by peer`.
+
+```text
+$ accept PORT (app PORT 1)                  29 lines ok, exit 0, 8.3 s; new or changed:
+ok  35 malformed or refused chunked requests close the connection
+ok  16384 bytes of chunk extensions pass; a Transfer-Encoding-X before or after the real one does not matter; 1 MB bodies come back
+ok  20 refused requests of 2 MB, sent whole, get their reply and a clean end
+ok  a client that keeps sending after a refusal is cut off after 1.2 s
+$ accept PORT workers / idle / helpers      1, 6 and 10 lines ok, exit 0
+$ accept PORT rival P2                      ok, exit 0
+$ accept PORT stop /tmp/blud/app            12 lines ok, exit 0, 26 s; new:
+ok  3 stops under 30 clients with 4 `GET /big` in flight: 17239 replies, every last one whole and no reset
+```
+
+Also: 20 clients that stay silent after a 501 are released within 3.5 s on an idle server, which then uses no CPU. A
+failed start (`ulimit -n 7`, 2 workers) exits in 9 ms, before 1006 ms. `answer_all` alone: 24.1 ns before, 24.3 after
+(minimum of 12 runs each). `blood check`, `blood lint` and `blood test` pass.
 
 ## Phase 5 acceptance
 
@@ -406,9 +450,9 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - With more than one worker the listeners use `SO_REUSEPORT`, so a second server on the same port starts and
   shares the connections instead of failing.
 - A worker that cannot open its ring says nothing while the others live: `serve` reports it when all have ended.
-- A refused request is closed at once. With request bytes still unread the kernel sends a reset, and the client can
-  lose the error reply, also on loopback: a Python client that was sending 2 MB got `ConnectionResetError` in five of
-  five tries, for the 431 and for the 413.
+- A close that the client asked for is immediate: if it sends more after that request, the reset can cut the reply.
+- After a refusal, and during a stop, a client can make its worker read and drop what it sends for up to two seconds.
+  A client that does not close delays a stop by that. One that is still sending after that can lose the reply.
 - Each `recv` scans an unfinished head again from its first byte (at most 16 KiB). Measured by the reviewer before
   5b: 6.2 us per 1-byte packet with a small head, 30.9 us with a 16 KB head of 4-byte lines. A body no longer
   causes this.

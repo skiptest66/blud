@@ -67,14 +67,14 @@ pub fn Req.param_u64(r: Req, i: u64) -> Option<u64> {
 }
 
 /// Path parameter `i` of the matched pattern, from 0, percent-decoded. None past the last one, and
-/// for a bad escape or bytes that are not UTF-8. A decoded `*name` may hold `/` and `..`.
+/// for a bad escape or bytes that are not UTF-8. A decoded value may hold NUL (`%00`), `/` and `..`.
 pub fn Req.param_str(r: Req, i: u64) -> Option<str> {
     if i < r.params.len() { decoded(r.param(i), false) } else { .None }
 }
 
 /// The value of the first query field called `name`, percent-decoded and with `+` as a space. Empty
 /// for a field without `=`. None if there is no such field, and for a bad escape or bytes that are
-/// not UTF-8.
+/// not UTF-8. A decoded value may hold NUL (`%00`), `/` and `..`.
 pub fn Req.query_param(r: Req, name: str) -> Option<str> {
     let query = r.query()
     let at: u64 = 0

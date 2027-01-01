@@ -1,0 +1,63 @@
+/// Connections that `pump` leaves for a later turn, and the close after which nothing gets lost.
+namespace blud
+
+/// Leaves what else `slot` has sent for a later turn, so that the other connections get theirs. Its
+/// multishot poll reports only new events, so a timer that is due at once brings it back. False if
+/// the ring takes nothing: then the caller goes on.
+@cold
+priv fn resume_later(mut w: Loop, slot: u64) -> bool {
+    if w.conns[slot].resume { return true }
+    let ud = user_data(OP_RESUME, w.conns[slot].gen, slot)
+    if !w.ring.push_timeout(0, ud) {
+        let _ = w.ring.submit_and_wait(0)
+        if !w.ring.push_timeout(0, ud) { return false }
+    }
+    w.conns[slot].resume = true
+    true
+}
+
+/// The turn that `resume_later` asked for. A busy slot is read when its reply is out.
+priv fn resumed(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
+    w.conns[slot].resume = false
+    if !w.conns[slot].busy && !w.conns[slot].closing { pump(mut w, slot, handle) }
+}
+
+/// Shuts the sending side after the last reply and drops what the client still sends: closing with
+/// unread bytes resets the connection, which can cut that reply. `sweep` closes the slot after one to
+/// two seconds, whatever the client does.
+@cold
+priv fn start_linger(mut w: Loop, slot: u64) needs { std.sys.Net } {
+    let shut = if w.conns[slot].fd is .Some(fd) {
+        match (try std.sys.Net.shutdown_write(fd)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    } else {
+        false
+    }
+    if !shut {
+        start_close(mut w, slot)
+        return
+    }
+    if !w.conns[slot].armed {
+        arm_poll(mut w, slot)
+        if !w.conns[slot].armed { return }
+    }
+    w.conns[slot].lingering = true
+    w.lingering += 1
+    w.conns[slot].seen = w.res.second
+    w.conns[slot].tail = std.bytes.Bytes.new()
+    discard(mut w, slot)
+}
+
+/// Reads and drops what a lingering slot has, and closes it at the end of the connection.
+@cold
+priv fn discard(mut w: Loop, slot: u64) needs { std.sys.Net } {
+    for _ in 0..READS_MAX {
+        w.rx.clear()
+        let got = read_some(w.conns, slot, mut w.rx)
+        if got < 0 { start_close(mut w, slot) }
+        if got <= 0 { return }
+    }
+    if !resume_later(mut w, slot) { start_close(mut w, slot) }
+}

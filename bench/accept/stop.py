@@ -150,6 +150,50 @@ def check_load(app, workers, depth):
           f"ends after `Connection: close`, exit 0 after {took:.2f} s")
 
 
+def pipeline(port, counts):
+    """Keeps 4 `GET /big` in flight until a reply announces the close. Then the end must be clean."""
+    big = b"GET /big HTTP/1.1\r\n\r\n"
+    answered = 0
+    told = False
+    try:
+        with socket.create_connection(("127.0.0.1", port), 5) as s, s.makefile("rb") as f:
+            s.sendall(big * 4)
+            while not told:
+                got = reply(f)[1]
+                assert len(got) > 102400, len(got)
+                answered += 1
+                told = b"Connection: close" in got[:200]
+                if not told:
+                    try:
+                        s.sendall(big)
+                    except OSError:
+                        pass  # the replies that were sent must still arrive
+            assert f.read() == b"", "bytes after the last reply"
+        end = "clean"
+    except (AssertionError, OSError) as error:
+        end = f"{'reset after' if told else 'cut before'} the last reply: {type(error).__name__}"
+    counts.append((answered, end))
+
+
+def check_pipeline(app):
+    """The close must not cut the last reply of a client that is still sending."""
+    counts = []
+    for _ in range(3):
+        server = Server(app).ready()
+        clients = [threading.Thread(target=pipeline, args=(server.port, counts)) for _ in range(30)]
+        for t in clients:
+            t.start()
+        time.sleep(0.5)
+        server.end(server.signal())
+        for t in clients:
+            t.join()
+    bad = [end for _, end in counts if end != "clean"]
+    kinds = {kind: bad.count(kind) for kind in set(bad)}
+    assert len(counts) == 90 and not bad, f"{len(bad)} of {len(counts)} clients: {kinds}"
+    print(f"ok  3 stops under 30 clients with 4 `GET /big` in flight: {sum(n for n, _ in counts)} replies, "
+          f"every last one whole and no reset")
+
+
 def check_rebind(app):
     old = Server(app, helpers=1).ready()
     s = dial(old.port)
@@ -216,6 +260,7 @@ def run(app):
         check_drain(app, 2, signal.SIGINT)
         for workers, depth in [(1, 1), (2, 1), (1, 8), (2, 8)]:
             check_load(app, workers, depth)
+        check_pipeline(app)
         check_rebind(app)
         check_forced(app)
     finally:

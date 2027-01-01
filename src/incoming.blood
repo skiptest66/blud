@@ -24,6 +24,8 @@ priv struct Body {
     left: u64 = 0
     /// How many body bytes `max_body` still allows.
     room: u64 = 0
+    /// The bytes behind the hex digits of the size lines so far. A request may have `MAX_HEAD` of them.
+    extra: u64 = 0
 }
 
 /// Looks once at the whole head of the unfinished request `buf[0..to]`, and asks for the body if the
@@ -69,7 +71,7 @@ priv fn set_length(mut buf: std.bytes.Bytes, to: u64, body_to: u64) {
     let line = head.headers.off.to_u64()
     while line < end {
         let e = line_end(buf.view_of(), line)
-        if e - line > 17 && std.bytes.eq_ignore_ascii_case(buf.view_of(), line, line + 17, "transfer-encoding") {
+        if e - line > 17 && buf.byte(line + 17) == ':' && std.bytes.eq_ignore_ascii_case(buf.view_of(), line, line + 17, "transfer-encoding") {
             buf.copy_from_str(line, "Content-Length:", 0, 15)
             let n = body_to - end
             for i in 1..=e - line - 15 {
@@ -97,6 +99,13 @@ priv fn chunk_size(buf: [u8], from: u64, e: u64) -> Result<u64, u16> {
     let (a, b) = trim_ows(buf, p, e)
     if a < b && buf[a] != ';' { return .Err(400) }
     .Ok(n)
+}
+
+/// The bytes of the size line `buf[from..e]` behind its hex digits: blanks and extensions.
+priv fn behind_size(buf: [u8], from: u64, e: u64) -> u64 {
+    let p = from
+    while p < e && std.num.digit_value(buf[p]) < 16 { p += 1 }
+    e - p
 }
 
 /// Looks at what has arrived in `buf[0..to]`, which 32 zero bytes follow. Returns 0 when more bytes are
@@ -133,6 +142,9 @@ priv fn decode_chunks(mut buf: std.bytes.Bytes, to: u64, mut c: Body) -> (u16, u
         if c.step == .Size {
             let n = match chunk_size(buf.view_of(), p, e) { .Ok(size) => size, .Err(refused) => break refused }
             if n > c.room { break 413 }
+            // They carry nothing: without a budget a request could bring 4 KB of them for each byte.
+            c.extra += behind_size(buf.view_of(), p, e)
+            if c.extra > MAX_HEAD { break 431 }
             c.room -= n
             c.step = if n == 0 { .Trailer } else { .Data }
             c.left = if n == 0 { MAX_HEAD } else { n }

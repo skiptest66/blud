@@ -181,3 +181,6 @@ def run():
     bodies.check_expect([b"/echo"])
     bodies.check_chunks([b"/echo"])
     bodies.check_refused_chunks()
+    bodies.check_chunk_edges()
+    bodies.check_refused_large()
+    bodies.check_close_is_bounded()

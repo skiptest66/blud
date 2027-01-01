@@ -4,6 +4,8 @@ namespace blud
 
 priv const RX_CAP: u64 = 65_536
 priv const RECV_MAX: u64 = 16_384
+/// The reads one connection gets before the others have their turn: 256 KiB at most.
+priv const READS_MAX: u64 = 16
 /// A connection drops an empty request buffer that grew larger than this.
 priv const TAIL_KEEP: u64 = 65_536
 
@@ -30,6 +32,8 @@ priv linear struct Loop {
     late: bool = false
     /// End at once, whatever is open.
     halt: bool = false
+    /// Slots that are `lingering`.
+    lingering: u64 = 0
 }
 
 priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
@@ -91,7 +95,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
     loop {
         if !w.waking { w.waking = arm_wake(mut w.ring, w.port) }
         // These wait for a later turn, and nothing else may wake the worker.
-        if !w.accepting || !w.waking || w.late { let _ = w.ring.push_timeout(500_000_000, user_data(OP_TIMER, 0, 0)) }
+        if !w.accepting || !w.waking || w.late || w.lingering > 0 { let _ = w.ring.push_timeout(500_000_000, user_data(OP_TIMER, 0, 0)) }
         let rc = w.ring.submit_and_wait(1)
         if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
             return .Err(std.sys.io_of(-rc, "io_uring_enter"))
@@ -117,8 +121,10 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             if slot >= w.conns.len() || w.conns[slot].gen != gen { continue }
             if op == OP_POLL {
                 polled(mut w, slot, c.res, c.flags, handle)
-            } else {
+            } else if op == OP_SEND {
                 sent(mut w, slot, c.res, handle)
+            } else {
+                resumed(mut w, slot, handle)
             }
         }
         w.ring.commit_cq()
@@ -177,6 +183,7 @@ priv fn start_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
 }
 
 priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
+    if w.conns[slot].lingering { w.lingering -= 1 }
     close_slot(mut w.conns, mut w.free, slot)
     w.live -= 1
     if !w.accepting { arm_accept(mut w) }
@@ -184,10 +191,11 @@ priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
 
 /// Whether `slot` holds an open connection that has been quiet for too long. While draining, one
 /// without a request may be quiet for a second: its client may be about to send the next one, and
-/// learns from that reply that the connection ends.
+/// learns from that reply that the connection ends. A lingering one has one to two seconds in all.
 priv fn expired(w: Loop, slot: u64) -> bool {
     if w.conns[slot].fd is .None || w.conns[slot].closing { return false }
     let quiet = w.res.second - w.conns[slot].seen
+    if w.conns[slot].lingering { return quiet > 1 }
     (w.options.idle_secs > 0 && quiet > w.options.idle_secs)
         || (w.res.draining && quiet > 1 && !w.conns[slot].busy && w.conns[slot].tail.is_empty())
 }
@@ -195,7 +203,7 @@ priv fn expired(w: Loop, slot: u64) -> bool {
 /// Closes the connections that have been quiet for too long. One with a `SEND` in flight is shut
 /// down, and the failed `SEND` closes it.
 priv fn sweep(mut w: Loop, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
-    if w.options.idle_secs <= 0 && !w.res.draining { return }
+    if w.options.idle_secs <= 0 && !w.res.draining && w.lingering == 0 { return }
     for slot in 0..w.conns.len() {
         if !expired(w, slot) { continue }
         if !w.conns[slot].busy {
@@ -226,7 +234,8 @@ priv fn polled(mut w: Loop, slot: u64, result: i32, flags: u32, handle: (Req, mu
         arm_poll(mut w, slot)
         if !w.conns[slot].armed { return }
     }
-    pump(mut w, slot, handle)
+    // A timer brings it back, and then it reads this too.
+    if !w.conns[slot].resume { pump(mut w, slot, handle) }
 }
 
 priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
@@ -247,7 +256,7 @@ priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) 
     w.conns[slot].sent = 0
     pool_put(mut w.pool, move buf)
     if w.conns[slot].last {
-        start_close(mut w, slot)
+        if w.conns[slot].gentle { start_linger(mut w, slot) } else { start_close(mut w, slot) }
         return
     }
     if !w.conns[slot].armed {
@@ -295,22 +304,24 @@ priv fn read_some(conns: Vec<Conn>, slot: u64, mut rx: std.bytes.Bytes) -> i32 n
 
 /// Reads and answers what `slot` has, then queues one send. Never called while busy or closing.
 priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
+    if w.conns[slot].lingering { return discard(mut w, slot) }
     let had = !w.conns[slot].tail.is_empty()
     if had { std.mem.swap(mut w.conns[slot].tail, mut w.rx) } else { w.rx.clear() }
     let ready = w.conns[slot].ready
-    let heard = false
+    let reads: u64 = 0
     let eof = false
     let last = false
     let waits = had && w.conns[slot].body.step != .None
     loop {
         if !ready {
+            if reads >= READS_MAX && resume_later(mut w, slot) { break }
             // A multishot poll reports a new event, not remaining data, so read until none is left.
             let got = read_some(w.conns, slot, mut w.rx)
             if got <= 0 {
                 eof = got < 0
                 break
             }
-            heard = true
+            reads += 1
         }
         if waits {
             let status = more_body(mut w, slot)
@@ -347,14 +358,14 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
         break
     }
     w.conns[slot].ready = ready
-    // A request that starts or is answered counts as traffic; more bytes of an unfinished one do not.
-    if (heard && !had) || !w.res.out.is_empty() { w.conns[slot].seen = w.res.second }
-    settle(mut w, slot, had, last, eof)
+    settle(mut w, slot, had, reads > 0 && !had, last, eof)
 }
 
 /// Ends a `pump`: keeps the unfinished bytes of `rx` with the slot and sends what was answered.
-/// `had` says that `rx` was the slot's own buffer.
-priv fn settle(mut w: Loop, slot: u64, had: bool, last: bool, eof: bool) needs { std.sys.Net } {
+/// `had` says that `rx` was the slot's own buffer, `started` that a request began to arrive.
+priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof: bool) needs { std.sys.Net } {
+    // A request that starts or is answered counts as traffic; more bytes of an unfinished one do not.
+    if started || !w.res.out.is_empty() { w.conns[slot].seen = w.res.second }
     if had {
         std.mem.swap(mut w.conns[slot].tail, mut w.rx)
     } else if !w.rx.is_empty() {
@@ -367,6 +378,8 @@ priv fn settle(mut w: Loop, slot: u64, had: bool, last: bool, eof: bool) needs {
         park(mut w, slot)
     } else if !w.res.out.is_empty() {
         w.conns[slot].last = last
+        // After a refusal, and while draining, the client may not expect the close.
+        w.conns[slot].gentle = std.mem.replace(mut w.res.rejected, false) || w.res.draining
         let fresh = pool_take(mut w.pool)
         let out = std.mem.replace(mut w.res.out, move fresh)
         push_reply(mut w, slot, move out, 0)

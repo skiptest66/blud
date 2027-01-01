@@ -135,6 +135,9 @@ BAD_CHUNKS = [
     (b"0\r\nA: b\n\r\n", 400), (b"5;" + b"a" * 5000 + b"\r\n", 400),
     (b"fffffffffffffff\r\nhello\r\n0\r\n\r\n", 413), (b"100001\r\n", 413),
     (b"0\r\n" + (b"A: " + b"b" * 4000 + b"\r\n") * 5 + b"\r\n", 431),
+    # one byte more behind the size digits than a request may have, as extensions and as blanks
+    ((b"1;" + b"a" * 4094 + b"\r\nx\r\n") * 4 + b"1;abcd\r\nx\r\n0\r\n\r\n", 431),
+    ((b"1" + b" " * 4095 + b"\r\nx\r\n") * 4 + b"1     \r\nx\r\n0\r\n\r\n", 431),
 ]
 BAD_HEADS = [
     (CHUNKED + b"\r\nContent-Length: 5", 400), (b"Content-Length: 5\r\n" + CHUNKED, 400),
@@ -167,3 +170,57 @@ def check_refused_chunks():
         refused(post + head + b"\r\n\r\n" + HELLO, status)
     refused(b"POST /echo HTTP/1.0\r\n" + CHUNKED + b"\r\n\r\n" + HELLO, 400)
     print(f"ok  {len(BAD_CHUNKS) + len(BAD_HEADS) + 1} malformed or refused chunked requests close the connection")
+
+
+def echoed(head, body, want):
+    with dial() as s, s.makefile("rb") as f:
+        s.sendall(b"POST /echo HTTP/1.1\r\n" + head + b"\r\n\r\n" + body)
+        status, whole = reply(f)
+        assert status == 200 and whole.partition(b"\r\n\r\n")[2] == want, (head, status, whole[:200])
+
+
+def check_chunk_edges():
+    # 16384 bytes behind the size digits, which is all a request may have
+    body = (b"1;" + b"a" * 4094 + b"\r\nx\r\n") * 4 + b"1;abc\r\nx\r\n0\r\n\r\n"
+    echoed(CHUNKED, body, b"xxxxx")
+    for head in [b"Transfer-Encoding-X: a\r\n" + CHUNKED, CHUNKED + b"\r\nTransfer-Encoding-X: a"]:
+        echoed(head, HELLO, b"hello")
+    # more than one turn reads from a connection, with nothing coming after it to wake the server
+    large = bytes(1_000_000)
+    echoed(b"Content-Length: 1000000", large, large)
+    echoed(CHUNKED, b"f4240\r\n" + large + b"\r\n0\r\n\r\n", large)
+    print("ok  16384 bytes of chunk extensions pass; a Transfer-Encoding-X before or after the real one does not matter; 1 MB bodies come back")
+
+
+def check_refused_large():
+    """A refusal reaches a client that is still sending."""
+    body = b"x" * 2_000_000
+    chunked = b"%x\r\n" % len(body) + body + b"\r\n0\r\n\r\n"
+    cases = [
+        (b"POST /echo HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(body) + body, 413),
+        (b"POST /echo HTTP/1.1\r\n" + CHUNKED + b"\r\n\r\n" + chunked, 413),
+        (b"GET / HTTP/1.1\r\nX-Big: " + body + b"\r\n\r\n", 431),
+        (b"BAD / HTTP/1.1\r\n\r\n" + body, 501),
+    ]
+    for request, status in cases * 5:
+        with dial() as s, s.makefile("rb") as f:
+            s.sendall(request)
+            got, whole = reply(f)
+            assert got == status and b"Connection: close" in whole and f.read() == b"", (status, got, whole[:200])
+    print(f"ok  {len(cases) * 5} refused requests of 2 MB, sent whole, get their reply and a clean end")
+
+
+def check_close_is_bounded():
+    """A client that goes on sending after a refusal does not keep its connection."""
+    with dial() as s:
+        s.sendall(b"BAD / HTTP/1.1\r\n\r\n")
+        start = time.monotonic()
+        try:
+            while time.monotonic() - start < 5:
+                s.sendall(b"x" * 1000)
+                time.sleep(0.05)
+        except OSError:
+            pass
+        took = time.monotonic() - start
+    assert 0.5 < took < 4, f"closed after {took:.1f} s"
+    print(f"ok  a client that keeps sending after a refusal is cut off after {took:.1f} s")

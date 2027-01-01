@@ -65,8 +65,8 @@ A handler that blocks stops its whole worker: see the next section.
 | `req.method()`, `req.header(name)`, `req.body()` | The method, the first header of that name, the whole body |
 | `req.path()`, `req.query()`, `req.param(i)` | Bytes of the target as they were sent, not decoded |
 | `req.param_u64(i)` | Path parameter `i` as a number |
-| `req.param_str(i)` | Path parameter `i`, percent-decoded. A decoded `*name` may hold `/` and `..` |
-| `req.query_param(name)` | The first query field of that name, percent-decoded and with `+` as a space |
+| `req.param_str(i)` | Path parameter `i`, percent-decoded. It may hold NUL (`%00`), `/` and `..` |
+| `req.query_param(name)` | The first query field of that name, percent-decoded and with `+` as a space. It may hold NUL, `/` and `..` |
 | `req.cookie(name)` | The first cookie of that name, as it was sent |
 
 `param_str` and `query_param` give an `Option<str>`, `cookie` an `Option<[u8]>`. `.None` means that there is no such
@@ -74,8 +74,8 @@ value, or, for the decoded ones, that it has a bad escape or is not UTF-8: the h
 cookie with `res.header("Set-Cookie", ..)`, once per cookie.
 
 A body may come with a `Content-Length` or `chunked`; the handler sees no difference, and `max_body` limits the decoded
-body. A chunked request arrives with a `Content-Length` header instead of `Transfer-Encoding`. Any other transfer coding
-is answered 501. A client that sends `Expect: 100-continue` is told to go on before Blud waits for the body.
+body. Chunk extensions and blanks behind the chunk sizes may total 16 KiB per request, more is answered 431. A chunked
+request arrives with a `Content-Length` header instead of `Transfer-Encoding`. Any other transfer coding is answered 501. A client that sends `Expect: 100-continue` is told to go on before Blud waits for the body.
 
 ## Stopping
 
@@ -86,6 +86,10 @@ is answered 501. A client that sends `Expect: 100-continue` is told to go on bef
   that stays quiet for over a second is closed.
 - After `stop_secs`, or at a second signal, the workers end at once and cut off what is left.
 - A handler that blocks is only stopped when it returns. A third signal kills the process.
+
+After a refusal (400, 413, 431 and the like), and after the replies of a stop, Blud shuts its sending side first and
+drops what the client still sends, so that closing does not cut the reply. The connection is closed when the client
+closes, or after one to two seconds, so a client that keeps its side open delays a stop by that.
 
 Threads that the application started before `serve` do not block the two signals, and the default action then ends the
 process at once.
