@@ -18,9 +18,12 @@ concurrency:
 env:
   RUN: 2
   # NAME=COMMIT of the builds to compare, next to the commit that runs, which is `blud`.
-  BUILDS: base=b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca
-  # As the third argument of bench/run.sh. All together have some 9 minutes.
-  LOADS: 1 16 1;1 64 1;1 256 1;1 64 16
+  BUILDS: >-
+    prev=729319407f2e5df17e40a791c575c24647d2e2bab785cd56d4084ca2c5f90d91
+    one=4aa0a626ed4d659e77be7dcaa8ab53da9c774c2dc2ec1ac74cef10cf72c0290c
+  # ROUNDS * loads * (builds + 4) * 1.3 s should stay under 10 minutes.
+  ROUNDS: 10
+  LOADS: 1 1 1;1 64 1 20000;1 64 1 5000 close;1 16 1;1 64 1;1 256 1;1 64 16
 
 jobs:
   bench:
@@ -75,6 +78,6 @@ jobs:
         run: |
           contenders=()
           for b in $BUILDS; do contenders+=("${b%%=*}=/tmp/blud/app_${b%%=*} %P 1"); done
-          SERVER_CPUS=0 CLIENT_CPUS=1 bench/run.sh 14 0.7 "$LOADS" "${contenders[@]}" \
+          SERVER_CPUS=0 CLIENT_CPUS=1 bench/run.sh "$ROUNDS" 0.7 "$LOADS" "${contenders[@]}" \
             "blud=/tmp/blud/app %P 1" "blud-again=/tmp/blud/app %P 1" \
             "rival=/tmp/blud/rival %P" "noring=/tmp/blud/noring /tmp/blud/app %P 1"
