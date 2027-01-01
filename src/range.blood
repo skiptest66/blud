@@ -1,0 +1,81 @@
+/// `Range` requests for `Res.file`: one range of the file itself, answered 206 or 416.
+namespace blud
+
+/// What a `Range` asks of a file.
+@derive(Copy)
+priv enum Range {
+    /// All of it: there is no usable range.
+    Whole,
+    /// The bytes `from..end`.
+    Bytes { from: u64, end: u64 },
+    /// A range that starts past the end.
+    Outside,
+}
+
+/// A position of a range: digits only, at least one. A number beyond `u64` counts as the largest.
+priv fn range_number(text: [u8]) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - 48).to_u64()
+        n = if n > (std.u64.MAX - d) / 10 { std.u64.MAX } else { n * 10 + d }
+    }
+    .Some(n)
+}
+
+/// What `Range: given` asks of `len` bytes: `bytes=a-b`, `bytes=a-` or `bytes=-n`. Anything else,
+/// several ranges included, asks for the whole.
+priv fn parse_range(given: [u8], len: u64) -> Range {
+    if given.len() < 6 || !std.bytes.eq_ignore_ascii_case(given, 0, 6, "bytes=") { return .Whole }
+    let dash = std.bytes.find_byte(given, 6, given.len(), '-')
+    if dash == given.len() { return .Whole }
+    let first = given[6..dash]
+    let last = given[dash + 1..given.len()]
+    if first.is_empty() {
+        let .Some(n) = range_number(last) else { return .Whole }
+        if n == 0 { return .Outside }
+        // An empty file has no last bytes to name in `Content-Range`.
+        return if len == 0 { .Whole } else { .Bytes { from: len - std.num.min(n, len), end: len } }
+    }
+    let .Some(from) = range_number(first) else { return .Whole }
+    let to = if last.is_empty() {
+        std.u64.MAX
+    } else {
+        let .Some(b) = range_number(last) else { return .Whole }
+        b
+    }
+    if to < from { return .Whole }
+    if from >= len { return .Outside }
+    .Bytes { from, end: std.num.min(to, len - 1) + 1 }
+}
+
+/// The range that `req` asks of the file with this tag and length. `If-Range` with another tag, or a
+/// date, asks for the whole.
+priv fn asked_range(req: Req, etag: str, len: u64) -> Range {
+    let .Some(given) = req.header("range") else { return .Whole }
+    if req.header("if-range") is .Some(tag) && !std.bytes.eq(tag, etag) { return .Whole }
+    parse_range(given, len)
+}
+
+/// The head of the 206 for `from..end` of a file of `len` bytes whose header lines are `lines`, which
+/// begin with `Content-Type` and `Content-Length`.
+@cold
+priv fn write_partial(mut r: Res, lines: [u8], from: u64, end: u64, len: u64) {
+    let typed = !r.content_type.is_empty()
+    push_status(mut r, 206, "")
+    let second = std.bytes.find_byte(lines, 0, lines.len(), '\n') + 1
+    if !typed { r.out.push_bytes(lines[0..second]) }
+    r.out.push_str("Content-Length: ")
+    r.out.push_u64(end - from)
+    r.out.push_str("\r\nContent-Range: bytes ")
+    r.out.push_u64(from)
+    r.out.push_byte('-')
+    r.out.push_u64(end - 1)
+    r.out.push_byte('/')
+    r.out.push_u64(len)
+    r.out.push_str("\r\n")
+    r.out.push_bytes(lines[std.bytes.find_byte(lines, second, lines.len(), '\n') + 1..lines.len()])
+    end_headers(mut r)
+}

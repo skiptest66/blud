@@ -17,14 +17,14 @@ priv fn verdict(data: [u8], stale: [u8], max_body: u64) -> u16 {
 /// Whole requests heads, one of each method and shape.
 priv fn good_heads() -> Vec<str> {
     [
-        "GET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
         "GET /a/b?q=1&r=%20 HTTP/1.1\r\nHost: x\r\nX-P: 1\r\n\r\n",
         "HEAD /h HTTP/1.0\r\nHost: x\r\n\r\n",
-        "POST /p HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n",
-        "PUT /a-path-that-is-much-longer-than-one-vector-of-32-bytes-xxxxxxxxxxxx?and=a+query HTTP/1.1\r\n\r\n",
-        "DELETE /d HTTP/1.1\r\ncontent-LENGTH:  12 \r\n\r\n",
-        "PATCH /d HTTP/1.1\r\nTransfer-Encoding:\tChunked \r\nContentious: yes\r\n\r\n",
-        "OPTIONS /o HTTP/1.1\r\nTransfer-Encoding-Hint: gzip\r\nConnection: close\r\n\r\n",
+        "POST /p HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n",
+        "PUT /a-path-that-is-much-longer-than-one-vector-of-32-bytes-xxxxxxxxxxxx?and=a+query HTTP/1.1\r\nHost: x\r\n\r\n",
+        "DELETE /d HTTP/1.1\r\nHost: x\r\ncontent-LENGTH:  12 \r\n\r\n",
+        "PATCH /d HTTP/1.1\r\nHost: x\r\nTransfer-Encoding:\tChunked \r\nContentious: yes\r\n\r\n",
+        "OPTIONS /o HTTP/1.1\r\nHost: x\r\nTransfer-Encoding-Hint: gzip\r\nConnection: close\r\n\r\n",
     ]
 }
 
@@ -72,7 +72,7 @@ test "keep-alive is the default of HTTP/1.1, unless a Connection header names cl
         ("Connection: keep-alive, Close", false), ("Connection: close ,x", false), ("Connection: closed", true),
         ("Connection: close\r\nConnection: keep-alive", false), ("Connection-Id: close", true),
     ] {
-        let wire = "GET / HTTP/1.1\r\n$line\r\n\r\n"
+        let wire = "GET / HTTP/1.1\r\nHost: x\r\n$line\r\n\r\n"
         let buf = padded(wire)
         let .Done { head, .. } = scan_head(buf.view_of(), 0, wire.len(), LIMIT) else { assert false; return }
         std.test.assert_eq(line, head.keep_alive, keep)
@@ -118,13 +118,13 @@ priv fn bad_heads() -> Vec<(str, u16)> {
     ]
     let all: Vec<(str, u16)> = [
         ("GET / HTTP/1.1\nHost: x\n\n", 400), ("GET / HTTP/1.1\r\rX: y\r\n\r\n", 400), ("GET / HTTP/1.1 \r\n\r\n", 400),
-        ("GET  / HTTP/1.1\r\n\r\n", 400), ("GET x HTTP/1.1\r\n\r\n", 400), ("GET /a\tb HTTP/1.1\r\n\r\n", 400),
-        ("GET /a\x00 HTTP/1.1\r\n\r\n", 400), ("GET / HTTP/1.2\r\n\r\n", 505), ("GET / HTTP/2.0\r\n\r\n", 505),
-        ("GET / http/1.1\r\n\r\n", 505), ("get / HTTP/1.1\r\n\r\n", 501), ("TRACE / HTTP/1.1\r\n\r\n", 501),
-        ("GETS / HTTP/1.1\r\n\r\n", 501), ("\r\nGET / HTTP/1.1\r\n\r\n", 501),
+        ("GET  / HTTP/1.1\r\nHost: x\r\n\r\n", 400), ("GET x HTTP/1.1\r\nHost: x\r\n\r\n", 400), ("GET /a\tb HTTP/1.1\r\nHost: x\r\n\r\n", 400),
+        ("GET /a\x00 HTTP/1.1\r\nHost: x\r\n\r\n", 400), ("GET / HTTP/1.2\r\n\r\n", 505), ("GET / HTTP/2.0\r\n\r\n", 505),
+        ("GET / http/1.1\r\n\r\n", 505), ("get / HTTP/1.1\r\nHost: x\r\n\r\n", 501), ("TRACE / HTTP/1.1\r\nHost: x\r\n\r\n", 501),
+        ("GETS / HTTP/1.1\r\nHost: x\r\n\r\n", 501), ("\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", 501),
         ("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 400),
     ]
-    for (line, status) in fields { all.push(("POST / HTTP/1.1\r\n$line\r\n\r\n", status)) }
+    for (line, status) in fields { all.push(("POST / HTTP/1.1\r\nHost: x\r\n$line\r\n\r\n", status)) }
     all
 }
 
@@ -146,13 +146,13 @@ test "max_body bounds the length, and a length that marks a chunked body is neve
         ("4611686018427387904", any, 413), ("9999999999999999999", any, 413),
     ]
     for (length, max_body, status) in cases {
-        let head = "POST / HTTP/1.1\r\nContent-Length: $length\r\n\r\n"
+        let head = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: $length\r\n\r\n"
         std.test.assert_eq(length, verdict(head, "", max_body), status)
     }
 }
 
 test "a head may take 16 KiB, whole or unfinished" {
-    let start = "GET / HTTP/1.1\r\nX-P: "
+    let start = "GET / HTTP/1.1\r\nHost: x\r\nX-P: "
     let fill = std.text.repeat("a", 16_384 - start.len() - 4)
     assert serve_cut("$start$fill\r\n\r\n", []).starts_with("HTTP/1.1 200 ")
     assert refused_with(serve_cut("${start}a$fill\r\n\r\n", []), 431)
@@ -162,11 +162,11 @@ test "a head may take 16 KiB, whole or unfinished" {
 
 test "pipelined requests split at any byte are answered as in one piece" {
     let wire = std.text.join([
-        "GET /a?b HTTP/1.1\r\nX-P: one\r\n\r\n",
-        "POST /p HTTP/1.1\r\nContent-Length: 11\r\n\r\nhello world",
-        "HEAD /h HTTP/1.1\r\n\r\n",
-        "DELETE /a-path-longer-than-one-vector-of-32-bytes-to-cross-it HTTP/1.1\r\n\r\n",
-        "GET /last HTTP/1.1\r\nConnection: close\r\n\r\nGET /never HTTP/1.1\r\n\r\n",
+        "GET /a?b HTTP/1.1\r\nHost: x\r\nX-P: one\r\n\r\n",
+        "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world",
+        "HEAD /h HTTP/1.1\r\nHost: x\r\n\r\n",
+        "DELETE /a-path-longer-than-one-vector-of-32-bytes-to-cross-it HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /last HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nGET /never HTTP/1.1\r\nHost: x\r\n\r\n",
     ], "")
     let want = serve_cut(wire, [])
     assert want.starts_with("${ok_reply("/a?b|one|")}${ok_reply("/p?||hello world")}HTTP/1.1 200 ")
@@ -186,7 +186,10 @@ priv fn damaged(mut t: std.Tape) -> Vec<u8> {
         "Transfer-Encoding: gzip", "Connection: close", "Expect: 100-continue", "Cookie: a=1", "Transfer-Encoding",
         "connectionXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX: y",
     ]
-    let text = "${methods[t.pick(8)]} /${std.text.repeat("p", t.pick(70))} HTTP/1.1\r\n"
+    let forms = ["/", "/", "/", "*", "* ", "http://h/", "https://h", "HTTP://h?", "ftp:/"]
+    let before = ["", "", "\r\n", "\r"]
+    let method = "${before[t.pick(4)]}${methods[t.pick(8)]}"
+    let text = "$method ${forms[t.pick(9)]}${std.text.repeat("p", t.pick(70))} HTTP/1.1\r\nHost: x\r\n"
     for _ in 0..t.pick(5) { text.push("${lines[t.pick(10)]}\r\n") }
     text.push("\r\nabc")
     let wire = std.bytes.of_str(text)

@@ -9,7 +9,8 @@ import time
 import urllib.parse
 
 import www
-from client import GET, allocs, ask, reply
+from client import GET, allocs, ask, field, get, reply
+from ranges import check_ranges
 from stop import Server
 
 # The names that are served, with their content type.
@@ -24,19 +25,6 @@ TYPES = {"zero": BYTES, "one.txt": TEXT, "small.bin": BYTES, "large.bin": BYTES,
 
 def url(name, base="/file/"):
     return (base + urllib.parse.quote(name)).encode()
-
-
-def get(s, f, target, headers=b"", method=b"GET"):
-    """One request on an open connection: (status, head, body)."""
-    s.sendall(b"%s %s HTTP/1.1\r\nHost: x\r\n%s\r\n" % (method, target, headers))
-    status, whole = reply(f, head_only=method == b"HEAD")
-    head, _, body = whole.partition(b"\r\n\r\n")
-    return status, head + b"\r\n", body
-
-
-def field(head, name):
-    found = re.search(rb"\r\n%s: +([^\r]*)\r\n" % name, head)
-    return found and found[1]
 
 
 def dated(head):
@@ -118,7 +106,7 @@ def check_pipeline(s, f, root, base="/file/"):
              (url("nope"), b""), (url("large.bin", base), (root / "large.bin").read_bytes()),
              (url("f100.txt", base), (root / "f100.txt").read_bytes())]
     last = len(wants) - 1
-    s.sendall(b"".join(b"GET %s HTTP/1.1\r\n%s\r\n" % (target, b"Connection: close\r\n" if i == last else b"")
+    s.sendall(b"".join(b"GET %s HTTP/1.1\r\nHost: x\r\n%s\r\n" % (target, b"Connection: close\r\n" if i == last else b"")
                        for i, (target, _) in enumerate(wants)))
     for i, (target, want) in enumerate(wants):
         status, whole = reply(f)
@@ -132,7 +120,7 @@ def check_pipeline(s, f, root, base="/file/"):
 def check_many(s, f, root):
     """More files at once than one turn sends, and then the sending side shut."""
     want = (root / "large.bin").read_bytes()
-    s.sendall(b"GET /file/large.bin HTTP/1.1\r\n\r\n" * 40)
+    s.sendall(b"GET /file/large.bin HTTP/1.1\r\nHost: x\r\n\r\n" * 40)
     s.shutdown(socket.SHUT_WR)
     for i in range(40):
         head_of(f)
@@ -348,7 +336,7 @@ def check_cut(app, root):
     server = Server(app, directory=(str(root),)).ready()
     s, f = connect(server)
     with s, f:
-        s.sendall(b"GET /file/cut.bin HTTP/1.1\r\n\r\n")
+        s.sendall(b"GET /file/cut.bin HTTP/1.1\r\nHost: x\r\n\r\n")
         head = head_of(f)
         length = int(field(head, b"Content-Length"))
         start = f.read(65536)
@@ -367,7 +355,8 @@ def check_serving(app, root):
     server = Server(app, helpers=4, directory=(str(root),)).ready()
     for check, base in [(check_contents, ("/file/",)), (check_contents, ("/file-later/",)),
                         (check_variants, ("/file/",)), (check_variants, ("/file-later/",)),
-                        (check_pipeline, ("/file/",)), (check_pipeline, ("/file-later/",)), (check_many, ())]:
+                        (check_pipeline, ("/file/",)), (check_pipeline, ("/file-later/",)), (check_many, ()),
+                        (check_ranges, ("/file/",)), (check_ranges, ("/file-later/",))]:
         s, f = connect(server)
         with s, f:
             check(s, f, root, *base)

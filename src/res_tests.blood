@@ -19,8 +19,8 @@ priv fn typed(content_type: str, length: u64) -> str {
     "Content-Type: $content_type\r\nContent-Length: $length\r\n"
 }
 
-priv const GET: str = "GET / HTTP/1.1"
-priv const HEAD: str = "HEAD / HTTP/1.1"
+priv const GET: str = "GET / HTTP/1.1\r\nHost: x"
+priv const HEAD: str = "HEAD / HTTP/1.1\r\nHost: x"
 
 test "a 200 is the status, date, content type, length and body" {
     for (content_type, got) in [
@@ -95,7 +95,7 @@ test "added headers come last, each one line, and cannot set the framing" {
     std.test.assert_eq_str("200", ok, whole("200 OK", "${typed("text/plain", 2)}$added", "hi"))
     let other = written(GET) { _, mut res => add_headers(mut res); res.send(202, "text/x", "hi") }
     std.test.assert_eq_str("202", other, whole("202 Accepted", "${typed("text/x", 2)}$added", "hi"))
-    let late = written("GET / HTTP/1.1\r\nConnection: keep-alive") { _, mut res =>
+    let late = written("GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive") { _, mut res =>
         res.text("hi")
         res.header("X-Late", "1")
     }
@@ -103,7 +103,7 @@ test "added headers come last, each one line, and cannot set the framing" {
 }
 
 test "a reply on a connection that closes says so" {
-    for request in ["GET / HTTP/1.1\r\nConnection: close", "GET / HTTP/1.0"] {
+    for request in ["GET / HTTP/1.1\r\nHost: x\r\nConnection: close", "GET / HTTP/1.0"] {
         let text = written(request) { _, mut res => res.text("hi") }
         std.test.assert_eq_str(request, text, whole("200 OK", "Content-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n", "hi"))
         let other = written(request) { _, mut res => res.send(201, "text/x", "hi") }
@@ -125,14 +125,14 @@ test "each request gets exactly one reply, and a handler that writes none a 500"
     // Without helpers `later` does nothing.
     let alone = written(GET) { _, mut res => res.later() }
     std.test.assert_eq_str("later", alone, failed)
-    let pipelined = serve_cut("GET /1 HTTP/1.1\r\n\r\nHEAD /2 HTTP/1.1\r\n\r\nGET /3 HTTP/1.1\r\n\r\n", [])
+    let pipelined = serve_cut("GET /1 HTTP/1.1\r\nHost: x\r\n\r\nHEAD /2 HTTP/1.1\r\nHost: x\r\n\r\nGET /3 HTTP/1.1\r\nHost: x\r\n\r\n", [])
     let second = ok_reply("/2?||")
     assert pipelined == "${ok_reply("/1?||")}${second[0..second.len() - 5]}${ok_reply("/3?||")}"
 }
 
 test "a handed request takes its bytes along, writes nothing and stops the parsing" {
-    let first = "GET /slow HTTP/1.1\r\n\r\n"
-    let wire = "${first}GET /next HTTP/1.1\r\n\r\n"
+    let first = "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"
+    let wire = "${first}GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
     let buf = padded(wire)
     let res = res_new(true)
     let (used, close, more) = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { _, mut out =>
@@ -150,7 +150,7 @@ test "the date is that of the last tick, in every kind of head" {
     assert res_tick(mut res, std.time.Timestamp { ns: 1_709_251_199_000_000_000 })
     assert !res_tick(mut res, std.time.Timestamp { ns: 1_709_251_199_999_999_999 })
     assert res_tick(mut res, std.time.Timestamp { ns: 1_798_790_459_000_000_000 })
-    let wire = "GET /t HTTP/1.1\r\n\r\nGET /h HTTP/1.1\r\n\r\nGET /j HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\nGET /o HTTP/1.1\r\n\r\n"
+    let wire = "GET /t HTTP/1.1\r\nHost: x\r\n\r\nGET /h HTTP/1.1\r\nHost: x\r\n\r\nGET /j HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\nGET /o HTTP/1.1\r\nHost: x\r\n\r\n"
     let buf = padded(wire)
     let _ = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { req, mut out =>
         match req.path()[1] {

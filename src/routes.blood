@@ -275,15 +275,71 @@ priv fn walk(r: Routes, buf: [u8], node: u32, at: u64, end: u64, mut params: [st
     (0, 0)
 }
 
-/// Appends the methods that `leaf` has a route for, as the value of `Allow`.
-priv fn push_allowed(r: Routes, leaf: u32, mut out: std.bytes.Bytes) {
-    let first = leaf.to_u64() * METHODS
-    let start = out.len()
-    for i in 0..METHODS {
-        if r.ids[first + i] == NO_ID { continue }
-        if out.len() > start { out.push_str(", ") }
-        out.push_str(allow_name(i))
+/// `leaf` if it has a route for method `m`, else 0.
+priv fn with_method(r: Routes, leaf: u32, m: u64) -> u32 {
+    if r.ids[leaf.to_u64() * METHODS + m] != NO_ID { leaf } else { 0 }
+}
+
+/// `walk` that takes only leaves with a route for method `m`. Its own function, so that the walk of
+/// every request does not test for it.
+@cold
+priv fn walk_for(r: Routes, m: u64, buf: [u8], node: u32, at: u64, end: u64, mut params: [std.bytes.Span; 8], n: u64) -> (u32, u64) {
+    let stop = segment_end(buf, at, end)
+    let here = r.nodes[node.to_u64()]
+    let lit = child(r, node, buf, at, stop - at)
+    if lit != 0 {
+        let found = if stop == end {
+            (with_method(r, r.nodes[lit.to_u64()].leaf, m), n)
+        } else {
+            walk_for(r, m, buf, lit, stop + 1, end, mut params, n)
+        }
+        if found.0 != 0 { return found }
     }
+    if here.param != 0 && stop > at {
+        params[n] = std.bytes.Span { off: at.to_u32(), len: (stop - at).to_u32() }
+        let found = if stop == end {
+            (with_method(r, r.nodes[here.param.to_u64()].leaf, m), n + 1)
+        } else {
+            walk_for(r, m, buf, here.param, stop + 1, end, mut params, n + 1)
+        }
+        if found.0 != 0 { return found }
+    }
+    if here.rest != 0 && with_method(r, here.rest, m) != 0 {
+        params[n] = std.bytes.Span { off: at.to_u32(), len: (end - at).to_u32() }
+        return (here.rest, n + 1)
+    }
+    (0, 0)
+}
+
+/// Appends the methods that some pattern for the path has a route for, as the value of `Allow`.
+@cold
+priv fn push_allowed(r: Routes, buf: [u8], at: u64, end: u64, mut out: std.bytes.Bytes) {
+    let params: [std.bytes.Span; 8] = [std.bytes.Span { off: 0, len: 0 }; 8]
+    let start = out.len()
+    for m in 0..METHODS {
+        if walk_for(r, m, buf, 0, at + 1, end, mut params, 0).0 == 0 { continue }
+        if out.len() > start { out.push_str(", ") }
+        out.push_str(allow_name(m))
+    }
+}
+
+priv fn any_route_for(r: Routes, m: u64) -> bool {
+    loop (i: u64 = m) {
+        if i >= r.ids.len() { break false }
+        if r.ids[i] != NO_ID { break true }
+        continue(i + METHODS)
+    }
+}
+
+/// Appends the methods that any route takes, and `OPTIONS`, as the value of `Allow` for `*`.
+@cold
+priv fn push_methods(r: Routes, mut out: std.bytes.Bytes) {
+    for m in 0..METHODS - 1 {
+        if !any_route_for(r, m) { continue }
+        out.push_str(allow_name(m))
+        out.push_str(", ")
+    }
+    out.push_str(allow_name(METHODS - 1))
 }
 
 /// The methods that `method_index` maps to `i`.

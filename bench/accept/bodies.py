@@ -12,11 +12,11 @@ HELLO = b"5\r\nhello\r\n0\r\n\r\n"
 def check_expect(paths):
     """`paths` answer a `POST` with its body. `/pass` among them needs helpers."""
     with dial() as s, s.makefile("rb") as f:
-        pipelined = [GET] + [b"GET /pass HTTP/1.1\r\n\r\n"] * (b"/pass" in paths)
+        pipelined = [GET] + [b"GET /pass HTTP/1.1\r\nHost: x\r\n\r\n"] * (b"/pass" in paths)
         for head, body in [(b"Content-Length: 5", b"hello"), (CHUNKED, HELLO)]:
             for path in paths:
                 for before in [b"", *pipelined]:
-                    s.sendall(before + b"POST %s HTTP/1.1\r\nExpect: 100-Continue\r\n%s\r\n\r\n" % (path, head))
+                    s.sendall(before + b"POST %s HTTP/1.1\r\nHost: x\r\nExpect: 100-Continue\r\n%s\r\n\r\n" % (path, head))
                     if before:
                         assert reply(f)[1].endswith(b"ok")
                     assert reply(f) == (100, b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -26,7 +26,7 @@ def check_expect(paths):
                     status, whole = reply(f)
                     assert status == 200 and whole.endswith(b"\r\n\r\nhello"), whole
             # Part of the body came with the head: no 100.
-            s.sendall(b"POST /echo HTTP/1.1\r\nExpect: 100-continue\r\n%s\r\n\r\n%s" % (head, body[:4]))
+            s.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n%s\r\n\r\n%s" % (head, body[:4]))
             time.sleep(0.01)
             s.sendall(body[4:])
             status, whole = reply(f)
@@ -49,7 +49,7 @@ def check_decoded():
     with dial() as s, s.makefile("rb") as f:
         for target, cookie, want in cases:
             line = b"" if cookie is None else b"Cookie: " + cookie + b"\r\n"
-            s.sendall(b"GET %s HTTP/1.1\r\n%s\r\n" % (target, line))
+            s.sendall(b"GET %s HTTP/1.1\r\nHost: x\r\n%s\r\n" % (target, line))
             got = reply(f)[1].partition(b"\r\n\r\n")[2]
             want = want or b"=a-value-longer-than-23-bytes-here\n=and another one just as long as that\n-"
             assert got == want, (target, cookie, got, want)
@@ -83,12 +83,12 @@ def requests(rnd, paths):
             want.append(b"ok")
         elif kind == 1:
             body = rnd.randbytes(rnd.choice([0, 5, 3000]))
-            wire += b"POST /echo HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+            wire += b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body
             want.append(body)
         else:
             body = rnd.randbytes(rnd.choice([0, 1, 10, 1000, 40000, 300000]))
             coding = rnd.choice([b"chunked", b"Chunked", b" chunked\t"])
-            head = b"POST %s HTTP/1.1\r\nTransfer-Encoding: %s\r\n\r\n" % (rnd.choice(paths), coding)
+            head = b"POST %s HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: %s\r\n\r\n" % (rnd.choice(paths), coding)
             wire += head + chunks(body, rnd)
             want.append(body)
     return wire, want
@@ -163,7 +163,7 @@ def refused(request, status):
 
 
 def check_refused_chunks():
-    post = b"POST /echo HTTP/1.1\r\n"
+    post = b"POST /echo HTTP/1.1\r\nHost: x\r\n"
     for body, status in BAD_CHUNKS:
         refused(post + CHUNKED + b"\r\n\r\n" + body, status)
     for head, status in BAD_HEADS:
@@ -174,7 +174,7 @@ def check_refused_chunks():
 
 def echoed(head, body, want):
     with dial() as s, s.makefile("rb") as f:
-        s.sendall(b"POST /echo HTTP/1.1\r\n" + head + b"\r\n\r\n" + body)
+        s.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\n" + head + b"\r\n\r\n" + body)
         status, whole = reply(f)
         assert status == 200 and whole.partition(b"\r\n\r\n")[2] == want, (head, status, whole[:200])
 
@@ -197,10 +197,10 @@ def check_refused_large():
     body = b"x" * 2_000_000
     chunked = b"%x\r\n" % len(body) + body + b"\r\n0\r\n\r\n"
     cases = [
-        (b"POST /echo HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(body) + body, 413),
-        (b"POST /echo HTTP/1.1\r\n" + CHUNKED + b"\r\n\r\n" + chunked, 413),
-        (b"GET / HTTP/1.1\r\nX-Big: " + body + b"\r\n\r\n", 431),
-        (b"BAD / HTTP/1.1\r\n\r\n" + body, 501),
+        (b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body, 413),
+        (b"POST /echo HTTP/1.1\r\nHost: x\r\n" + CHUNKED + b"\r\n\r\n" + chunked, 413),
+        (b"GET / HTTP/1.1\r\nHost: x\r\nX-Big: " + body + b"\r\n\r\n", 431),
+        (b"BAD / HTTP/1.1\r\nHost: x\r\n\r\n" + body, 501),
     ]
     for request, status in cases * 5:
         with dial() as s, s.makefile("rb") as f:
@@ -213,7 +213,7 @@ def check_refused_large():
 def check_close_is_bounded():
     """A client that goes on sending after a refusal does not keep its connection."""
     with dial() as s:
-        s.sendall(b"BAD / HTTP/1.1\r\n\r\n")
+        s.sendall(b"BAD / HTTP/1.1\r\nHost: x\r\n\r\n")
         start = time.monotonic()
         try:
             while time.monotonic() - start < 5:

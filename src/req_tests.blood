@@ -25,7 +25,7 @@ priv fn push_decoded(mut out: str, value: Option<str>) {
 
 /// `param_str` of both parameters and one past them, then `query_param` of `q` and `é`.
 priv fn decodings(target: str) -> str {
-    seen("GET $target HTTP/1.1\r\n\r\n") { req, mut res =>
+    seen("GET $target HTTP/1.1\r\nHost: x\r\n\r\n") { req, mut res =>
         let out = ""
         for i in 0..3 { push_decoded(mut out, req.param_str(i)) }
         push_decoded(mut out, req.query_param("q"))
@@ -106,7 +106,7 @@ test "decoding agrees with a slow decoder" (seed: u64, mut t: std.Tape) {
 
 /// The cookie `sid` of a request with these header lines.
 priv fn sid(headers: str) -> str {
-    seen("GET / HTTP/1.1\r\n$headers\r\n") { req, mut res =>
+    seen("GET / HTTP/1.1\r\nHost: x\r\n$headers\r\n") { req, mut res =>
         match req.cookie("sid") {
             .Some(v) => res.text("=${std.bytes.to_str(v) ?? ""}")
             .None => res.text("-")
@@ -148,12 +148,12 @@ test "a number parameter is all digits and fits" {
         ("99999999999999999999999", "-"), ("12a", "-"), ("a", "-"), ("+1", "-"), ("-1", "-"), ("1_000", "-"),
         ("%31", "-"), ("1.5", "-"),
     ] {
-        let got = seen("GET /d/$value/r HTTP/1.1\r\n\r\n") { req, mut res =>
+        let got = seen("GET /d/$value/r HTTP/1.1\r\nHost: x\r\n\r\n") { req, mut res =>
             match req.param_u64(0) { .Some(n) => res.text("$n"), .None => res.text("-") }
         }
         std.test.assert_eq_str(value, got, want)
     }
-    let empty = seen("GET /files HTTP/1.1\r\n\r\n") { req, mut res =>
+    let empty = seen("GET /files HTTP/1.1\r\nHost: x\r\n\r\n") { req, mut res =>
         res.text(if req.param_u64(5) is .None && req.param(5).is_empty() && req.param_str(5) is .None { "ok" } else { "no" })
     }
     assert empty == "ok"
@@ -187,7 +187,7 @@ test "a JSON body is decoded, and only white space may follow it" {
         ("{\"name\":\"é\",\"count\":2}", "é 2"), ("{\"name\":\"a\",\"count\":0} \r\n", "a 0"),
         ("{\"name\":\"a\",\"count\":0}x", "-"), ("{\"name\":\"a\"", "-"), ("", "-"), ("{\"name\":1,\"count\":0}", "-"),
     ] {
-        let got = seen("POST / HTTP/1.1\r\nContent-Length: ${body.len()}\r\n\r\n$body") { req, mut res =>
+        let got = seen("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.len()}\r\n\r\n$body") { req, mut res =>
             match (try req.json<Pair>()) {
                 .Ok(pair) => res.text("${pair.name} ${pair.count}")
                 .Err(_) => res.text("-")

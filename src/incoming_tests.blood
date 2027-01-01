@@ -2,7 +2,7 @@
 /// refusals, and `Expect: 100-continue`.
 namespace blud
 
-priv const CHUNKED_HEAD: str = "POST /e HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+priv const CHUNKED_HEAD: str = "POST /e HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
 priv const CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n"
 
 priv fn chunked_post(body: str) -> str { "$CHUNKED_HEAD$body" }
@@ -13,7 +13,7 @@ test "chunked bodies are echoed, split at any byte, with the next request behind
         ("A\r\n0123456789\r\n0a\r\nabcdefghij\r\n00\r\nX-Sum: 1\r\nX-More:\t2\r\n\r\n", "0123456789abcdefghij"),
         ("25;a-long-extension-that-crosses-a-vector-of-32\r\n0\r\n\r\nthis is data, not framing: 5\r\nhe\r\n0\r\n\r\n", "0\r\n\r\nthis is data, not framing: 5\r\nhe"),
     ] {
-        let wire = chunked_post("${framed}GET /next HTTP/1.1\r\n\r\n")
+        let wire = chunked_post("${framed}GET /next HTTP/1.1\r\nHost: x\r\n\r\n")
         let want = "${ok_reply("/e?||$body")}${ok_reply("/next?||")}"
         std.test.assert_eq_str(framed, serve_cut(wire, []), want)
         for k in 1..wire.len() { std.test.assert_eq_str("$framed cut at $k", serve_cut(wire, [k]), want) }
@@ -22,7 +22,7 @@ test "chunked bodies are echoed, split at any byte, with the next request behind
 }
 
 test "a body with a length arrives whole, split at any byte" {
-    let wire = "POST /e HTTP/1.1\r\nContent-Length: 10\r\n\r\n0123456789GET /next HTTP/1.1\r\n\r\n"
+    let wire = "POST /e HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n0123456789GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
     let want = "${ok_reply("/e?||0123456789")}${ok_reply("/next?||")}"
     for k in 1..wire.len() { std.test.assert_eq_str("cut at $k", serve_cut(wire, [k]), want) }
     assert serve_bytewise(wire) == want
@@ -30,7 +30,7 @@ test "a body with a length arrives whole, split at any byte" {
 
 /// Whether the chunked `body` gets `status` and a close, whole and a byte at a time.
 priv fn check_refusal(body: str, status: u16, max_body: u64) needs { std.test.Asserts } {
-    let wire = chunked_post("${body}GET /never HTTP/1.1\r\n\r\n")
+    let wire = chunked_post("${body}GET /never HTTP/1.1\r\nHost: x\r\n\r\n")
     for sent in [serve_cut(wire, [], max_body), serve_bytewise(wire, max_body)] {
         std.test.assert_msg(refused_with(sent, status) && !sent.contains("never"), "$status for ${body[0..std.num.min(body.len(), 40)]}")
     }
@@ -77,14 +77,14 @@ test "a header whose name begins like Transfer-Encoding does not disturb a chunk
     let real = "Transfer-Encoding: chunked"
     for other in ["Transfer-Encoding-Hint: gzip", "Transfer-Encodings: x", "Transfer-Encoding_Without_A_Colon"] {
         for lines in ["$other\r\n$real", "$real\r\n$other"] {
-            let wire = "POST /e HTTP/1.1\r\n$lines\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            let wire = "POST /e HTTP/1.1\r\nHost: x\r\n$lines\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
             std.test.assert_eq_str(lines, serve_cut(wire, []), ok_reply("/e?||hello"))
         }
     }
 }
 
 test "the shortest Transfer-Encoding line has room for the largest length" {
-    let head = "POST / HTTP/1.1\r\nTransfer-Encoding:chunked\r\n\r\n"
+    let head = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding:chunked\r\n\r\n"
     let buf = padded(head)
     set_length(mut buf, head.len(), head.len() + 9_999_999_999)
     let .Done { head: found, end } = scan_head(buf.view_of(), 0, head.len(), std.u64.MAX) else { assert false; return }
@@ -94,7 +94,7 @@ test "the shortest Transfer-Encoding line has room for the largest length" {
 test "100 Continue is sent to a client that waits, before its body, once" {
     for (framing, body, coded) in [("Content-Length: 5", "hello", "hello"), ("Transfer-Encoding: chunked", "hello", "5\r\nhello\r\n0\r\n\r\n")] {
         for value in ["100-continue", "100-CONTINUE "] {
-            let head = "POST /e HTTP/1.1\r\n$framing\r\nExpect: $value\r\n\r\n"
+            let head = "POST /e HTTP/1.1\r\nHost: x\r\n$framing\r\nExpect: $value\r\n\r\n"
             let wire = "$head$coded"
             let want = "$CONTINUE${ok_reply("/e?||$body")}"
             std.test.assert_eq_str("after the head", serve_cut(wire, [head.len()]), want)
@@ -105,16 +105,16 @@ test "100 Continue is sent to a client that waits, before its body, once" {
         }
     }
     // Behind a request that is answered first.
-    let two = "GET /a HTTP/1.1\r\n\r\nPOST /e HTTP/1.1\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n"
+    let two = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nPOST /e HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n"
     assert serve_cut(two, []) == "${ok_reply("/a?||")}$CONTINUE"
 }
 
 test "no 100 Continue for HTTP/1.0, another expectation, no body or a refused length" {
     let cases: Vec<(str, u64)> = [
         ("POST /e HTTP/1.0\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n", 10),
-        ("POST /e HTTP/1.1\r\nContent-Length: 5\r\nExpect: 200-ok\r\n\r\n", 10),
-        ("POST /e HTTP/1.1\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n", 10),
-        ("POST /e HTTP/1.1\r\nContent-Length: 11\r\nExpect: 100-continue\r\n\r\n", 10),
+        ("POST /e HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 200-ok\r\n\r\n", 10),
+        ("POST /e HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n", 10),
+        ("POST /e HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\nExpect: 100-continue\r\n\r\n", 10),
     ]
     for (request, max_body) in cases {
         std.test.assert_msg(!serve_cut(request, [], max_body).contains("100 Continue"), request)
@@ -195,7 +195,7 @@ priv fn chunk_wire(mut t: std.Tape) -> Vec<u8> {
     }
     wire.push_str("0${extension(mut t)}\r\n")
     for _ in 0..t.pick(3) { wire.push_str("T${t.pick(100)}: v\r\n") }
-    wire.push_str("\r\nGET / HTTP/1.1\r\n\r\n")
+    wire.push_str("\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n")
     for _ in 0..t.pick(3) {
         let at = t.pick(wire.len())
         wire.set(at, DAMAGE[t.pick(10)])

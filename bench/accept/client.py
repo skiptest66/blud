@@ -27,6 +27,20 @@ def reply(f, head_only=False):
     return status, head if head_only else head + f.read(length)
 
 
+def get(s, f, target, headers=b"", method=b"GET"):
+    """One request on an open connection: (status, head, body)."""
+    s.sendall(b"%s %s HTTP/1.1\r\nHost: x\r\n%s\r\n" % (method, target, headers))
+    status, whole = reply(f, head_only=method == b"HEAD")
+    head, _, body = whole.partition(b"\r\n\r\n")
+    return status, head + b"\r\n", body
+
+
+def field(head, name):
+    """The value of the header `name` in a reply head, or None."""
+    found = re.search(rb"\r\n%s: +([^\r]*)\r\n" % name, head)
+    return found and found[1]
+
+
 def expect_ok(chunks, count):
     """Writes `chunks` one by one and expects exactly `count` replies of `GET /`."""
     with dial() as s, s.makefile("rb") as f:
@@ -51,7 +65,7 @@ def expect_refused(request, status):
 
 
 def allocs(s, f):
-    s.sendall(b"GET /allocs HTTP/1.1\r\n\r\n")
+    s.sendall(b"GET /allocs HTTP/1.1\r\nHost: x\r\n\r\n")
     return int(reply(f)[1].rsplit(b"\r\n", 1)[1])
 
 

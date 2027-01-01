@@ -6,6 +6,13 @@ namespace blud
 @derive(Copy, Eq)
 priv enum Kind { Text, Html, Json, Bytes }
 
+/// `Res.state`: no reply yet.
+priv const FRESH: u8 = 0
+/// The reply is in `out`, or a helper writes it.
+priv const WRITTEN: u8 = 1
+/// No reply yet, and `content_type` replaces the type of the one to come.
+priv const TYPED: u8 = 2
+
 /// Where the 29 date bytes start in a template: after `HTTP/1.1 200 OK\r\nDate: `.
 priv const DATE_AT: u64 = 23
 /// The fewest bytes `json_of` gives a value to be written into.
@@ -20,8 +27,10 @@ pub struct Res {
     priv date: std.bytes.Bytes
     /// The finished header lines the handler added to the current reply. Empty between replies.
     priv extra: std.bytes.Bytes
+    /// The `Content-Type` that `header` set for the reply to come, else empty.
+    priv content_type: std.bytes.Bytes
     priv second: i64 = -1
-    priv done: bool = false
+    priv state: u8 = 0
     priv head_only: bool = false
     priv close: bool = false
     /// The bytes `json_of` gives a value at the first try: what recent values needed.
@@ -34,7 +43,8 @@ pub struct Res {
     priv parked: std.bytes.Bytes
     /// The worker is draining: every reply announces the close.
     priv draining: bool = false
-    /// A request was refused, until the worker has taken note.
+    /// The server closes of its own accord, after a refusal or `Connection: close` from `header`,
+    /// until the worker has taken note.
     priv rejected: bool = false
     /// The table that `file` looks in, sorted by name.
     priv files: Vec<File> = []
@@ -72,7 +82,8 @@ priv fn res_new(helped: bool) -> Res {
     date.push_str("Thu, 01 Jan 1970 00:00:00 GMT")
     let out = std.bytes.Bytes.with_capacity(4096)
     let extra = std.bytes.Bytes.with_capacity(256)
-    Res { out, heads, date, extra, helped, parked: std.bytes.Bytes.new() }
+    let content_type = std.bytes.Bytes.with_capacity(64)
+    Res { out, heads, date, extra, content_type, helped, parked: std.bytes.Bytes.new() }
 }
 
 /// The template whose content type is `name`.
@@ -130,15 +141,16 @@ priv fn res_tick(mut r: Res, t: std.time.Timestamp) -> bool {
 }
 
 priv fn res_begin(mut r: Res, head_only: bool, close: bool) {
-    r.done = false
+    r.state = FRESH
     r.head_only = head_only
     r.close = close
 }
 
 /// Answers 500 for a handler that wrote nothing, without the headers it added.
 priv fn res_finish(mut r: Res) {
-    if !r.done {
+    if r.state != WRITTEN {
         r.extra.clear()
+        r.content_type.clear()
         r.status(500)
     }
 }
@@ -157,6 +169,8 @@ priv fn reason(code: u16) -> str {
         201 => "Created"
         202 => "Accepted"
         204 => "No Content"
+        205 => "Reset Content"
+        206 => "Partial Content"
         301 => "Moved Permanently"
         302 => "Found"
         303 => "See Other"
@@ -169,25 +183,23 @@ priv fn reason(code: u16) -> str {
         404 => "Not Found"
         405 => "Method Not Allowed"
         409 => "Conflict"
+        410 => "Gone"
+        412 => "Precondition Failed"
         413 => "Content Too Large"
         415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
         422 => "Unprocessable Content"
+        428 => "Precondition Required"
         429 => "Too Many Requests"
         431 => "Request Header Fields Too Large"
+        451 => "Unavailable For Legal Reasons"
         500 => "Internal Server Error"
         501 => "Not Implemented"
         502 => "Bad Gateway"
         503 => "Service Unavailable"
+        504 => "Gateway Timeout"
         505 => "HTTP Version Not Supported"
         _ => ""
-    }
-}
-
-/// Appends `value` with every control byte but tab as a space, so that it stays one line.
-priv fn push_clean(mut out: std.bytes.Bytes, value: [u8]) {
-    for i in 0..value.len() {
-        let c = value[i]
-        out.push_byte(if (c < 32 && c != '\t') || c == 127 { ' ' } else { c })
     }
 }
 
@@ -204,7 +216,12 @@ priv fn push_status(mut r: Res, status: u16, content_type: str) {
     r.out.push_str("\r\nDate: ")
     r.out.push_bytes(r.date.view_of())
     r.out.push_str("\r\n")
-    if !content_type.is_empty() {
+    if !r.content_type.is_empty() {
+        r.out.push_str("Content-Type: ")
+        r.out.push_bytes(r.content_type.view_of())
+        r.out.push_str("\r\n")
+        r.content_type.clear()
+    } else if !content_type.is_empty() {
         r.out.push_str("Content-Type: ")
         push_clean(mut r.out, content_type)
         r.out.push_str("\r\n")
@@ -246,15 +263,15 @@ priv fn write_other(mut r: Res, code: u16, kind: str, body: [u8]) {
     if !r.head_only { r.out.push_bytes(body) }
 }
 
-/// Answers a request without a route: 404 for an unknown path, 405 for a known path.
+/// Answers a request without a route: 404 for an unknown path, 405 for a known path, `buf[at..end]`.
 @cold
-priv fn res_unmatched(mut r: Res, routes: Routes, leaf: u32) {
+priv fn res_unmatched(mut r: Res, routes: Routes, leaf: u32, buf: [u8], at: u64, end: u64) {
     if leaf == 0 {
         r.status(404)
         return
     }
     r.extra.push_str("Allow: ")
-    push_allowed(routes, leaf, mut r.extra)
+    push_allowed(routes, buf, at, end, mut r.extra)
     r.extra.push_str("\r\n")
     r.status(405)
 }
@@ -274,35 +291,27 @@ priv fn push_template(mut r: Res, kind: Kind) {
 
 /// The 200 reply from the prebuilt head of `kind`.
 priv fn Res.templated(mut r: Res, kind: Kind, body: [u8]) {
-    if r.done { return }
-    r.done = true
+    if r.state != FRESH { return r.retyped(body) }
+    r.state = WRITTEN
     push_template(mut r, kind)
     r.out.push_u64(body.len())
     end_length_line(mut r)
     if !r.head_only { r.out.push_bytes(body) }
 }
 
-/// Adds the header line `name: value` to the reply; call it before the finishing call. Control bytes
-/// in `value` become spaces. Ignored: a `name` that is empty or has a byte other than a letter, a
-/// digit, `-` or `_`, and `Content-Length` and `Transfer-Encoding`, because framing is the writer's.
-pub fn Res.header(mut r: Res, name: str, value: [u8]) {
-    if r.done || name.is_empty() { return }
-    for i in 0..name.len() {
-        if !is_name_byte(name.byte(i)) { return }
-    }
-    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "content-length") { return }
-    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "transfer-encoding") { return }
-    r.extra.push_str(name)
-    r.extra.push_str(": ")
-    push_clean(mut r.extra, value)
-    r.extra.push_str("\r\n")
+/// A templated reply after `header` set its `Content-Type`, or a second reply, which is dropped.
+@cold
+priv fn Res.retyped(mut r: Res, body: [u8]) {
+    if r.state == WRITTEN { return }
+    r.state = WRITTEN
+    write_other(mut r, 200, "", body)
 }
 
 /// Replies with any status and content type. Only the first reply of a request is written.
 pub fn Res.send(mut r: Res, code: u16, content_type: str, body: [u8]) {
     if code == 200 && template_of(content_type) is .Some(kind) { return r.templated(kind, body) }
-    if r.done { return }
-    r.done = true
+    if r.state == WRITTEN { return }
+    r.state = WRITTEN
     write_other(mut r, code, content_type, body)
 }
 
@@ -328,8 +337,8 @@ pub fn Res.bytes(mut r: Res, body: [u8]) {
 
 /// Replies `code` with an empty body.
 pub fn Res.status(mut r: Res, code: u16) {
-    if r.done { return }
-    r.done = true
+    if r.state == WRITTEN { return }
+    r.state = WRITTEN
     write_other(mut r, code, "", "")
 }
 
@@ -337,9 +346,11 @@ pub fn Res.status(mut r: Res, code: u16) {
 /// for the reply, the other connections do not. Headers added before are dropped. Without helpers,
 /// and in a helper, this does nothing.
 pub fn Res.later(mut r: Res) {
-    if r.done || !r.helped { return }
+    if r.state == WRITTEN || !r.helped { return }
     r.extra.clear()
-    r.done = true
+    r.content_type.clear()
+    r.state = WRITTEN
+    r.rejected = false
     r.close = true
     r.later = true
 }

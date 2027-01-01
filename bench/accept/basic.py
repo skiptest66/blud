@@ -2,9 +2,10 @@
 import json
 import pathlib
 import re
+import time
 
 import bodies
-from client import GET, PORT, allocs, ask, body_of, dial, expect_ok, expect_refused, reply
+from client import GET, OK, PORT, allocs, ask, body_of, dial, expect_ok, expect_refused, reply
 
 TABLE = pathlib.Path(__file__).parent.parent / "table" / "table.blood"
 PATTERNS = re.findall(r'^\s*"(/[^"]*)",?$', TABLE.read_text(), re.M)
@@ -45,11 +46,11 @@ def check_framing():
 
     for name, request, status in [
         ("bare LF", b"GET / HTTP/1.1\nHost: x\n\n" + GET, 400),
-        ("two Content-Length", b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx", 400),
-        ("Content-Length : 5", b"POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello", 400),
-        ("Transfer-Encoding;", b"POST / HTTP/1.1\r\nTransfer-Encoding;: chunked\r\n\r\n", 400),
-        ("Transfer-Encoding\\xa0", b"POST / HTTP/1.1\r\nTransfer-Encoding\xa0: chunked\r\n\r\n", 400),
-        ("20 KB header", b"GET / HTTP/1.1\r\nX-Big: " + b"a" * 20480 + b"\r\n\r\n", 431),
+        ("two Content-Length", b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx", 400),
+        ("Content-Length : 5", b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello", 400),
+        ("Transfer-Encoding;", b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding;: chunked\r\n\r\n", 400),
+        ("Transfer-Encoding\\xa0", b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding\xa0: chunked\r\n\r\n", 400),
+        ("20 KB header", b"GET / HTTP/1.1\r\nHost: x\r\nX-Big: " + b"a" * 20480 + b"\r\n\r\n", 431),
     ]:
         expect_refused(request, status)
         print(f"ok  {name}: {status} and close")
@@ -112,7 +113,7 @@ def rounds(conns, files, n, requests):
     for i in range(n):
         method, target, want = requests[i % len(requests)]
         for s in conns:
-            s.sendall(b"%s %s HTTP/1.1\r\n\r\n" % (method, target))
+            s.sendall(b"%s %s HTTP/1.1\r\nHost: x\r\n\r\n" % (method, target))
         for f in files:
             assert reply(f)[0] == want
 
@@ -151,13 +152,13 @@ def check_large():
     """JSON in and out, and large replies."""
     with dial() as s, s.makefile("rb") as f:
         want = {b"/": b"ok", b"/json": ask(s, f, "GET", "/json")[2], b"/big": b"x" * 102400}
-        s.sendall(b"HEAD /json HTTP/1.1\r\n\r\n")
+        s.sendall(b"HEAD /json HTTP/1.1\r\nHost: x\r\n\r\n")
         status, head = reply(f, head_only=True)
         assert status == 200 and int(re.search(rb"Content-Length: +(\d+)", head)[1]) == len(want[b"/json"]), head
         assert ask(s, f, "GET", "/")[2] == b"ok"
         print("ok  HEAD /json has the length of GET and no body")
         mix = [b"/", b"/json", b"/big", b"/json", b"/", b"/big", b"/big", b"/big", b"/json", b"/"] * 3
-        s.sendall(b"".join(b"GET %s HTTP/1.1\r\n\r\n" % target for target in mix))
+        s.sendall(b"".join(b"GET %s HTTP/1.1\r\nHost: x\r\n\r\n" % target for target in mix))
         for target in mix:
             status, whole = reply(f)
             assert status == 200 and whole.partition(b"\r\n\r\n")[2] == want[target], (target, status, whole[:200])
@@ -171,8 +172,34 @@ def check_large():
         print("ok  POST /json takes the object, refuses bad JSON and bad UTF-8, and keeps the connection")
 
 
+def check_forms():
+    """`Host`, the other forms of a request line, and `OPTIONS *`."""
+    with dial() as s, s.makefile("rb") as f:
+        post = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi\r\n"
+        for request in [post + GET, b"\r\n" + GET, b"GET http://h:1/ HTTP/1.1\r\nHost: h\r\n\r\n"]:
+            s.sendall(request)
+            for _ in range(1 + request.startswith(b"POST")):
+                got = reply(f)[1]
+                assert OK.fullmatch(got), (request, got)
+        s.sendall(post)
+        assert OK.fullmatch(reply(f)[1])
+        time.sleep(0.05)
+        s.sendall(GET)
+        assert OK.fullmatch(reply(f)[1])
+        s.sendall(b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n" + GET)
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            head += f.readline()
+        assert head.startswith(b"HTTP/1.1 204 ") and b"\r\nAllow: GET, HEAD, POST, OPTIONS\r\n" in head, head
+        assert OK.fullmatch(reply(f)[1])
+    for request in [b"GET / HTTP/1.1\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n"]:
+        expect_refused(request, 400)
+    print("ok  one CR LF before a request, absolute-form and OPTIONS * answer and keep the connection; no Host or two: 400")
+
+
 def run():
     check_framing()
+    check_forms()
     check_table()
     check_unmatched()
     check_allocs()

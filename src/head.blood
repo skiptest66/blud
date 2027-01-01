@@ -20,6 +20,9 @@ priv struct Head {
     body_len: u64
 }
 
+/// The status of the `Bad` that marks an `OPTIONS *`, which `answer_all` answers 204.
+priv const ASTERISK: u16 = 204
+
 /// What `scan_head` found: a whole head ending at `end`, not enough bytes yet, or a refusal.
 @derive(Copy)
 priv enum Scan {
@@ -37,17 +40,28 @@ priv struct Framing {
     /// A coding other than `chunked` alone.
     foreign: bool = false
     body_len: u64 = 0
+    /// The `Host` lines.
+    hosts: u64 = 0
 }
 
 /// Parses the head at `buf[at..to]`. The caller guarantees 32 zero bytes at `buf[to..to + 32]`.
 priv fn scan_head(buf: [u8], at: u64, to: u64, max_body: u64) -> Scan requires at <= to && to + 32 <= buf.len() {
     if to - at < 18 { return .More }
-    let (method, skip) = match parse_method(buf, at) {
-        .Some(found) => found
-        .None => return .Bad { status: 501 }
+    let (method, target) = match parse_method(buf, at) {
+        .Some((method, skip)) => (method, at + skip)
+        .None => match after_blank(buf, at) {
+            .Some(found) => found
+            .None => return .Bad { status: 501 }
+        }
     }
-    let start = at + skip
-    if buf[start] != '/' { return .Bad { status: 400 } }
+    let start = if buf[target] == '/' {
+        target
+    } else {
+        match other_target(buf, target, to, method) {
+            .Ok(path) => path
+            .Err(status) => return if status == 0 { .More } else { .Bad { status } }
+        }
+    }
     let p = start
     let query: u64 = 0
     let end = loop {
@@ -79,20 +93,34 @@ priv fn scan_head(buf: [u8], at: u64, to: u64, max_body: u64) -> Scan requires a
     let framing = Framing {}
     loop {
         let e = line_end(buf, line)
-        if e >= to { return .More }
-        if buf[e] != '\r' { return .Bad { status: 400 } }
-        if e + 1 >= to { return .More }
-        if buf[e + 1] != '\n' { return .Bad { status: 400 } }
+        // The zeros from `to` are neither byte, so a CR LF found here has arrived whole.
+        if std.bytes.load_u16_le(buf, e) != 0x0a0du16 { return no_line_end(buf, e, to) }
         if e == line { break }
-        if buf[line] == ' ' || buf[line] == '\t' { return .Bad { status: 400 } }
-        let name = std.bytes.load_u32_le(buf, line) | 0x2020_2020u32
-        // `conn`, `cont` and `tran`: every other header is skipped unread.
-        if name == 0x6e6e_6f63u32 || name == 0x746e_6f63u32 || name == 0x6e61_7274u32 {
-            let status = note_header(buf, line, e, mut framing, max_body)
-            if status != 0 { return .Bad { status } }
+        let word = std.bytes.load_u64_le(buf, line)
+        // Bits 3, 8 and 20 are the low 5 bits of `c`, `h` and `t`, bits 0 and 9 those of a space and
+        // a tab: every other line is skipped on its first byte.
+        if (0x0010_0309u64 >> (word & 31)) & 1 != 0 {
+            let lead = word & 0xff
+            if lead == 32 || lead == 9 { return .Bad { status: 400 } }
+            let name = (word & 0xffff_ffffu64) | 0x2020_2020u64
+            if name == 0x7473_6f68u64 {
+                // `host`: a longer name is another header, a space before the `:` is refused.
+                let next = (word >> 32) & 0xff
+                if next == 58 {
+                    framing.hosts += 1
+                } else if next == 32 || next == 9 {
+                    return .Bad { status: 400 }
+                }
+            } else if name == 0x6e6e_6f63u64 || name == 0x746e_6f63u64 || name == 0x6e61_7274u64 {
+                // `conn`, `cont` and `tran`: the three that decide framing.
+                let status = note_header(buf, line, e, mut framing, max_body)
+                if status != 0 { return .Bad { status } }
+            }
         }
         line = e + 2
     }
+    // HTTP/1.1 has exactly one `Host`, HTTP/1.0 at most one.
+    if framing.hosts != 1 && (framing.hosts > 1 || minor == 1) { return .Bad { status: 400 } }
     if framing.coded {
         if framing.sized || minor == 0 { return .Bad { status: 400 } }
         if framing.foreign { return .Bad { status: 501 } }
@@ -113,8 +141,38 @@ priv fn scan_head(buf: [u8], at: u64, to: u64, max_body: u64) -> Scan requires a
     }
 }
 
-/// The method at `at` and the bytes it takes with its space.
-@inline
+/// Why the line that ends at `e` has no CR LF there: more bytes are needed, or it never will.
+@cold
+priv fn no_line_end(buf: [u8], e: u64, to: u64) -> Scan {
+    if e >= to || (buf[e] == '\r' && e + 1 >= to) { .More } else { .Bad { status: 400 } }
+}
+
+/// The method behind one CR LF before a request line, which old clients send after a body, and
+/// where the target starts.
+@cold
+priv fn after_blank(buf: [u8], at: u64) -> Option<(Method, u64)> {
+    if std.bytes.load_u16_le(buf, at) != 0x0a0du16 { return .None }
+    let .Some((method, skip)) = parse_method(buf, at + 2) else { return .None }
+    .Some((method, at + 2 + skip))
+}
+
+/// A target at `at` that does not begin with `/`. Of `http://host/path` it gives where the path is.
+/// Otherwise the status: 0 for more bytes, `ASTERISK` for the `*` of `OPTIONS`, or 400.
+@cold
+priv fn other_target(buf: [u8], at: u64, to: u64, method: Method) -> Result<u64, u16> {
+    if method == .Options && buf[at] == '*' && buf[at + 1] == ' ' { return .Err(ASTERISK) }
+    if (std.bytes.load_u32_le(buf, at) | 0x2020_2020u32) != 0x7074_7468u32 { return .Err(400) }
+    let colon = if (buf[at + 4] | 0x20u8) == 's' { at + 5 } else { at + 4 }
+    if buf[colon] != ':' || buf[colon + 1] != '/' || buf[colon + 2] != '/' { return .Err(400) }
+    let p = colon + 3
+    while buf[p] > 32 && buf[p] != '/' && buf[p] != '?' && buf[p] != '#' { p += 1 }
+    if p >= to { return .Err(0) }
+    if buf[p] == '/' && p > colon + 3 { .Ok(p) } else { .Err(400) }
+}
+
+/// The method at `at` and the bytes it takes with its space. Out of line, which the second caller
+/// would otherwise make it, `/` takes 26 instructions more per request (callgrind, depth 16).
+@inline(always)
 priv fn parse_method(buf: [u8], at: u64) -> Option<(Method, u64)> {
     let w = std.bytes.load_u32_le(buf, at)
     if w == 0x2054_4547u32 { return .Some((.Get, 4)) }

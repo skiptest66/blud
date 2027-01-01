@@ -6,7 +6,7 @@ priv const LONG_B: str = "a-segment-that-is-longer-than-one-vector-of-32-bytes-B
 
 /// The reply to `method path`, from a handler that answers its route id and all eight parameters.
 priv fn routed(r: Routes, method: str, path: str) -> str {
-    let wire = "$method $path HTTP/1.1\r\n\r\n"
+    let wire = "$method $path HTTP/1.1\r\nHost: x\r\n\r\n"
     let buf = padded(wire)
     let res = res_new(false)
     let _ = answer_all(r, buf.view_of(), wire.len(), 0, mut res) { req, mut out =>
@@ -46,7 +46,7 @@ test "literal segments and parameters of every length are found, also past one v
     }
 }
 
-test "the path decides before the method, HEAD uses GET, and 405 lists what the path takes" {
+test "the best pattern with the method wins, HEAD uses GET, and 405 lists what the path takes" {
     let r = Routes.new()
     r.get("/", 0)
     r.get("/users/me", 1)
@@ -57,14 +57,17 @@ test "the path decides before the method, HEAD uses GET, and 405 lists what the 
     r.patch("/files/", 6)
     r.on(.Options, "/files/", 7)
     std.test.assert_eq_str("root", routed(r, "GET", "/"), matched(0, []))
-    std.test.assert_eq_str("literal first", routed(r, "DELETE", "/users/me"), empty_reply("405 Method Not Allowed", "Allow: GET, HEAD\r\n"))
+    std.test.assert_eq_str("literal first", routed(r, "GET", "/users/me"), matched(1, []))
+    std.test.assert_eq_str("the literal lacks it", routed(r, "DELETE", "/users/me"), matched(2, ["me"]))
+    std.test.assert_eq_str("no pattern has it", routed(r, "PUT", "/users/me"), empty_reply("405 Method Not Allowed", "Allow: GET, HEAD, POST, DELETE\r\n"))
     std.test.assert_eq_str("parameter", routed(r, "DELETE", "/users/7"), matched(2, ["7"]))
     std.test.assert_eq_str("both methods", routed(r, "GET", "/users/7"), empty_reply("405 Method Not Allowed", "Allow: POST, DELETE\r\n"))
     std.test.assert_eq_str("head", routed(r, "HEAD", "/users/me"), head_of(matched(1, [])))
     std.test.assert_eq_str("empty rest", routed(r, "GET", "/files/x/y/"), matched(4, ["x/y/"]))
-    std.test.assert_eq_str("trailing slash", routed(r, "PUT", "/files/"), empty_reply("405 Method Not Allowed", "Allow: PATCH, OPTIONS\r\n"))
+    std.test.assert_eq_str("trailing slash", routed(r, "PUT", "/files/"), empty_reply("405 Method Not Allowed", "Allow: GET, HEAD, PATCH, OPTIONS\r\n"))
     std.test.assert_eq_str("no slash", routed(r, "PUT", "/files"), matched(5, []))
     std.test.assert_eq_str("empty segment", routed(r, "GET", "/users/"), empty_reply("404 Not Found", ""))
+    std.test.assert_eq_str("the rest has it", routed(r, "GET", "/files/"), matched(4, [""]))
     std.test.assert_eq_str("no rest without slash", routed(r, "GET", "/files"), empty_reply("405 Method Not Allowed", "Allow: PUT\r\n"))
 }
 
@@ -151,32 +154,29 @@ priv fn rank(rule: Rule, path: [str], mut params: Vec<str>) -> Option<u64> {
     if rule.parts.len() == path.len() { .Some(score) } else { .None }
 }
 
-/// The reply that the rules ask for: try every one.
+/// The reply that the rules ask for: of those that match the path, the best that has the method.
 priv fn slow_route(rules: Vec<Rule>, method: str, path: [str]) -> str {
     let best: u64 = 0
-    let shape = ""
-    let found: Vec<str> = []
+    let reply = ""
+    let taken: [bool; 6] = [false; 6]
+    let known = false
     for i in 0..rules.len() {
         let params: Vec<str> = []
         let .Some(score) = rank(rules[i], path, mut params) else { continue }
-        if shape.is_empty() || score > best {
+        known = true
+        let m = rules[i].method
+        taken[m] = true
+        if method != METHOD_NAMES[m] && !(method == "HEAD" && m == 0) { continue }
+        if reply.is_empty() || score > best {
             best = score
-            shape = "/${std.text.join(rules[i].parts, "/")}"
-            found = params
+            reply = matched(rules[i].id, params.view_of())
         }
     }
-    if shape.is_empty() { return empty_reply("404 Not Found", "") }
+    if !reply.is_empty() { return if method == "HEAD" { head_of(reply) } else { reply } }
+    if !known { return empty_reply("404 Not Found", "") }
     let allowed: Vec<str> = []
     for m in 0..6u64 {
-        for i in 0..rules.len() {
-            if rules[i].method != m || "/${std.text.join(rules[i].parts, "/")}" != shape { continue }
-            let name = METHOD_NAMES[m]
-            if method == name || (method == "HEAD" && m == 0) {
-                let reply = matched(rules[i].id, found.view_of())
-                return if method == "HEAD" { head_of(reply) } else { reply }
-            }
-            allowed.push(if m == 0 { "GET, HEAD" } else { name.clone() })
-        }
+        if taken[m] { allowed.push(if m == 0 { "GET, HEAD" } else { METHOD_NAMES[m].clone() }) }
     }
     empty_reply("405 Method Not Allowed", "Allow: ${std.text.join(allowed, ", ")}\r\n")
 }
