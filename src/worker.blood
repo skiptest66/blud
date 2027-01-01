@@ -78,6 +78,8 @@ priv fn shut_down(move w: Worker) needs { std.sys.Net } {
 priv fn run<A: App>(mut w: Worker, mut app: A) -> std.sys.IoError needs { std.sys.Net, std.sys.Clock } {
     arm_accept(mut w)
     loop {
+        // A worker that stopped accepting may have no connection left to wake it.
+        if !w.accepting { let _ = w.ring.push_timeout(1_000_000_000, user_data(OP_TIMER, 0, 0)) }
         let rc = w.ring.submit_and_wait(1)
         if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
             return std.sys.io_of(-rc, "io_uring_enter")
@@ -87,12 +89,14 @@ priv fn run<A: App>(mut w: Worker, mut app: A) -> std.sys.IoError needs { std.sy
             let c = w.ring.pop_cqe()
             if !c.ok { break }
             let op = c.user_data >> 56
+            // The timer only ends the wait: `res_tick` does the rest.
+            if op == OP_TIMER { continue }
             if op == OP_ACCEPT {
                 accepted(mut w, c.res)
                 continue
             }
             let slot = c.user_data & 0xffff_ffff
-            let gen = ((c.user_data >> 32) & 0xff_ffff).to_u32()
+            let gen = (c.user_data >> 32).to_u32() & GEN_MASK
             if op == OP_CANCEL || slot >= w.conns.len() || w.conns[slot].gen != gen { continue }
             if op == OP_POLL {
                 polled<A>(mut w, mut app, slot, c.res, c.flags)
@@ -171,10 +175,12 @@ priv fn start_close(mut w: Worker, slot: u64) needs { std.sys.Net } {
     if !w.ring.push_cancel_raw(target, ud) {
         let _ = w.ring.submit_and_wait(0)
         if !w.ring.push_cancel_raw(target, ud) {
-            // Ends the poll without a ring entry.
+            // `shutdown` does not end a multishot poll, it only posts one more event. The slot stays
+            // open so that this event reads the end and closes again.
             if w.conns[slot].fd is .Some(fd) {
                 if std.sys.Net.native_fd(fd) is .Some(native) { w.ring.shutdown_rdwr(native) }
             }
+            w.conns[slot].closing = false
         }
     }
 }

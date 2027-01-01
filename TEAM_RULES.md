@@ -76,7 +76,8 @@ A phase that is blocked for an hour is cut down to what runs, and the rest goes 
 - Is every request answered exactly once and in order, also when pipelined?
 - Is a descriptor closed exactly once, and never while a ring operation still names it?
 - Can a stale completion act on a reused slot? The generation check must come first.
-- Two framing headers, a space before `:`, a folded line or a bare LF gives 400 and close, never a guess.
+- Two framing headers, a space before the `:` of a framing header (other names are deliberately not validated),
+  a folded line or a bare LF gives 400 and close, never a guess.
 
 **Speed**
 - Count per request: allocations, buffer copies, syscalls, ring entries, clock reads. Is each in the plan?

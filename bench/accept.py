@@ -70,6 +70,8 @@ for name, request, status in [
     ("bare LF", b"GET / HTTP/1.1\nHost: x\n\n" + GET, 400),
     ("two Content-Length", b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx", 400),
     ("Content-Length : 5", b"POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello", 400),
+    ("Transfer-Encoding;", b"POST / HTTP/1.1\r\nTransfer-Encoding;: chunked\r\n\r\n", 400),
+    ("Transfer-Encoding\\xa0", b"POST / HTTP/1.1\r\nTransfer-Encoding\xa0: chunked\r\n\r\n", 400),
     ("20 KB header", b"GET / HTTP/1.1\r\nX-Big: " + b"a" * 20480 + b"\r\n\r\n", 431),
 ]:
     expect_refused(request, status)

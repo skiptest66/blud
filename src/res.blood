@@ -147,8 +147,8 @@ priv fn reason(code: u16) -> str {
 /// Builds a head that has no template: any status but 200, or a reply with no body type.
 @cold
 priv fn write_other(mut r: Res, code: u16, kind: str, body: [u8]) {
-    let status: u16 = if code >= 100 && code <= 599 { code } else { 500 }
-    let bare = status < 200 || status == 204 || status == 304
+    let status: u16 = if code >= 200 && code <= 599 { code } else { 500 }
+    let bare = status == 204 || status == 304
     r.out.push_str("HTTP/1.1 ")
     r.out.push_u64(status.to_u64())
     r.out.push_byte(' ')

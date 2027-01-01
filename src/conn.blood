@@ -4,6 +4,7 @@ priv const OP_ACCEPT: u64 = 1
 priv const OP_POLL: u64 = 2
 priv const OP_SEND: u64 = 3
 priv const OP_CANCEL: u64 = 4
+priv const OP_TIMER: u64 = 5
 
 /// The bits of `gen` that travel in `user_data`.
 priv const GEN_MASK: u32 = 0xff_ffff

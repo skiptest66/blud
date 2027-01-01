@@ -144,6 +144,12 @@ priv fn trim_ows(buf: [u8], from: u64, to: u64) -> (u64, u64) {
     (a, b)
 }
 
+/// A letter, a digit, `-` or `_`.
+priv fn is_name_byte(c: u8) -> bool {
+    let low = c | 0x20u8
+    (low >= 'a' && low <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
 /// Applies the line `buf[line..e]` to `framing` if it names a framing header. Returns the status
 /// that refuses the request, or 0.
 priv fn note_header(buf: [u8], line: u64, e: u64, mut framing: Framing, max_body: u64) -> u16 {
@@ -151,8 +157,9 @@ priv fn note_header(buf: [u8], line: u64, e: u64, mut framing: Framing, max_body
     let coding = std.bytes.eq_ignore_ascii_case(buf, line, line + 17, "transfer-encoding")
     let connection = std.bytes.eq_ignore_ascii_case(buf, line, line + 10, "connection")
     let colon = line + if length { 14 } else if coding { 17 } else if connection { 10 } else { return 0 }
-    if buf[colon] == ' ' || buf[colon] == '\t' { return 400 }
-    if buf[colon] != ':' { return 0 }
+    let next = buf[colon]
+    // A longer name is another header. Anything else after a framing name is refused.
+    if next != ':' { return if is_name_byte(next) || next == '\r' { 0 } else { 400 } }
     let (a, b) = trim_ows(buf, colon + 1, e)
     if length {
         if framing.sized || a == b || b - a > 19 { return 400 }

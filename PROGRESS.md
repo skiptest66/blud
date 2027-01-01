@@ -11,7 +11,7 @@ Phase 1 is written: `blood check` passes, `blood lint` has no findings and the r
 | Phase | State |
 |---|---|
 | 0 Toolchain and target number | done |
-| 1 One worker that serves HTTP | coded, acceptance 1 to 4 pass. Item 5, the benchmark, ran. Review is running |
+| 1 One worker that serves HTTP | coded and reviewed, findings fixed. Acceptance 1 to 4 pass. Item 5, the benchmark, ran before the fixes |
 | 2 Routes, workers, lasting connections | specified |
 | 3 to 7 | outlined in PLAN.md |
 
@@ -25,7 +25,7 @@ Phase 1 is written: `blood check` passes, `blood lint` has no findings and the r
 
 ## Next
 
-1. Reviewer: phase 1.
+1. Reviewer: check the `must` fix of phase 1.
 2. Owner: detail phase 2 from those numbers.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
@@ -48,7 +48,7 @@ Blood 0.0.30. Items 2 to 6 and 9 were tried in throwaway programs first, and the
 ## Phase 1 acceptance
 
 Run by the coder on Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44. This is not the machine of the C probe
-numbers below, so the two cannot be compared. Uncommitted tree.
+numbers below, so the two cannot be compared. `curl` and item 4 ran before the review fixes, `bench/accept.py` after.
 
 Build: `blood build bench_app.main --release -o /tmp/blud/app`. Server: `/tmp/blud/app 8936 1`.
 
@@ -76,6 +76,8 @@ ok  POST of 100 KB in 1 KB writes, then a GET
 ok  bare LF: 400 and close
 ok  two Content-Length: 400 and close
 ok  Content-Length : 5: 400 and close
+ok  Transfer-Encoding;: 400 and close
+ok  Transfer-Encoding\xa0: 400 and close
 ok  20 KB header: 431 and close
 ok  still answers /
 ok  /allocs rose by 0 over 100000 requests
@@ -98,6 +100,17 @@ requests read slowly; 2,000 replies of 100 KB pipelined, in order (this reaches 
 during a send; 3,000 mutated requests; 2,000 connections at once; a 1 MiB body; `ulimit -n 24` (accepting pauses
 without spinning and resumes after closes); every `Req` and `Res` method; `GET /` compared with the rival for
 `GET`, `HEAD` and HTTP/1.0 (same bytes).
+
+Review fixes, also with throwaway scripts:
+
+- Accepting after `EMFILE`: `ulimit -n 14; app PORT 3`, 60 connections opened and closed, then 40 requests one after
+  another. Before the fix 27 or 28 were served in two of three runs. After it 40 of 40 in three runs each at
+  `ulimit -n` 14, 13 and 12, and a starved worker used 0 CPU ticks in 3 s.
+- The `shutdown` fallback of `start_close`, in a copy that fails the first cancel of every connection: 850
+  connections, no descriptor left open. In a copy where the retried cancel fails too, the connections stay open:
+  this needs a ring that is still full after it was just submitted.
+- `status(101)` is answered 500. A framing name followed by `;`, `.`, `@` or byte `0xA0` is answered 400, a longer
+  name is ignored.
 
 Not run: the "io_uring is unavailable" exit and a failing `Thread.spawn`.
 
@@ -163,13 +176,22 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 - If a thread cannot be spawned, `serve` starts no more, waits for the started ones and then fails, so the error
   shows only when they end (`app.blood`).
 - `bench/accept.py` also checks item 3.
+- A worker that stopped accepting queues a one second `TIMEOUT` before each wait, although ARCHITECTURE.md has no
+  ring timer: without connections nothing else would wake it (`run` in `worker.blood`).
+- A framing header name followed by anything but `:`, a letter, a digit, `-`, `_` or the line end gets 400
+  (`note_header` in `head.blood`).
+- `status` and `send` answer 500 for a 1xx code (`res.blood`).
 
 ## Known limits
 
 - With more than one worker the listeners use `SO_REUSEPORT`, so a second server on the same port starts and
   shares the connections instead of failing.
-- A refused request is closed at once. With request bytes still unread the kernel sends a reset, which can cost a
-  remote client the error reply (not observed on loopback).
+- A worker that cannot open its ring says nothing while the others live: `serve` reports it when all have ended.
+- A refused request is closed at once. With request bytes still unread the kernel sends a reset, and the client can
+  lose the error reply, also on loopback: a Python client that was sending 2 MB got `ConnectionResetError` in five of
+  five tries, for the 431 and for the 413.
+- Each `recv` scans an unfinished request again from its first byte, as far as its head goes (at most 16 KiB).
+  Measured by the reviewer: 6.2 us per 1-byte packet with a small head, 30.9 us with a 16 KB head of 4-byte lines.
 - `Expect: 100-continue` is not answered: a client that waits for it sends the body after its own timeout.
 - No idle timeout until phase 2.
 
