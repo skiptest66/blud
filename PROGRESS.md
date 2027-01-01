@@ -22,6 +22,9 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
 | 9 A cheaper hand-over to helpers | done, measured and reviewed, findings fixed |
+| 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | 10a and 10b being written, not in `main` yet |
+| 11 Many connections | specified; drafts in `bench/draft/`, to be removed when done |
+| 12 to 17 | outlined in PLAN.md |
 
 ## Done
 
@@ -42,7 +45,12 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. PLAN.md has no phase after 9. Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
+2. Phase 10 of PLAN.md, made from an audit of the whole tree. Two coders work in worktrees, so a session that ends before
+   the merge loses their work: start 10a and 10b again from PLAN.md.
+3. Phase 11. New connections wait 17 to 61 ms beside 256 busy ones on the ring (short probes), which may also explain the
+   p99 at 256 connections.
+
+Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
 
 ## Phase 9 acceptance
 

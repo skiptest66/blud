@@ -4,3 +4,4 @@ target/
 bench/load
 bench/probe
 __pycache__/
+.claude/worktrees/

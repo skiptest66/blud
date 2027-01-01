@@ -1,6 +1,6 @@
 # Blud architecture
 
-Written against Blood v0.0.30 and checked with it. Phases 1 to 7 are in the code and measured (bench/RESULTS.md).
+Written against Blood v0.0.30 and checked with it. Phases 1 to 9 are in the code and measured (bench/RESULTS.md).
 What is still open is marked **UNVERIFIED** and listed at the end.
 Paths without a prefix are in the Blood repository.
 
@@ -72,6 +72,9 @@ What this means:
   left is in large bodies that exist already (files, section 8) and in the hand-over to helpers.
 - Multishot receive, the usual "fast io_uring" advice and the first draft of this design, lost at three of four
   loads. At 256 connections every pattern lies inside the others' ranges.
+- **These tables have two blind spots,** found after phase 9. The client asks again at once, which favours a read right
+  after the `SEND`. And this kernel brings at most 20 polls per wait (section 3), which punishes patterns that depend on
+  them. Phase 11 measures at a fixed rate.
 
 ## 2. Threads: one shared-nothing worker per core
 
@@ -91,6 +94,7 @@ is no atomic on the request path.
 |---|---|
 | `fork` on `std.tasks.PoolTasks` (what `pkg/grpc` and sharded `pkg/http` do) | Inside a live task scope every ring wait is sliced, with two more clock reads, and an empty `recv` costs an extra `fcntl` (read from the source). Dedicated threads take the short path in both functions. For `pkg/http` itself the choice made no difference that six rounds could show. |
 | One acceptor handing sockets to workers | A cross-thread hand-over per connection and a shared queue, for a balance that the kernel nearly gives already (next table). |
+| One listener that all workers accept from | No more even than the hash. With 16 connections on 4 rings the busiest had 1.75 times its share while idle and 1.50 when each accept was followed by 50 us of work (C, 60 sets each), against 1.50 below. |
 | One reactor plus a worker pool for every request | Two thread hops per request, about 3 us of CPU under load and far more on an idle server, when a whole request for `/` costs 3.6. Only requests that wait take that way (section 7). |
 
 **How even `SO_REUSEPORT` is.** The connections of the busiest worker over its fair share, 60 sets of connections
@@ -102,7 +106,8 @@ each, counted through the `/worker` route of `bench/app` (median, and what 9 of 
 | 4 | 1.50, 2.00 | 1.25, 1.44 | 1.14, 1.20 |
 
 That is what a random hash gives. It is poor only for a few connections on many workers, such as a proxy with a small
-pool in front: then the answer is fewer workers or more connections in that pool.
+pool in front: then the answer is fewer workers or more connections in that pool. Phase 14 passes a new connection
+on to the worker that has the fewest.
 
 **What a second core costs.** With 16 pipelined requests, where the CPU is ours, two workers need about 14% more CPU per
 request than one (270 and 278 against 241 ns, `fa488bb`). Nothing is shared between them, so the cause is not known.
@@ -170,6 +175,12 @@ The pattern lives in `worker.blood` alone. Parser, router and writer see only by
 **Waiting.** `submit_and_wait(1)`. No `TIMEOUT` entries: `push_timeout` completes on any other completion, so it
 would have to be queued again every turn. The exceptions are turns in which nothing else might wake the worker in time:
 it stopped accepting (no descriptors left, or a stop), put a sweep off, or has no poll on its eventfd.
+
+**One wait does not bring all that is ready.** With `DEFER_TASKRUN` this kernel (6.18.44) runs at most 20 deferred polls
+and accepts per `io_uring_enter` that waits for one completion (counted in C: 200 ready sockets took 10 calls). The
+others queue, while connections that are read after their own `SEND` are served in every turn. Beside 256 busy
+connections a new one therefore waited 17 to 61 ms in 7 of 8 short runs, on `epoll` about 3. Phase 11 mends it: after a
+large turn the worker asks again without waiting.
 
 ### Without io_uring (phase 8)
 
@@ -465,7 +476,9 @@ never idle.
 
 Receive buffer, reply pool, templates, router and slots are allocated at start or when a connection count is reached
 for the first time. `std.sys.Uring` moves our buffers and reuses its slot vectors. Checked with
-`std.perf.heap_allocs()`, which counts per thread. A parked request borrows two buffers of the pool, and both come back
+`std.perf.heap_allocs()`, which counts per thread. What `/allocs` still shows now and then are queues of `std`, the queue of
+the jobs and the pool, which double when more is in flight than ever before: their number depends on the peak, not on
+the requests. A parked request borrows two buffers of the pool, and both come back
 with its reply. A decoded parameter is a `str` of its own, which allocates above 23 bytes.
 
 ## 12. Assumptions checked with Blood 0.0.30
@@ -505,5 +518,6 @@ Still **UNVERIFIED**:
 
 | Assumption | How to check | If it is wrong |
 |---|---|---|
+| Other kernels have the limit of 20 per wait too | `/tmp/blud/owner10/tw.c`, in phase 12 on GitHub's runner | Where there is no limit, the extra waits of phase 11 find nothing, and the worker stops them |
 | `pg` with a password (SCRAM) and with TLS, which need `crypto.awslc` and `tls.awslc` | When someone needs it | One connection thread behind a channel |
 | Docker's default profile blocks io_uring and allows what the fallback calls (`epoll`, `eventfd2`, `signalfd4`, `sendfile`), and a profile with the three calls gives the ring | `docker run` with `bench/app`, on a machine with a Docker daemon | The blocked call is in the message of `serve` or in `strace`; the README names it |
