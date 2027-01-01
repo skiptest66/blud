@@ -1,8 +1,8 @@
-/// The server Blud is measured against: `pkg/http`'s `App` on `serve_on`, one shard, no task pool,
-/// every option at its default, with the routes of `bench/table`. Same shape as `App.Ok` and
-/// `serve_http_fd` in the Blood repository's `bench/io-uring/src/server.blood`.
+/// The server Blud is measured against: `pkg/http`'s `App` on `serve_on`, every option at its default,
+/// with the routes of `bench/table`. Same shape as `App.Ok`, `serve_http_fd` and `run_http_shards` in
+/// the Blood repository's `bench/io-uring/src/server.blood`.
 ///
-/// Run: `rival PORT`, listening on 127.0.0.1.
+/// Run: `rival PORT [SHARDS]`, listening on 127.0.0.1. One shard is one thread without a task pool.
 namespace rival
 
 // The ids of `bench/table` that have their own reply.
@@ -53,31 +53,97 @@ priv layer App.Ok: http.App {
     }
 }
 
-priv fn serve(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
-    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1024 })?
+/// `SHARDS` listeners on one port. One shard alone takes it without `SO_REUSEPORT`.
+priv fn bind(port: u16, shards: u64) -> Vec<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    let listeners: Vec<std.os.Fd> = []
+    for _ in 0..shards {
+        let options = std.sys.ListenOptions { reuse_port: shards > 1, backlog: 1024 }
+        match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), options)) {
+            .Ok(fd) => listeners.push(move fd)
+            .Err(e) => {
+                listeners.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                fail e
+            }
+        }
+    }
+    listeners
+}
+
+/// One shard: the single-threaded reactor of `pkg/http` on its own listener. Returns only on a failure.
+priv fn shard(move listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     defer std.sys.Net.close_quiet(move listener)
-    provide { App.Ok } {
-        http.serve_on(listener, http.ServeOptions {}) { _ => .Continue }?
+    try {
+        provide { App.Ok } {
+            http.serve_on(listener, http.ServeOptions {}) { _ => .Continue }?
+        }
+    } catch {
+        _ => std.sys.Stdio.eprintln("rival: a shard stopped serving")
     }
 }
 
+/// The first listener's shard runs on the calling thread, each other one in a task of the pool.
+priv fn serve(move listeners: Vec<std.os.Fd>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let first = match (try listeners.pop()) {
+        .Ok(fd) => fd
+        .Err(_) => {
+            listeners.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+            return
+        }
+    }
+    let extra = listeners.len()
+    if extra == 0 {
+        listeners.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        shard(move first)
+        return
+    }
+    // A fork cannot take a captured `Fd`: each task receives its listener.
+    let inbox = std.sync.Channel.new<std.os.Fd>(extra)
+    listeners.drain_with { move fd =>
+        match inbox.send(move fd) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+        }
+    }
+    inbox.close()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..extra {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                match (try inbox.recv()) {
+                    .Ok(fd) => shard(move fd)
+                    .Err(_) => ()
+                }
+            }
+            tasks.push(move task)
+        }
+        shard(move first)
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    inbox.close_drain() { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args: Vec<str> = std.os.args()
-        let port: u16 = if args.len() == 1 { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
-        if port == 0 {
-            std.sys.Stdio.eprintln("usage: rival PORT")
+        let port: u16 = if args.len() >= 1 { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
+        let shards: u64 = if args.len() == 2 { std.num.parse_u64(args[1]) ?? 0 } else { 1 }
+        if port == 0 || shards == 0 || args.len() > 2 {
+            std.sys.Stdio.eprintln("usage: rival PORT [SHARDS]")
+            return 2
+        }
+        // A shard past the carriers would never run, and its connections would wait for ever.
+        if shards > 1 && shards > std.tasks.Tasks.carrier_limit() {
+            std.sys.Stdio.eprintln("rival: more shards than the task pool can run")
             return 2
         }
         std.sys.Process.ignore_sigpipe()
-        try {
-            serve(port)?
-            0
-        } catch {
-            _ => {
-                std.sys.Stdio.eprintln("rival: cannot serve on port $port")
-                1
-            }
+        match move (try bind(port, shards)) {
+            .Ok(listeners) => serve(move listeners)
+            .Err(_) => std.sys.Stdio.eprintln("rival: cannot serve on port $port")
         }
+        1
     }
 }
