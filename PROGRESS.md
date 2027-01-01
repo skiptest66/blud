@@ -19,7 +19,8 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 | 5b What applications still lack | done, measured and reviewed |
 | 5c First tagged release, with tests | done and CI is green, except for the tag: see "Next" |
 | 6 The last percent | done: both parts stopped by their rules |
-| 7 | outlined in PLAN.md |
+| 7 Files without a copy | in progress |
+| 8, 9 | outlined in PLAN.md |
 
 ## Done
 
@@ -38,7 +39,8 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 1. The tag `v0.1.0` on commit `0e0406fb00fe`. This session may push branches but not tags (403), so the user creates it on
    GitHub. Then check `blood pkg add github:skiptest66/blud@v0.1.0` from an empty directory and name the tag in README.md.
    The same check with a commit in place of the tag passed: it fetched, built and answered.
-2. What the owner decides after phase 6: phase 7 or what applications need next.
+2. Phase 7, files without a copy. It adds `std.sys.Fs` to the `needs` of `serve` and breaks v0.1.0 applications, so the
+   tag goes on its commit above, not on `main`.
 
 ## Phase 6, user-space path
 
