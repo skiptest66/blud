@@ -204,7 +204,7 @@ allows.
 | `src/` | The library |
 | `examples/hello/` | A small application |
 | `examples/items/` | A JSON API over SQLite, with a helper thread |
-| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks, `check.sh` what CI runs, `load.c` client, `run.sh` driver, `probe.c` C reference server |
+| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks, `check.sh` what CI runs, `load.c` client, `run.sh` driver, `headers.txt` browser headers for it, `micro/` `answer_all` without sockets, `probe.c` C reference server |
 
 ## Build and run
 

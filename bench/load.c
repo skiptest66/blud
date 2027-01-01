@@ -1,5 +1,7 @@
 // Closed-loop HTTP/1.1 keep-alive load generator: T epoll threads, C connections, P pipelined GETs.
 // With LOAD_BODY set in the environment, POSTs its value as `application/json` instead.
+// With LOAD_HEADERS set to a file, its lines are the request's header lines, `Host` included, in
+// place of the three default ones. `headers.txt` is the set the measurements use.
 // The first reply on each connection fixes the reply length; any later length change is an error.
 // Prints one line: requests/s, server CPU ns per request (utime+stime from /proc/PID/stat), p50/p99
 // batch latency. Server CPU per request stays meaningful even when this client is the bottleneck.
@@ -33,6 +35,22 @@ static int bucket(unsigned long us) {
 }
 static long bucket_us(int b) { return b < 4096 ? b : 4096 + (b - 4096) * 256L; }
 static void die(const char *w) { perror(w); exit(1); }
+// The non-empty lines of the file, each ended with CRLF.
+static const char *header_file(const char *name) {
+    static char out[4096];
+    char line[1024];
+    size_t n = 0;
+    FILE *f = fopen(name, "r");
+    if (!f) die(name);
+    while (fgets(line, sizeof line, f)) {
+        int len = strcspn(line, "\r\n");
+        if (!len) continue;
+        if (n + len + 3 > sizeof out) { fprintf(stderr, "headers too large\n"); exit(2); }
+        n += sprintf(out + n, "%.*s\r\n", len, line);
+    }
+    fclose(f);
+    return out;
+}
 static unsigned long now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ul + t.tv_nsec; }
 
 static int dial(void) {
@@ -93,9 +111,11 @@ int main(int argc, char **argv) {
     static char one[8192]; path_len = strlen(path);
     const char *body = getenv("LOAD_BODY");
     char extra[128] = "";
+    const char *file = getenv("LOAD_HEADERS");
+    const char *headers = file ? header_file(file) : "Host: localhost\r\nUser-Agent: load\r\nAccept: */*\r\n";
     if (body) snprintf(extra, sizeof extra, "Content-Type: application/json\r\nContent-Length: %zu\r\n", strlen(body));
-    int n = snprintf(one, sizeof one, "%s %s HTTP/1.1\r\nHost: localhost\r\nUser-Agent: load\r\nAccept: */*\r\n%s\r\n%s",
-                     body ? "POST" : "GET", path, extra, body ? body : "");
+    int n = snprintf(one, sizeof one, "%s %s HTTP/1.1\r\n%s%s\r\n%s",
+                     body ? "POST" : "GET", path, headers, extra, body ? body : "");
     if (n >= (int)sizeof one || (long)n * pipe_ > (long)sizeof req) { fprintf(stderr, "request too large\n"); return 2; }
     for (int i = 0; i < pipe_; i++) { memcpy(req + req_len, one, n); req_len += n; }
     int fd = dial(); static char first[1 << 18]; long got = 0;

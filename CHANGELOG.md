@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Framing headers are recognised with fewer instructions.
+
 ## v0.1.0
 
 First release: an HTTP/1.1 server framework for Blood 0.0.30 on io_uring. Needs only `std`.

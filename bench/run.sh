@@ -3,6 +3,8 @@
 #   bench/run.sh ROUNDS SECONDS "CLIENT_THREADS CONNS PIPELINE[;...]" NAME=COMMAND...
 # In COMMAND, %P becomes the port. SERVER_CPUS (default 0) and CLIENT_CPUS (default 1-3) set the pinning,
 # LOAD_PATH (default /) the path that is requested, LOAD_BODY (unset by default) a JSON body to POST there.
+# LOAD_HEADERS (unset by default) names a file whose lines replace the three default request headers:
+# bench/headers.txt holds what a browser sends.
 # LOAD_ALSO="CONNS PATH" runs a second client beside the first: one thread, no pipelining, 0.2 s longer.
 # Its row is NAME+, without CPU per request: the server's CPU belongs to both.
 #   bench/run.sh 14 0.7 "3 64 1;3 64 16" "floor=/tmp/blud/probe poll %P" "blud=/tmp/blud/bench %P 1"
@@ -16,7 +18,7 @@ read -r ALSO_CONNS ALSO_PATH <<< "${LOAD_ALSO:-}"
 HERE=$(cd "$(dirname "$0")" && pwd); BIN=$(mktemp -d); OUT=$BIN/out
 trap 'rm -rf "$BIN"' EXIT
 cc -O2 -pthread -o "$BIN/load" "$HERE/load.c" || exit 1
-echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) cpus, Linux $(uname -r), server cpus $SERVER_CPUS, client cpus $CLIENT_CPUS, $ROUNDS rounds of ${SECS}s, path $LOAD_PATH${LOAD_ALSO:+, also $LOAD_ALSO}"
+echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) cpus, Linux $(uname -r), server cpus $SERVER_CPUS, client cpus $CLIENT_CPUS, $ROUNDS rounds of ${SECS}s, path $LOAD_PATH${LOAD_HEADERS:+, headers $LOAD_HEADERS}${LOAD_ALSO:+, also $LOAD_ALSO}"
 ALSO_SECS=$(awk -v s="$SECS" 'BEGIN { print s + 0.2 }')
 for _ in $(seq "$ROUNDS"); do for load in "${LOADS[@]}"; do for c in "$@"; do
     PORT=$((PORT + 1)); name=${c%%=*}; cmd=${c#*=}

@@ -3,6 +3,58 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### Phase 6, user-space path: requests as a browser sends them
+
+`GET /users/42/posts/7` with the 13 header lines of `bench/headers.txt` (542 bytes), on the 40-route table. "v1" is the
+binary before this work, commit bc76e90. Micro is `answer_all` on 16 requests in memory, minimum ns per request, which
+repeats to about 0.1 ns: `bench/micro/build.sh /tmp/blud/micro/x && taskset -c 0 /tmp/blud/micro/x bench/headers.txt
+/users/42/posts/7`. Depth 16 is median server CPU ns per request, 14 rounds of 0.7 s, each contender twice.
+
+| Candidate | Micro | Depth 16 in `run.sh` | Decision |
+|---|---|---|---|
+| A. Framing names by 8-byte loads, not three `eq_ignore_ascii_case` (found by the profile) | 132.3 -> 117.9 | 439 / 426 against v1 452 / 498; reversed order 442 / 438 against 455 / 452 | **kept** |
+| B. One 32-byte window for several header lines | 117.9 -> 122.5 | not run | dropped, slower |
+| B. The same with a 64-byte mask, which needs 64 zero bytes of padding instead of 32 | 117.9 -> 110.4 | 422 / 434 against A 422 / 446 | dropped, within the noise |
+| B. One 16-bit compare for CRLF in place of four checks | 117.9 -> 128.2 | not run | dropped, slower |
+| C. `@inline(always)` on `child` and `end_length_line`, both called in the assembly despite `@inline` | 117.9 -> 116.4 | not run: 0.3% of the server's CPU per request, below what it resolves | dropped |
+| One reserved region per reply; a static-path table; `--pgo` | | | not tried: B and C gave nothing, which is the stop rule |
+
+At depth 16 A was 3 to 9% less CPU per request in three runs; the micro benchmark's 14 ns would be about 3%. The gap is
+near the noise of one run, but all six medians with A are below all five of v1 in those runs. At depth 1 no difference
+shows.
+
+Where the time went before A (callgrind on the micro benchmark, 2440 instructions per request): head parser 61%, of
+which the header line loop about 800 instructions and the `Connection: keep-alive` line about 430 in
+`eq_ignore_ascii_case`; route walk 25%; reply 7%. `answer_all` takes 50 ns with the three headers `load.c` sends by
+default, 109 ns with the browser set without its `Connection` line and 132 ns with it. This machine has no `perf`, so
+the server itself was not profiled; `answer_all` is about a quarter of its CPU per request at depth 16.
+
+The starting point, and the result, against `pkg/http`:
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /users/42/posts/7, headers bench/headers.txt
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     blud         14  4324 [3700-5550]         230968 [180138-270200]           461     1.00  102
+3 64 1     blud-again   14  4150 [3832-6630]         241276 [152955-260913]           462     1.00  102
+3 64 1     rival        14  7831 [7374-9317]         126127 [107306-135582]           838     1.00  102
+3 64 16    blud         14  486 [425-680]            2053960 [1469690-2351774]        884     0.99  102
+3 64 16    blud-again   14  504 [452-658]            1969328 [1519129-2212830]        991     1.00  102
+3 64 16    rival        14  1732 [1434-2211]         568518 [439303-687357]           2514    0.99  102
+```
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /users/42/posts/7, headers bench/headers.txt
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     blud         14  4086 [3419-8644]         244716 [115655-292464]           448     1.00  102
+3 64 1     blud-again   14  3800 [3445-5745]         261280 [174020-289624]           352     0.99  102
+3 64 1     v1           14  3998 [3393-6906]         250105 [142710-290438]           404     1.00  102
+3 64 1     rival        14  7534 [7109-10979]        131762 [92368-140623]            820     1.00  102
+3 64 16    blud         14  428 [417-594]            2337070 [1682639-2396684]        694     1.00  102
+3 64 16    blud-again   14  422 [411-590]            2342368 [1693842-2437172]        703     1.00  102
+3 64 16    v1           14  452 [428-560]            2213340 [1786153-2328037]        772     1.00  102
+3 64 16    rival        14  1870 [1671-2340]         519564 [421232-589905]           2622    0.99  102
+```
+
 ### Phase 6, socket patterns in the C probe
 
 `bench/probe.c reread+A+B`, on top of `reread`, which is Blud's pattern. Median CPU ns per request, 14 rounds of 0.7 s,

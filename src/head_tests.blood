@@ -79,6 +79,24 @@ test "keep-alive is the default of HTTP/1.1, unless a Connection header names cl
     }
 }
 
+test "the framing names are matched as eq_ignore_ascii_case matches them, whatever one byte is" {
+    for name in ["content-length", "transfer-encoding", "connection", "CONTENT-LENGTH", "TRANSFER-ENCODING", "CONNECTION"] {
+        for i in 0..name.len() {
+            for c in 0..256u64 {
+                let buf = padded(name)
+                buf.set(i, c.to_u8())
+                let got = match name.len() {
+                    14 => is_content_length(buf.view_of(), 0)
+                    17 => is_transfer_encoding(buf.view_of(), 0)
+                    _ => is_connection(buf.view_of(), 0)
+                }
+                let want = std.bytes.eq_ignore_ascii_case(buf.view_of(), 0, name.len(), name)
+                std.test.assert_eq("byte $i of $name as $c", got, want)
+            }
+        }
+    }
+}
+
 /// Request lines and header lines that must never be accepted, and the status each gets. Nothing
 /// is judged before 18 bytes are there, or 11 from the version on.
 priv fn bad_heads() -> Vec<(str, u16)> {

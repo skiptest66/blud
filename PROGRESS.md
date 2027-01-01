@@ -18,7 +18,7 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 | 5 Handlers that wait | done, measured and reviewed. The review fixes below are not in the measurements |
 | 5b What applications still lack | done, measured and reviewed |
 | 5c First tagged release, with tests | done and CI is green, except for the tag: see "Next" |
-| 6 The last percent | in progress |
+| 6 The last percent | done: both parts stopped by their rules |
 | 7 | outlined in PLAN.md |
 
 ## Done
@@ -38,8 +38,29 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 1. The tag `v0.1.0` on commit `0e0406fb00fe`. This session may push branches but not tags (403), so the user creates it on
    GitHub. Then check `blood pkg add github:skiptest66/blud@v0.1.0` from an empty directory and name the tag in README.md.
    The same check with a commit in place of the tag passed: it fetched, built and answered.
-2. Phase 6, user-space path: requests with ten headers, as browsers send. The socket path is closed: no pattern in the C
-   probe beat ours by the 10% of the stop rule (bench/RESULTS.md).
+2. What the owner decides after phase 6: phase 7 or what applications need next.
+
+## Phase 6, user-space path
+
+Both parts of phase 6 have stopped by their rules. The socket path: no pattern in the C probe beat ours by 10%.
+The user-space path, with the 13 header lines of `bench/headers.txt` (bench/RESULTS.md, top):
+
+- Kept: the three framing names are matched with 8-byte loads. `answer_all` went from 132.3 to 117.9 ns per request;
+  in `run.sh` at depth 16 3 to 9% less CPU in three runs, near the noise.
+- Dropped: the 32-byte window (slower), a 64-byte mask of line ends (7.5 ns in the micro benchmark, nothing in
+  `run.sh`), one CRLF compare (slower) and `@inline(always)` (1.5 ns).
+- Not tried: one reserved region per reply (the reply is 7% of the instructions), a static-path table (a parameter
+  route like the measured one would only miss in it first) and `--pgo`.
+- `blud` against `pkg/http` with these headers: 422 to 428 against 1870 ns at depth 16, 3800 to 4086 against 7534 ns
+  at 64 connections.
+- `bench/check.sh` passes: 48 tests, 7 of them also with `--fuzz 100`, and the five accept modes.
+
+Deviations:
+
+- The kept change is not one of PLAN.md's candidates: the profile showed it first.
+- No `perf` on this machine, so the profile is callgrind on the micro benchmark, not the server under load.
+- New: `LOAD_HEADERS` in `bench/load.c`, `bench/headers.txt`, `bench/micro/` and a test in `src/head_tests.blood` that
+  holds the new matchers to `eq_ignore_ascii_case` on every one-byte change of each name.
 
 ## Phase 5c
 
@@ -375,6 +396,8 @@ Intel Xeon 2.30 GHz, 4 virtual CPUs, loopback, in ns. The two Blud numbers are t
 
 | Load | Blud | `pkg/http` | Commit |
 |---|---|---|---|
+| `/users/42/posts/7` with 13 browser headers, 1 core, 64 connections, 16 pipelined | 428 / 422 | 1870 | after bc76e90 |
+| the same, not pipelined | 4086 / 3800 | 7534 | after bc76e90 |
 | `/`, 1 core, 64 connections | 3498 / 3576 | 6675 | d4be1f4 |
 | `/`, 1 core, 64 connections, 16 pipelined | 271 / 296 | 548 | d4be1f4 |
 | `/users/42/posts/7`, 1 core, 64 connections, 16 pipelined | 302 / 306 | 663 | d4be1f4 |

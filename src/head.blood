@@ -154,12 +154,30 @@ priv fn is_name_byte(c: u8) -> bool {
     (low >= 'a' && low <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
 }
 
+/// Whether `content-length` is at `at`, in any case. As in the two below, `0x20` is set only where the
+/// name has a letter: it would also make a CR equal to `-`.
+priv fn is_content_length(buf: [u8], at: u64) -> bool {
+    (std.bytes.load_u64_le(buf, at) | 0x0020_2020_2020_2020u64) == 0x2d74_6e65_746e_6f63u64
+        && (std.bytes.load_u64_le(buf, at + 6) | 0x2020_2020_2020_0020u64) == 0x6874_676e_656c_2d74u64
+}
+
+priv fn is_transfer_encoding(buf: [u8], at: u64) -> bool {
+    (std.bytes.load_u64_le(buf, at) | 0x2020_2020_2020_2020u64) == 0x7265_6673_6e61_7274u64
+        && (std.bytes.load_u64_le(buf, at + 8) | 0x2020_2020_2020_2000u64) == 0x6e69_646f_636e_652du64
+        && (buf[at + 16] | 0x20u8) == 'g'
+}
+
+priv fn is_connection(buf: [u8], at: u64) -> bool {
+    (std.bytes.load_u64_le(buf, at) | 0x2020_2020_2020_2020u64) == 0x6974_6365_6e6e_6f63u64
+        && (std.bytes.load_u16_le(buf, at + 8) | 0x2020u16) == 0x6e6fu16
+}
+
 /// Applies the line `buf[line..e]` to `framing` if it names a framing header. Returns the status
 /// that refuses the request, or 0.
 priv fn note_header(buf: [u8], line: u64, e: u64, mut framing: Framing, max_body: u64) -> u16 {
-    let length = std.bytes.eq_ignore_ascii_case(buf, line, line + 14, "content-length")
-    let coding = std.bytes.eq_ignore_ascii_case(buf, line, line + 17, "transfer-encoding")
-    let connection = std.bytes.eq_ignore_ascii_case(buf, line, line + 10, "connection")
+    let length = is_content_length(buf, line)
+    let coding = is_transfer_encoding(buf, line)
+    let connection = is_connection(buf, line)
     let colon = line + if length { 14 } else if coding { 17 } else if connection { 10 } else { return 0 }
     let next = buf[colon]
     // A longer name is another header. Anything else after a framing name is refused.
