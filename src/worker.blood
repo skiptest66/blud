@@ -23,6 +23,8 @@ priv linear struct Loop {
     /// Takes the requests of `Res.later` to the helpers.
     jobs: std.sync.Sink<Job>
     port: std.sync.Shared<Port>
+    /// The poll for finished jobs is queued.
+    waking: bool = false
     /// The sweep of the last tick was put off.
     late: bool = false
 }
@@ -91,10 +93,10 @@ priv fn shut_down(move w: Loop) needs { std.sys.Net } {
 /// Turns the ring until `io_uring_enter` fails.
 priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs { std.sys.Net, std.sys.Clock } {
     arm_accept(mut w)
-    arm_wake(mut w.ring, w.port)
     loop {
-        // A paused accept and a late sweep wait for the next second, and nothing else may wake the worker.
-        if !w.accepting || w.late { let _ = w.ring.push_timeout(500_000_000, user_data(OP_TIMER, 0, 0)) }
+        if !w.waking { w.waking = arm_wake(mut w.ring, w.port) }
+        // These wait for a later turn, and nothing else may wake the worker.
+        if !w.accepting || !w.waking || w.late { let _ = w.ring.push_timeout(500_000_000, user_data(OP_TIMER, 0, 0)) }
         let rc = w.ring.submit_and_wait(1)
         if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
             return std.sys.io_of(-rc, "io_uring_enter")
@@ -109,7 +111,10 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs 
             if op >= OP_ACCEPT {
                 // A timer only ends the wait: `res_tick` does the rest.
                 if op == OP_ACCEPT { accepted(mut w, c.res) }
-                if op == OP_WAKE { finished(mut w) }
+                if op == OP_WAKE {
+                    w.waking = false
+                    finished(mut w)
+                }
                 continue
             }
             let slot = c.user_data & 0xffff_ffff
@@ -124,7 +129,8 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs 
         w.ring.commit_cq()
         if ticked {
             // After a silence the requests that end it are still arriving: sweep a second later.
-            w.late = w.res.second - before > 1
+            // Only once, because a handler may block for that long every time.
+            w.late = !w.late && w.res.second - before > 1
             if !w.late { sweep(mut w, handle) }
         }
     }

@@ -14,9 +14,10 @@ Phases 1 to 3 and 5 are written: `blood check` passes, `blood lint` has no findi
 | 1 One worker that serves HTTP | coded and reviewed, findings fixed. Acceptance 1 to 4 pass. Item 5, the benchmark, ran before the fixes |
 | 2 Routes, handlers that do I/O, lasting connections | done and reviewed, findings fixed. Measured before the fixes |
 | 3 JSON and large replies | done, measured and reviewed, findings fixed. Measured before the fixes |
-| 4 Several workers | done, exit test passed. Review is running |
-| 5 Handlers that wait | coded, acceptance and exit tests pass. Review is running |
-| 5b, 6, 7 | outlined in PLAN.md |
+| 4 Several workers | done, measured and reviewed |
+| 5 Handlers that wait | done, measured and reviewed. The review fixes below are not in the measurements |
+| 5b What applications still lack | next |
+| 6, 7 | outlined in PLAN.md |
 
 ## Done
 
@@ -32,9 +33,8 @@ Phases 1 to 3 and 5 are written: `blood check` passes, `blood lint` has no findi
 
 ## Next
 
-1. Review of phases 4 and 5, and fixes.
-2. Phase 5b, one commit per item.
-3. Phase 6.
+1. Phase 5b, one commit per item.
+2. What PLAN.md decides after it: phase 6 or a first tagged release with tests.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
@@ -256,6 +256,13 @@ Also tried then, without a crash: pipelining up to the 256 KiB reply limit, rese
 requests, 2,000 connections at once, a 1 MiB body, running out of descriptors (`ulimit -n`, accepting resumes),
 and the `shutdown` fallback of `start_close`. Not run: the "io_uring is unavailable" exit and a failing
 `Thread.spawn`.
+
+## Phases 4 and 5 review
+
+- `examples/items` answered 500 to about 1% of the reads beside writes (`Busy`). It now sets a busy timeout: 69,637
+  reads beside 43,279 inserts in 15 s gave no 500.
+- A handler that blocks for over a second each time kept the idle sweep off for ever. It is now put off once.
+- A wake-up poll that the ring refuses is queued again on the next turn (`waking` in `worker.blood`). Not reproduced.
 
 ## Measured numbers
 

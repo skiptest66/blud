@@ -51,14 +51,9 @@ priv fn job_finish(slot: u64, move req: std.bytes.Bytes, move out: std.bytes.Byt
     port_release(move port)
 }
 
-/// Queues the poll that reports finished jobs. It fires once.
-priv fn arm_wake(mut ring: std.sys.Uring, port: std.sync.Shared<Port>) {
-    std.sync.Shared.with<Port, ()>(port) { p =>
-        if !ring.push_poll_wake(p.wake, user_data(OP_WAKE, 0, 0)) {
-            let _ = ring.submit_and_wait(0)
-            let _ = ring.push_poll_wake(p.wake, user_data(OP_WAKE, 0, 0))
-        }
-    }
+/// Queues the poll that reports finished jobs, and says whether the ring took it. It fires once.
+priv fn arm_wake(mut ring: std.sys.Uring, port: std.sync.Shared<Port>) -> bool {
+    std.sync.Shared.with<Port, bool>(port) { p => ring.push_poll_wake(p.wake, user_data(OP_WAKE, 0, 0)) }
 }
 
 /// Hands the request in `res.parked` to the helpers, with the replies that go before its own.
@@ -109,7 +104,6 @@ priv fn finished(mut w: Loop) needs { std.sys.Net } {
         w.conns[slot].last = close
         push_reply(mut w, slot, move out, 0)
     }
-    arm_wake(mut w.ring, w.port)
 }
 
 /// What one helper thread serves with. The application's helper function gets it.

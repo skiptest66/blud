@@ -27,7 +27,12 @@ priv fn no_database() -> std.sys.IoError {
 priv fn open_db(writes: bool) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
     for _ in 0..100 {
         match move if writes { try bsqlite.Database.open_rw(PATH) } else { try bsqlite.Database.open(PATH) } {
-            .Ok(db) => return .Some(move db)
+            .Ok(got) => {
+                let db = move got
+                // Without it a read beside a write fails with `Busy`.
+                db.set_busy_timeout(std.time.millis(100))
+                return .Some(move db)
+            }
             .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(10))
             .Err(_) => return .None
         }
