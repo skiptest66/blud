@@ -29,6 +29,7 @@ pub linear struct Worker {
     priv jobs: std.sync.Sink<Job>
     priv port: std.sync.Shared<Port>
     priv files: Vec<File>
+    priv opened: std.sync.Shared<Opened>
 }
 
 /// This worker's number, from 0.
@@ -44,7 +45,8 @@ pub fn Worker.run(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), st
 
 /// For a worker function that cannot start.
 pub fn Worker.close(move w: Worker) needs { std.sys.Net } {
-    let Worker { listener, jobs, port, .. } = move w
+    let Worker { listener, jobs, port, opened, .. } = move w
+    release_opened(move opened)
     jobs.release()
     port_release(move port)
     std.sys.Net.close_quiet(move listener)
@@ -180,7 +182,7 @@ priv fn start_workers(
     mut listeners: Vec<std.os.Fd>,
     sink: std.sync.Sink<Job>,
     worker: (move Worker) -> Result<(), std.sys.IoError>,
-    files: Vec<File>,
+    site: Site,
     mut ports: Vec<std.sync.Shared<Port>>,
     mut threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
     mut failure: Option<std.sys.IoError>,
@@ -202,7 +204,7 @@ priv fn start_workers(
             }
             .Some(port) => {
                 ports.push(port.share())
-                let args = Worker { id, listener: move listener, options, routes: routes.clone(), jobs: sink.share(), port: move port, files: files.clone() }
+                let args = Worker { id, listener: move listener, options, routes: routes.clone(), jobs: sink.share(), port: move port, files: site.files.clone(), opened: site.opened.share() }
                 // `worker` itself is the entry: a thread entry captures nothing, callbacks included.
                 match std.sys.Thread.spawn(move args, worker) {
                     .Ok(t) => threads.push(move t)
@@ -228,12 +230,19 @@ pub fn serve_with(
     needs { std.sys.Net, std.sys.Threads, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError }
 {
     if routes.bad is .Some(pattern) { fail std.sys.IoError { kind: .Invalid, path: pattern.clone() } }
-    let files = load_files(routes.dir)?
-    let listeners = bind_all(options, std.num.max(options.workers, 1))?
+    let site = load_site(routes.dir)?
+    let listeners = match (try bind_all(options, std.num.max(options.workers, 1))) {
+        .Ok(bound) => bound
+        .Err(e) => {
+            release_site(move site)
+            fail e
+        }
+    }
     // Before any thread starts, because threads inherit the blocked signals.
     let signals = std.sys.Signals.open([.Term, .Int]) catch {
         std.sys.IoError { kind, path } => {
             close_listeners(move listeners)
+            release_site(move site)
             fail std.sys.IoError { kind, path }
         }
     }
@@ -244,7 +253,7 @@ pub fn serve_with(
     let helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>> = []
     let failure: Option<std.sys.IoError> = .None
     start_helpers(options.helpers, jobs, routes, helper, mut helpers, mut failure)
-    start_workers(options, routes, mut listeners, sink, worker, files, mut ports, mut threads, mut failure)
+    start_workers(options, routes, mut listeners, sink, worker, site, mut ports, mut threads, mut failure)
     close_listeners(move listeners)
     sink.release()
     // A server that could not start whole does not start at all.
@@ -264,6 +273,7 @@ pub fn serve_with(
         job_finish(slot, move req, move out, true, move port)
     }
     ports.drain_with { move port => port_release(move port) }
+    release_site(move site)
     if failure is .Some(e) { fail e }
 }
 

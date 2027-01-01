@@ -2,7 +2,7 @@
 namespace blud
 
 priv fn row(name: str) -> File {
-    File { name: name.clone(), etag: "", lines: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+    File { name: name.clone(), etag: "", lines: std.bytes.Bytes.new(), len: 0, body: std.bytes.Bytes.new(), fd: NO_FILE }
 }
 
 test "every name of tables of 0 to 20 files is found, and no other" {

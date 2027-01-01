@@ -9,9 +9,10 @@ import random
 import sys
 
 KB = 1024
-# Name and length. `big.bin` is far over what the socket buffers take.
+# Name and length. `big.bin` is far over what the socket buffers take. `step.bin` is one `sendfile` step
+# and a little, so its last piece goes through the ring.
 FILES = {"zero": 0, "one.txt": 1, "small.bin": 36 * KB, "large.bin": 36 * KB + 1, "f100.txt": 100 * KB,
-         "big.bin": 20 * KB * KB, "sub/dir/app.js": 3000, "sub/dir/app.js.br": 700, "sub/dir/app.js.gz": 900,
+         "big.bin": 20 * KB * KB, "step.bin": KB * KB + 1000, "sub/dir/app.js": 3000, "sub/dir/app.js.br": 700, "sub/dir/app.js.gz": 900,
          "with space.txt": 100, ".secret": 10}
 BENCH = {f"f{kb}.txt": kb * KB for kb in (16, 40, 56, 100, 240)}
 

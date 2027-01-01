@@ -2,7 +2,9 @@
 /// with the routes of `bench/table`. Same shape as `App.Ok`, `serve_http_fd` and `run_http_shards` in
 /// the Blood repository's `bench/io-uring/src/server.blood`.
 ///
-/// Run: `rival PORT [SHARDS]`, listening on 127.0.0.1. One shard is one thread without a task pool.
+/// Run: `rival PORT [SHARDS [DIR]]`, listening on 127.0.0.1. One shard is one thread without a task pool.
+/// With `DIR`, `/file/*name` answers the file of that directory, which `http.serve_file` reads for each
+/// request.
 namespace rival
 
 // The ids of `bench/table` that have their own reply.
@@ -12,6 +14,7 @@ priv const ROUTE_JSON: u32 = 4
 priv const ROUTE_BIG: u32 = 5
 // `pkg/http` refuses two routes with one id, so `POST /json` has its own, past the table.
 priv const ROUTE_DECODE: u32 = 40
+priv const ROUTE_FILE: u32 = 41
 
 priv fn decoded(req: http.Request) -> http.Response {
     match (try req.json<table.Page>()) {
@@ -24,15 +27,19 @@ priv fn decoded(req: http.Request) -> http.Response {
     }
 }
 
-priv layer App.Ok: http.App {
+/// `dir` is empty for a server without files.
+priv layer App.Ok(dir: str): http.App needs { std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let patterns = table.patterns()
         for i in 0..patterns.len() { b.add(.Get, patterns[i], i.to_u32())? }
         b.add(.Post, "/json", ROUTE_DECODE)?
+        b.add(.Get, "/file/*name", ROUTE_FILE)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         let id = req.route_id()
-        if id == ROUTE_OK {
+        if id == ROUTE_FILE && !dir.is_empty() {
+            http.serve_file(std.path.OsPath.from_str(dir), req.param(0) ?? "", req)
+        } else if id == ROUTE_OK {
             http.Response.text(200, "ok")
         } else if id == ROUTE_POST {
             http.Response.text(200, req.param(1) ?? "")
@@ -70,10 +77,12 @@ priv fn bind(port: u16, shards: u64) -> Vec<std.os.Fd> needs { std.sys.Net } fai
 }
 
 /// One shard: the single-threaded reactor of `pkg/http` on its own listener. Returns only on a failure.
-priv fn shard(move listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+priv fn shard(move listener: std.os.Fd, dir: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+{
     defer std.sys.Net.close_quiet(move listener)
     try {
-        provide { App.Ok } {
+        provide { App.Ok(dir.clone()) } {
             http.serve_on(listener, http.ServeOptions {}) { _ => .Continue }?
         }
     } catch {
@@ -82,8 +91,8 @@ priv fn shard(move listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.s
 }
 
 /// The first listener's shard runs on the calling thread, each other one in a task of the pool.
-priv fn serve(move listeners: Vec<std.os.Fd>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+priv fn serve(move listeners: Vec<std.os.Fd>, dir: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
 {
     let first = match (try listeners.pop()) {
         .Ok(fd) => fd
@@ -95,7 +104,7 @@ priv fn serve(move listeners: Vec<std.os.Fd>)
     let extra = listeners.len()
     if extra == 0 {
         listeners.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
-        shard(move first)
+        shard(move first, dir)
         return
     }
     // A fork cannot take a captured `Fd`: each task receives its listener.
@@ -113,13 +122,13 @@ priv fn serve(move listeners: Vec<std.os.Fd>)
         for _ in 0..extra {
             let task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 match (try inbox.recv()) {
-                    .Ok(fd) => shard(move fd)
+                    .Ok(fd) => shard(move fd, dir)
                     .Err(_) => ()
                 }
             }
             tasks.push(move task)
         }
-        shard(move first)
+        shard(move first, dir)
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
     inbox.close_drain() { move fd => std.sys.Net.close_quiet(move fd) }
@@ -129,9 +138,10 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args: Vec<str> = std.os.args()
         let port: u16 = if args.len() >= 1 { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
-        let shards: u64 = if args.len() == 2 { std.num.parse_u64(args[1]) ?? 0 } else { 1 }
-        if port == 0 || shards == 0 || args.len() > 2 {
-            std.sys.Stdio.eprintln("usage: rival PORT [SHARDS]")
+        let shards: u64 = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 0 } else { 1 }
+        let dir: str = if args.len() == 3 { args[2].clone() } else { "" }
+        if port == 0 || shards == 0 || args.len() > 3 {
+            std.sys.Stdio.eprintln("usage: rival PORT [SHARDS [DIR]]")
             return 2
         }
         // A shard past the carriers would never run, and its connections would wait for ever.
@@ -141,7 +151,7 @@ pub fn main() -> u8 {
         }
         std.sys.Process.ignore_sigpipe()
         match move (try bind(port, shards)) {
-            .Ok(listeners) => serve(move listeners)
+            .Ok(listeners) => serve(move listeners, dir)
             .Err(_) => std.sys.Stdio.eprintln("rival: cannot serve on port $port")
         }
         1

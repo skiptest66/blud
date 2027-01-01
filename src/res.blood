@@ -38,6 +38,10 @@ pub struct Res {
     priv rejected: bool = false
     /// The table that `file` looks in, sorted by name.
     priv files: Vec<File> = []
+    /// The file behind the last reply of `out`.
+    priv part: Part = Part {}
+    /// Whether the reply with `part` ends the connection.
+    priv ends: bool = false
 }
 
 priv fn content_type(kind: Kind) -> str {

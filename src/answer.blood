@@ -6,7 +6,7 @@ priv const MAX_HEAD: u64 = 16_384
 priv const REPLY_LIMIT: u64 = 262_144
 
 /// Answers every whole request in `buf[0..to]`, up to one that closes or is handed to a helper.
-/// Returns the bytes used, whether nothing more may be parsed before the replies are out (a close,
+/// Returns the bytes used, whether the connection may not be read on after the replies (a close,
 /// or a request for a helper), and whether the rest may be looked at without reading more: requests
 /// are left unparsed, or the head of the next one is whole and its body is not.
 priv fn answer_all(routes: Routes, buf: [u8], to: u64, max_body: u64, mut res: Res, handle: (Req, mut Res) -> ()) -> (u64, bool, bool) {
@@ -41,9 +41,10 @@ priv fn answer_all(routes: Routes, buf: [u8], to: u64, max_body: u64, mut res: R
                     res_unmatched(mut res, routes, m.leaf)
                 }
                 res_finish(mut res)
-                // The request asked for the close, `Res.write` broke the queued replies, or a helper
-                // answers this one.
+                // The request asked for the close, `Res.write` broke the queued replies, a helper
+                // answers this one, or a file goes behind the replies.
                 if res.close {
+                    if res.part.fd != NO_FILE { return (next, res.ends, next < to) }
                     if !res.later { return (next, true, false) }
                     res.parked.push_bytes(buf[at..next])
                     return (next, true, next < to)

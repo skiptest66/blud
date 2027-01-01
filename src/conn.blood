@@ -39,6 +39,8 @@ priv struct Conn {
     gentle: bool = false
     /// The sending side is shut and what arrives is dropped.
     lingering: bool = false
+    /// The file behind the reply in flight.
+    part: Part = Part {}
 }
 
 /// `op << 56 | gen << 32 | slot`, below `std.sys.URING_USER_DATA_MAX`.
@@ -81,6 +83,7 @@ priv fn close_slot(mut conns: Vec<Conn>, mut free: Vec<u32>, slot: u64) needs { 
     conns[slot].resume = false
     conns[slot].gentle = false
     conns[slot].lingering = false
+    conns[slot].part = Part {}
     free.push(slot.to_u32())
 }
 

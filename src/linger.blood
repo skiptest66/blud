@@ -17,9 +17,14 @@ priv fn resume_later(mut w: Loop, slot: u64) -> bool {
 }
 
 /// The turn that `resume_later` asked for. A busy slot is read when its reply is out.
-priv fn resumed(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
+priv fn resumed(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.sys.Net, std.sys.Fs } {
     w.conns[slot].resume = false
     if !w.conns[slot].busy && !w.conns[slot].closing { pump(mut w, slot, handle) }
+}
+
+/// Ends a connection whose last reply is out.
+priv fn end_last(mut w: Loop, slot: u64) needs { std.sys.Net } {
+    if w.conns[slot].gentle { start_linger(mut w, slot) } else { start_close(mut w, slot) }
 }
 
 /// Shuts the sending side after the last reply and drops what the client still sends: closing with

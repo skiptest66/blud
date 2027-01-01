@@ -1,7 +1,8 @@
 #!/bin/bash
 # Interleaved benchmark. Every round runs every contender once per load, each in a fresh process.
-#   bench/run.sh ROUNDS SECONDS "CLIENT_THREADS CONNS PIPELINE[;...]" NAME=COMMAND...
-# In COMMAND, %P becomes the port. SERVER_CPUS (default 0) and CLIENT_CPUS (default 1-3) set the pinning,
+#   bench/run.sh ROUNDS SECONDS "CLIENT_THREADS CONNS PIPELINE[;...]" NAME[@PATH]=COMMAND...
+# In COMMAND, %P becomes the port. A contender with @PATH is asked for that path instead of LOAD_PATH; the
+# path may not hold a `=`. SERVER_CPUS (default 0) and CLIENT_CPUS (default 1-3) set the pinning,
 # LOAD_PATH (default /) the path that is requested, LOAD_BODY (unset by default) a JSON body to POST there.
 # LOAD_HEADERS (unset by default) names a file whose lines replace the three default request headers:
 # bench/headers.txt holds what a browser sends.
@@ -15,19 +16,22 @@ ROUNDS=$1 SECS=$2; IFS=';' read -ra LOADS <<< "$3"; shift 3
 SERVER_CPUS=${SERVER_CPUS:-0} CLIENT_CPUS=${CLIENT_CPUS:-1-3} PORT=${PORT:-$((20000 + RANDOM % 8000))}
 LOAD_PATH=${LOAD_PATH:-/}
 read -r ALSO_CONNS ALSO_PATH <<< "${LOAD_ALSO:-}"
+PATHS=
+for c in "$@"; do label=${c%%=*}; if [[ $label == *@* ]]; then PATHS="$PATHS ${label%%@*}=${label#*@}"; fi; done
 HERE=$(cd "$(dirname "$0")" && pwd); BIN=$(mktemp -d); OUT=$BIN/out
 trap 'rm -rf "$BIN"' EXIT
 cc -O2 -pthread -o "$BIN/load" "$HERE/load.c" || exit 1
-echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) cpus, Linux $(uname -r), server cpus $SERVER_CPUS, client cpus $CLIENT_CPUS, $ROUNDS rounds of ${SECS}s, path $LOAD_PATH${LOAD_HEADERS:+, headers $LOAD_HEADERS}${LOAD_ALSO:+, also $LOAD_ALSO}"
+echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) cpus, Linux $(uname -r), server cpus $SERVER_CPUS, client cpus $CLIENT_CPUS, $ROUNDS rounds of ${SECS}s, path $LOAD_PATH${PATHS:+, paths$PATHS}${LOAD_HEADERS:+, headers $LOAD_HEADERS}${LOAD_ALSO:+, also $LOAD_ALSO}"
 ALSO_SECS=$(awk -v s="$SECS" 'BEGIN { print s + 0.2 }')
 for _ in $(seq "$ROUNDS"); do for load in "${LOADS[@]}"; do for c in "$@"; do
-    PORT=$((PORT + 1)); name=${c%%=*}; cmd=${c#*=}
+    PORT=$((PORT + 1)); label=${c%%=*}; cmd=${c#*=}; name=${label%%@*}
+    path=$LOAD_PATH; if [[ $label == *@* ]]; then path=${label#*@}; fi
     taskset -c "$SERVER_CPUS" ${cmd//%P/$PORT} > /dev/null 2>&1 & pid=$!
     sleep 0.2
     if [ -n "$ALSO_CONNS" ]; then
         env -u LOAD_BODY taskset -c "$CLIENT_CPUS" "$BIN/load" "$PORT" "$pid" 1 "$ALSO_CONNS" 1 "$ALSO_SECS" "$ALSO_PATH" > "$BIN/also" 2>&1 & also=$!
     fi
-    row=$(taskset -c "$CLIENT_CPUS" "$BIN/load" "$PORT" "$pid" $load "$SECS" "$LOAD_PATH" 2>&1)
+    row=$(taskset -c "$CLIENT_CPUS" "$BIN/load" "$PORT" "$pid" $load "$SECS" "$path" 2>&1)
     echo "$load|$name|$row" >> "$OUT"
     if [ -n "$ALSO_CONNS" ]; then wait "$also"; echo "$load|$name+|$(cat "$BIN/also")" >> "$OUT"; fi
     kill "$pid" 2> /dev/null; wait "$pid" 2> /dev/null

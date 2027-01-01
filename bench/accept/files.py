@@ -1,8 +1,11 @@
 """`files`: what `Res.file` sends. Starts the app itself, on a directory that `www.py` writes."""
+import os
 import pathlib
 import re
-import subprocess
+import select
+import socket
 import tempfile
+import time
 import urllib.parse
 
 import www
@@ -13,7 +16,7 @@ from stop import Server
 TEXT = b"text/plain; charset=utf-8"
 BYTES = b"application/octet-stream"
 TYPES = {"zero": BYTES, "one.txt": TEXT, "small.bin": BYTES, "large.bin": BYTES, "f100.txt": TEXT,
-         "big.bin": BYTES, "link.txt": TEXT, "sub/dir/app.js": b"text/javascript; charset=utf-8",
+         "big.bin": BYTES, "step.bin": BYTES, "link.txt": TEXT, "sub/dir/app.js": b"text/javascript; charset=utf-8",
          "sub/dir/app.js.br": BYTES, "sub/dir/app.js.gz": b"application/gzip", "with space.txt": TEXT}
 
 
@@ -95,6 +98,18 @@ def check_pipeline(s, f, root, base="/file/"):
     print(f"ok  {len(wants)} requests for /, files and a miss written at once by {base}: whole, in order, then the end")
 
 
+def check_many(s, f, root):
+    """More files at once than one turn sends, and then the sending side shut."""
+    want = (root / "large.bin").read_bytes()
+    s.sendall(b"GET /file/large.bin HTTP/1.1\r\n\r\n" * 40)
+    s.shutdown(socket.SHUT_WR)
+    for i in range(40):
+        head_of(f)
+        assert f.read(len(want)) == want, i
+    assert f.read() == b""
+    print("ok  40 large files asked at once before a shutdown of the sender: all arrive, then the end")
+
+
 def check_allocs(s, f, root):
     """No allocation per file on a warm worker."""
     kinds = [(b"/file/one.txt", b""), (b"/file/f100.txt", b""), (b"/file/large.bin", b""), (b"/file/nope", b""),
@@ -107,13 +122,22 @@ def check_allocs(s, f, root):
         for _ in range(times):
             get(s, f, b"/file/f100.txt", method=b"HEAD")
 
+    big = (root / "big.bin").read_bytes()
+
+    def whole():
+        # Too much for the socket buffers, so pieces of it go through the ring.
+        for _ in range(20):
+            assert get(s, f, b"/file/big.bin")[2] == big
+
     run(50)
+    whole()
     allocs(s, f)
     before = allocs(s, f)
     run(2000)
+    whole()
     grew = allocs(s, f) - before
     assert grew == 0, f"/allocs rose by {grew}"
-    print(f"ok  /allocs rose by 0 over 2000 requests of each of {len(kinds) + 1} kinds")
+    print(f"ok  /allocs rose by 0 over 2000 requests of each of {len(kinds) + 1} kinds and 20 of 20 MB")
 
 
 def check_missing(app):
@@ -129,9 +153,164 @@ def connect(server):
     return s, s.makefile("rb")
 
 
+GET_BIG = b"GET /file/big.bin HTTP/1.1\r\nHost: x\r\n\r\n"
+
+
+def open_files(server):
+    return len(os.listdir(f"/proc/{server.process.pid}/fd"))
+
+
+def idle_files(server):
+    """The descriptors the server has once their number has stopped changing."""
+    count, same = open_files(server), 0
+    while same < 5:
+        time.sleep(0.05)
+        now = open_files(server)
+        count, same = now, same + 1 if now == count else 0
+    return count
+
+
+def settles(server, want, within, meanwhile=lambda: None):
+    """Waits until the server has `want` descriptors, and gives the seconds that took."""
+    start = time.monotonic()
+    while open_files(server) != want:
+        assert time.monotonic() - start < within, f"{open_files(server)} descriptors, not {want}"
+        meanwhile()
+        time.sleep(0.05)
+    return time.monotonic() - start
+
+
+def check_leavers(server):
+    before = idle_files(server)
+    for _ in range(10):
+        clients = [server.dial() for _ in range(30)]
+        for s in clients:
+            s.sendall(GET_BIG)
+        for i, s in enumerate(clients):
+            assert s.recv(65536)
+            if i % 2:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+            s.close()
+    settles(server, before, 5)
+    s, f = connect(server)
+    with s, f:
+        assert get(s, f, b"/")[2] == b"ok"
+    settles(server, before, 5)
+    print("ok  300 clients that leave in the middle of 20 MB, half with a reset: answers, no descriptor is left")
+
+
+def check_neighbour(server, root):
+    """A download takes the worker's turns one at a time."""
+    size = (root / "big.bin").stat().st_size
+    slowest, got = 0.0, 0
+    s, f = connect(server)
+    with s, f, server.dial() as load:
+        load.sendall(GET_BIG)
+        while got < size:
+            s.sendall(GET)
+            asked = time.monotonic()
+            answered = False
+            while not answered:
+                for ready in select.select([load, s], [], [], 1)[0]:
+                    if ready is s:
+                        assert reply(f)[0] == 200
+                        slowest = max(slowest, time.monotonic() - asked)
+                        answered = True
+                    else:
+                        data = load.recv(1 << 20)
+                        assert data, "the download ended early"
+                        got += len(data)
+    assert slowest < 0.05, f"`/` waited {slowest * 1000:.0f} ms"
+    print(f"ok  20 MB arrive while another connection asks for / without pause: {slowest * 1000:.1f} ms at worst")
+
+
+def check_silent(app, root):
+    """With `idle_secs` 2: clients that ask and never read."""
+    server = Server(app, idle=2, directory=(str(root),)).ready()
+    s, f = connect(server)
+    with s, f:
+        assert get(s, f, b"/")[2] == b"ok"
+        before = idle_files(server)
+        clients = [server.dial() for _ in range(50)]
+        for c in clients:
+            c.sendall(GET_BIG)
+
+        def ask_root():
+            assert get(s, f, b"/")[2] == b"ok"
+
+        ask_root()
+        took = settles(server, before, 5, ask_root)
+    for c in clients:
+        c.close()
+    server.end(server.signal())
+    print(f"ok  50 clients that ask for 20 MB and do not read: / is answered, and they are closed after {took:.1f} s")
+
+
+def slow_read(s, f, length, every=lambda got: None):
+    """The body of one reply, read at some 6 MB a second."""
+    got = bytearray()
+    while len(got) < length:
+        data = f.read(min(65536, length - len(got)))
+        if not data:
+            break
+        got += data
+        every(len(got))
+        time.sleep(0.01)
+    return bytes(got)
+
+
+def head_of(f):
+    head = b""
+    while not head.endswith(b"\r\n\r\n"):
+        line = f.readline()
+        assert line, head
+        head += line
+    return head
+
+
+def check_drain(app, root):
+    server = Server(app, directory=(str(root),)).ready()
+    want = (root / "big.bin").read_bytes()
+    s, f = connect(server)
+    with s, f:
+        s.sendall(GET_BIG)
+        head_of(f)
+        told = []
+
+        def stop(got):
+            if got > len(want) // 4 and not told:
+                told.append(server.signal())
+
+        assert slow_read(s, f, len(want), stop) == want
+        assert f.read() == b""
+    took = server.end(told[0])
+    print(f"ok  SIGTERM during a download of 20 MB: it ends whole, exit 0 after {took:.1f} s")
+
+
+def check_cut(app, root):
+    """A file that becomes shorter while it is sent."""
+    (root / "cut.bin").write_bytes((root / "big.bin").read_bytes())
+    server = Server(app, directory=(str(root),)).ready()
+    s, f = connect(server)
+    with s, f:
+        s.sendall(b"GET /file/cut.bin HTTP/1.1\r\n\r\n")
+        head = head_of(f)
+        length = int(field(head, b"Content-Length"))
+        start = f.read(65536)
+        os.truncate(root / "cut.bin", 100_000)
+        got = len(start) + len(f.read())
+        assert got < length, (got, length)
+    s, f = connect(server)
+    with s, f:
+        assert get(s, f, b"/file/one.txt")[0] == 200
+        assert get(s, f, b"/file/big.bin")[2] == (root / "big.bin").read_bytes()
+    server.end(server.signal())
+    print(f"ok  a file cut short while it is sent ends that connection only, after {got} of {length} bytes")
+
+
 def check_serving(app, root):
     server = Server(app, idle=60, directory=(str(root),)).ready()
-    for check in [check_contents, check_pipeline]:
+    for check in [check_contents, check_pipeline, check_many]:
         s, f = connect(server)
         with s, f:
             check(s, f, root)
@@ -140,6 +319,8 @@ def check_serving(app, root):
         check_misses(s, f)
         check_known(s, f)
         check_allocs(s, f, root)
+    check_leavers(server)
+    check_neighbour(server, root)
     server.end(server.signal())
 
 
@@ -149,6 +330,9 @@ def run(app):
         www.build(root)
         try:
             check_serving(app, root)
+            check_silent(app, root)
+            check_drain(app, root)
+            check_cut(app, root)
             check_missing(app)
         finally:
             for process in Server.started:

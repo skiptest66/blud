@@ -34,21 +34,24 @@ priv linear struct Loop {
     halt: bool = false
     /// Slots that are `lingering`.
     lingering: u64 = 0
+    /// The descriptors that the table in `res` names.
+    opened: std.sync.Shared<Opened>
 }
 
 priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
-    needs { std.sys.Net, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
 {
-    let Worker { listener, options, routes, jobs, port, files, .. } = move w
-    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+    let Worker { listener, options, routes, jobs, port, files, opened, .. } = move w
+    let ring: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
         .Some(native) => std.sys.Uring.open(native)
         .None => .None
     }
-    match move opened {
+    match move ring {
         .None => {
             std.sys.Net.close_quiet(move listener)
             jobs.release()
             port_release(move port)
+            release_opened(move opened)
             .Err(std.sys.io_of(std.os.ENOSYS, "io_uring is unavailable"))
         }
         .Some(ring) => {
@@ -68,6 +71,7 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
                 free: [],
                 jobs: move jobs,
                 port: move port,
+                opened: move opened,
             }
             let ended = run(mut lp, handle)
             shut_down(move lp)
@@ -77,9 +81,10 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
 }
 
 priv fn shut_down(move w: Loop) needs { std.sys.Net } {
-    let Loop { ring, listener, conns, jobs, port, .. } = move w
+    let Loop { ring, listener, conns, jobs, port, opened, .. } = move w
     // Closing the ring first ends every operation that still names a descriptor.
     std.sys.Uring.close(move ring)
+    release_opened(move opened)
     close_fd(move listener)
     conns.drain_with { move c =>
         let Conn { fd, .. } = move c
@@ -92,7 +97,9 @@ priv fn shut_down(move w: Loop) needs { std.sys.Net } {
 }
 
 /// Turns the ring until the worker is told to stop and has drained, or `io_uring_enter` fails.
-priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Clock } {
+priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+{
     arm_accept(mut w)
     loop {
         if !w.waking { w.waking = arm_wake(mut w.ring, w.port) }
@@ -174,7 +181,7 @@ priv fn expired(w: Loop, slot: u64) -> bool {
 
 /// Closes the connections that have been quiet for too long. One with a `SEND` in flight is shut
 /// down, and the failed `SEND` closes it.
-priv fn sweep(mut w: Loop, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
+priv fn sweep(mut w: Loop, handle: (Req, mut Res) -> ()) needs { std.sys.Net, std.sys.Fs } {
     if w.options.idle_secs <= 0 && !w.res.draining && w.lingering == 0 { return }
     for slot in 0..w.conns.len() {
         if !expired(w, slot) { continue }
@@ -189,7 +196,7 @@ priv fn sweep(mut w: Loop, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
     }
 }
 
-priv fn polled(mut w: Loop, slot: u64, result: i32, flags: u32, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
+priv fn polled(mut w: Loop, slot: u64, result: i32, flags: u32, handle: (Req, mut Res) -> ()) needs { std.sys.Net, std.sys.Fs } {
     let more = (flags & std.sys.URING_CQE_F_MORE) != 0
     if !more { w.conns[slot].armed = false }
     if w.conns[slot].closing {
@@ -210,7 +217,7 @@ priv fn polled(mut w: Loop, slot: u64, result: i32, flags: u32, handle: (Req, mu
     if !w.conns[slot].resume { pump(mut w, slot, handle) }
 }
 
-priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
+priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) needs { std.sys.Net, std.sys.Fs } {
     let buf = w.ring.take_send_buf()
     w.conns[slot].busy = false
     w.conns[slot].seen = w.res.second
@@ -227,8 +234,9 @@ priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) 
     }
     w.conns[slot].sent = 0
     pool_put(mut w.pool, move buf)
+    if w.conns[slot].part.fd != NO_FILE && !send_part(mut w, slot) { return }
     if w.conns[slot].last {
-        if w.conns[slot].gentle { start_linger(mut w, slot) } else { start_close(mut w, slot) }
+        end_last(mut w, slot)
         return
     }
     if !w.conns[slot].armed {
@@ -274,9 +282,22 @@ priv fn read_some(conns: Vec<Conn>, slot: u64, mut rx: std.bytes.Bytes) -> i32 n
     }
 }
 
-/// Reads and answers what `slot` has, then queues one send. Never called while busy or closing.
-priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
-    if w.conns[slot].lingering { return discard(mut w, slot) }
+/// Reads and answers what `slot` has. Never called while busy or closing. A reply that went out at
+/// once, with its file, leaves the slot free, and then what came behind its request is answered too.
+priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.sys.Net, std.sys.Fs } {
+    for _ in 0..READS_MAX {
+        if !pump_once(mut w, slot, handle) { return }
+    }
+    if !resume_later(mut w, slot) { start_close(mut w, slot) }
+}
+
+/// Reads and answers what `slot` has, with one send at most. True if that send is done and the slot
+/// may be read on.
+priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> bool needs { std.sys.Net, std.sys.Fs } {
+    if w.conns[slot].lingering {
+        discard(mut w, slot)
+        return false
+    }
     let had = !w.conns[slot].tail.is_empty()
     if had { std.mem.swap(mut w.conns[slot].tail, mut w.rx) } else { w.rx.clear() }
     let ready = w.conns[slot].ready
@@ -334,8 +355,11 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
 }
 
 /// Ends a `pump`: keeps the unfinished bytes of `rx` with the slot and sends what was answered.
-/// `had` says that `rx` was the slot's own buffer, `started` that a request began to arrive.
-priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof: bool) needs { std.sys.Net } {
+/// `had` says that `rx` was the slot's own buffer, `started` that a request began to arrive. True as
+/// `pump_once`.
+priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof: bool) -> bool
+    needs { std.sys.Net, std.sys.Fs }
+{
     // A request that starts or is answered counts as traffic; more bytes of an unfinished one do not.
     if started || !w.res.out.is_empty() { w.conns[slot].seen = w.res.second }
     if had {
@@ -354,8 +378,10 @@ priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof
         w.conns[slot].gentle = std.mem.replace(mut w.res.rejected, false) || w.res.draining
         let fresh = pool_take(mut w.pool)
         let out = std.mem.replace(mut w.res.out, move fresh)
+        if w.res.part.fd != NO_FILE { return send_with_file(mut w, slot, move out) }
         push_reply(mut w, slot, move out, 0)
     } else if eof || last {
         start_close(mut w, slot)
     }
+    false
 }
