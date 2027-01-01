@@ -14,10 +14,12 @@ from stop import Server
 
 # The names that are served, with their content type.
 TEXT = b"text/plain; charset=utf-8"
+SCRIPT = b"text/javascript; charset=utf-8"
 BYTES = b"application/octet-stream"
 TYPES = {"zero": BYTES, "one.txt": TEXT, "small.bin": BYTES, "large.bin": BYTES, "f100.txt": TEXT,
-         "big.bin": BYTES, "step.bin": BYTES, "link.txt": TEXT, "sub/dir/app.js": b"text/javascript; charset=utf-8",
-         "sub/dir/app.js.br": BYTES, "sub/dir/app.js.gz": b"application/gzip", "with space.txt": TEXT}
+         "big.bin": BYTES, "step.bin": BYTES, "link.txt": TEXT, "sub/dir/app.js": SCRIPT,
+         "sub/dir/app.js.br": BYTES, "sub/dir/app.js.gz": b"application/gzip", "lib.js": SCRIPT,
+         "lib.js.gz": b"application/gzip", "with space.txt": TEXT}
 
 
 def url(name, base="/file/"):
@@ -80,6 +82,35 @@ def check_known(s, f):
     print("ok  304 with ETag and Cache-Control for the ETag alone, in a list, with W/ and for *, else 200")
 
 
+def check_variants(s, f, root, base="/file/"):
+    """Which file a client gets that says what codings it takes."""
+    app = "sub/dir/app.js"
+    cases = [(app, b"br", "br"), (app, b"gzip", "gz"), (app, b"gzip, br", "br"), (app, b"br, gzip", "br"),
+             (app, b"BR", "br"), (app, b"deflate, GZip", "gz"), (app, b"br;q=0, gzip", "gz"), (app, b"gzip;q=0", ""),
+             (app, b"br;q=0.000, gzip;q=0.5", "gz"), (app, b"x-gzip", ""), (app, b"*", ""), (app, None, ""),
+             ("lib.js", b"gzip, br", "gz"), ("lib.js", None, "")]
+    for name, codings, suffix in cases:
+        row = name + "." + suffix if suffix else name
+        header = b"" if codings is None else b"Accept-Encoding: %s\r\n" % codings
+        status, head, body = get(s, f, url(name, base), header)
+        assert status == 200 and body == (root / row).read_bytes(), (name, codings, status, len(body))
+        coding = {"br": b"br", "gz": b"gzip", "": None}[suffix]
+        assert field(head, b"Content-Encoding") == coding and field(head, b"Vary") == b"Accept-Encoding", head
+        assert field(head, b"Content-Type") == SCRIPT and field(head, b"Content-Length") == b"%d" % len(body), head
+        tag = b'"%d-%d"' % (len(body), (root / row).stat().st_mtime_ns)
+        assert field(head, b"ETag") == tag, head
+        status, only, _ = get(s, f, url(name, base), header, method=b"HEAD")
+        assert status == 200 and dated(only) == dated(head), (only, head)
+        status, known, _ = get(s, f, url(name, base), header + b"If-None-Match: %s\r\n" % tag)
+        assert status == 304 and field(known, b"ETag") == tag and field(known, b"Vary") == b"Accept-Encoding", known
+    plain = field(get(s, f, url(app, base))[1], b"ETag")
+    assert get(s, f, url(app, base), b"Accept-Encoding: br\r\nIf-None-Match: %s\r\n" % plain)[0] == 200
+    for name in ["sub/dir/app.js.gz", "f100.txt"]:
+        head = get(s, f, url(name, base), b"Accept-Encoding: br, gzip\r\n")[1]
+        assert field(head, b"Content-Encoding") is None and field(head, b"Vary") is None, (name, head)
+    print(f"ok  {len(cases)} requests by {base} get the variant their Accept-Encoding asks for, with Vary")
+
+
 def check_pipeline(s, f, root, base="/file/"):
     """Replies with and without a file, written at once: whole, in order, then the end."""
     wants = [(b"/", b"ok"), (url("f100.txt", base), (root / "f100.txt").read_bytes()), (b"/", b"ok"),
@@ -114,6 +145,7 @@ def check_allocs(s, f, root):
     """No allocation per file on a warm worker."""
     kinds = [(b"/file/one.txt", b""), (b"/file/f100.txt", b""), (b"/file/large.bin", b""), (b"/file/nope", b""),
              (b"/file-later/one.txt", b""), (b"/file-later/large.bin", b""),
+             (b"/file/sub/dir/app.js", b"Accept-Encoding: gzip, br\r\n"), (b"/file/lib.js", b"Accept-Encoding: gzip\r\n"),
              (b"/file/one.txt?cc", b"If-None-Match: *\r\n")]
 
     def run(times):
@@ -312,6 +344,7 @@ def check_cut(app, root):
 def check_serving(app, root):
     server = Server(app, helpers=4, directory=(str(root),)).ready()
     for check, base in [(check_contents, ("/file/",)), (check_contents, ("/file-later/",)),
+                        (check_variants, ("/file/",)), (check_variants, ("/file-later/",)),
                         (check_pipeline, ("/file/",)), (check_pipeline, ("/file-later/",)), (check_many, ())]:
         s, f = connect(server)
         with s, f:

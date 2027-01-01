@@ -13,7 +13,7 @@ KB = 1024
 # and a little, so its last piece goes through the ring.
 FILES = {"zero": 0, "one.txt": 1, "small.bin": 36 * KB, "large.bin": 36 * KB + 1, "f100.txt": 100 * KB,
          "big.bin": 20 * KB * KB, "step.bin": KB * KB + 1000, "sub/dir/app.js": 3000, "sub/dir/app.js.br": 700, "sub/dir/app.js.gz": 900,
-         "with space.txt": 100, ".secret": 10}
+         "lib.js": 200 * KB, "lib.js.gz": 60 * KB, "with space.txt": 100, ".secret": 10}
 BENCH = {f"f{kb}.txt": kb * KB for kb in (16, 40, 56, 100, 240)}
 
 

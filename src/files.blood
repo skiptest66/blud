@@ -11,6 +11,16 @@ priv const FILE_PIECE: u64 = 16_384
 priv const NO_FILE: u32 = 4_294_967_295
 /// Where the lines after `Date` start in a template.
 priv const DATE_END: u64 = DATE_AT + 31
+/// What every reply for a file with a compressed one beside it carries.
+priv const VARY: str = "Vary: Accept-Encoding\r\n"
+
+/// The file that replaces a plain one for a client that accepts its coding.
+priv struct Variant {
+    /// Its row in the table, or `NO_FILE`.
+    row: u32 = NO_FILE
+    /// As in `File`, but with the type of the plain file, and with `Content-Encoding` and `Vary`.
+    lines: std.bytes.Bytes = std.bytes.Bytes.new()
+}
 
 /// One file below the directory of `Routes.files`.
 priv struct File {
@@ -25,6 +35,10 @@ priv struct File {
     body: std.bytes.Bytes
     /// The place of the descriptor in `Opened`, `NO_FILE` for a small file.
     fd: u32
+    /// The file with `.br` after this name.
+    br: Variant
+    /// The file with `.gz` after this name.
+    gz: Variant
 }
 
 /// The open files, shared by all workers. `sendfile` takes an offset, so nothing in them changes.
@@ -71,7 +85,7 @@ priv fn add_file(path: str, name: str, st: std.sys.Stat, mut files: Vec<File>, m
     }
     let etag = "\"$len-${st.modified.ns}\""
     let lines = head_lines(media_type(name), len, etag)
-    files.push(File { name: name.clone(), etag, lines, len, body: move body, fd })
+    files.push(File { name: name.clone(), etag, lines, len, body: move body, fd, br: Variant {}, gz: Variant {} })
 }
 
 /// The metadata of what `path` leads to. None for a link that leads nowhere.
@@ -104,6 +118,27 @@ priv fn close_files(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
     fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
 }
 
+/// What replaces the file in row `i` for a client that accepts `coding`: the file whose name has
+/// `suffix` after its own, if there is one.
+priv fn variant_of(files: Vec<File>, i: u64, suffix: str, coding: str) -> Variant {
+    let .Some(row) = find_file(files, "${files[i].name}$suffix") else { return Variant {} }
+    let lines = head_lines(media_type(files[i].name), files[row].len, files[row].etag)
+    lines.push_str("Content-Encoding: $coding\r\n$VARY")
+    Variant { row: row.to_u32(), lines: move lines }
+}
+
+/// Gives each file of the sorted table its compressed variants. The replies for such a file vary with
+/// `Accept-Encoding`, also the plain one.
+priv fn link_variants(mut files: Vec<File>) {
+    for i in 0..files.len() {
+        let br = variant_of(files, i, ".br", "br")
+        let gz = variant_of(files, i, ".gz", "gzip")
+        if br.row != NO_FILE || gz.row != NO_FILE { files[i].lines.push_str(VARY) }
+        files[i].br = move br
+        files[i].gz = move gz
+    }
+}
+
 /// Reads the directory of `Routes.files`, if there is one. The table is sorted by name.
 priv fn load_site(dir: Option<str>) -> Site needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
     let files: Vec<File> = []
@@ -117,6 +152,7 @@ priv fn load_site(dir: Option<str>) -> Site needs { std.sys.Fs, std.sys.Net } fa
             }
         }
         files.sort_by() { a, b => std.bytes.cmp(a.name, b.name) }
+        link_variants(mut files)
     }
     Site { files, opened: std.sync.Shared.new<Opened>(Opened { fds: move fds }) }
 }
@@ -155,33 +191,73 @@ priv fn has_tag(given: [u8], etag: str) -> bool {
     std.bytes.eq(given, "*") || std.bytes.find(given, 0, given.len(), etag) < given.len()
 }
 
+/// Whether the parameters behind a coding give it a `q` of zero.
+priv fn refused(params: [u8]) -> bool {
+    let q = std.bytes.trim_ascii(params)
+    if q.len() < 3 || (q[0] != 'q' && q[0] != 'Q') || q[1] != '=' { return false }
+    for i in 2..q.len() {
+        if q[i] != '0' && q[i] != '.' { return false }
+    }
+    true
+}
+
+/// Whether `Accept-Encoding: given` takes `coding`: a whole token of the list, in any case, without a
+/// `q` of zero. `*` does not count.
+priv fn accepts(given: [u8], coding: str) -> bool {
+    let at: u64 = 0
+    while at < given.len() {
+        let end = std.bytes.find_byte(given, at, given.len(), ',')
+        let semi = std.bytes.find_byte(given, at, end, ';')
+        let token = std.bytes.trim_ascii(given[at..semi])
+        if std.bytes.eq_ignore_ascii_case(token, 0, token.len(), coding)
+            && !refused(given[std.num.min(semi + 1, end)..end]) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// The row that answers `req` for the file in row `i`, and its header lines: `br` before `gzip` before
+/// the file itself.
+priv fn choose(files: Vec<File>, i: u64, req: Req) -> (u64, [u8]) from { files } {
+    let (br, gz) = (files[i].br.row, files[i].gz.row)
+    if br != NO_FILE || gz != NO_FILE {
+        let given: [u8] = req.header("accept-encoding") ?? ""
+        if br != NO_FILE && accepts(given, "br") { return (br.to_u64(), files[i].br.lines.view_of()) }
+        if gz != NO_FILE && accepts(given, "gzip") { return (gz.to_u64(), files[i].gz.lines.view_of()) }
+    }
+    (i, files[i].lines.view_of())
+}
+
 /// Replies with the file called `name`, a path below the directory of `Routes.files` without a leading
-/// slash. 404 if there is none, 304 if `req` says that the client has it. Headers such as
-/// `Cache-Control` are added before, with `header`.
+/// slash. 404 if there is none, 304 if `req` says that the client has it. A `.br` or `.gz` file beside
+/// it goes to a client that accepts that coding. Headers such as `Cache-Control` are added before, with
+/// `header`.
 pub fn Res.file(mut r: Res, req: Req, name: [u8]) {
     if r.done { return }
     let .Some(i) = find_file(r.files, name) else {
         r.extra.clear()
         return r.status(404)
     }
-    if req.header("if-none-match") is .Some(given) && has_tag(given, r.files[i].etag) {
+    let (row, lines) = choose(r.files, i, req)
+    if req.header("if-none-match") is .Some(given) && has_tag(given, r.files[row].etag) {
         r.extra.push_str("ETag: ")
-        r.extra.push_str(r.files[i].etag)
+        r.extra.push_str(r.files[row].etag)
         r.extra.push_str("\r\n")
+        if r.files[i].br.row != NO_FILE || r.files[i].gz.row != NO_FILE { r.extra.push_str(VARY) }
         return r.status(304)
     }
     r.done = true
     r.out.push_bytes(r.heads[0].view_of()[0..DATE_END])
-    r.out.push_bytes(r.files[i].lines.view_of())
+    r.out.push_bytes(lines)
     if r.close { r.out.push_str("Connection: close\r\n") }
     end_headers(mut r)
     if r.head_only { return }
-    if r.files[i].fd == NO_FILE {
-        r.out.push_bytes(r.files[i].body.view_of())
+    if r.files[row].fd == NO_FILE {
+        r.out.push_bytes(r.files[row].body.view_of())
         return
     }
     // The loop over the requests stops as for a close, and the worker sends the file behind the head.
-    r.part = Part { fd: r.files[i].fd, at: 0, end: r.files[i].len }
+    r.part = Part { fd: r.files[row].fd, at: 0, end: r.files[row].len }
     r.ends = r.close
     r.close = true
 }

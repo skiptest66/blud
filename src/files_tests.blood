@@ -1,8 +1,9 @@
-/// The table of files: the lookup by name and the tags of `If-None-Match`.
+/// The table of files: the lookup by name, the tags of `If-None-Match` and the codings of `Accept-Encoding`.
 namespace blud
 
 priv fn row(name: str) -> File {
-    File { name: name.clone(), etag: "", lines: std.bytes.Bytes.new(), len: 0, body: std.bytes.Bytes.new(), fd: NO_FILE }
+    File { name: name.clone(), etag: "", lines: std.bytes.Bytes.new(), len: 0, body: std.bytes.Bytes.new(), fd: NO_FILE, br: Variant {},
+        gz: Variant {} }
 }
 
 test "every name of tables of 0 to 20 files is found, and no other" {
@@ -24,4 +25,15 @@ test "If-None-Match names a file by its tag: alone, in a list, after W/ and as *
     let tag = "\"5-7\""
     for given in ["\"5-7\"", "\"x\", \"5-7\"", "\"5-7\", \"x\"", "W/\"5-7\"", "*"] { assert has_tag(given, tag) }
     for given in ["", "5-7", "\"15-7\"", "\"5-70\"", "\"5-7", "**", "\"x\""] { assert !has_tag(given, tag) }
+}
+
+test "Accept-Encoding takes a coding as a whole token, in any case, without a q of zero" {
+    for given in ["br", "BR", " br ", "gzip, br", "br, gzip", "br;q=1", "br ;q=0.001", "x,br,y", "br;level=1"] {
+        assert accepts(given, "br")
+    }
+    for given in ["", "brr", "x-br", "b", "*", "gzip", "br;q=0", "br; q=0.", "br;Q=0.000", "br;q=0, gzip", "identity,*;q=0.5"] {
+        assert !accepts(given, "br")
+    }
+    assert accepts("br;q=0, GZip", "gzip")
+    assert !accepts("x-gzip", "gzip")
 }
