@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Acceptance checks of phases 1 and 2 against a running bench app.
+"""Acceptance checks of phases 1 to 3 against a running bench app.
 
     python3 bench/accept.py PORT           against `app PORT 1`
     python3 bench/accept.py PORT workers   against `app PORT 2`: both workers serve
     python3 bench/accept.py PORT idle      against `app PORT 1 2`: quiet connections are closed
+    python3 bench/accept.py PORT rival P2  `/json` has the same bytes as the rival on port P2
 """
+import json
 import pathlib
 import re
 import select
@@ -18,19 +20,19 @@ DATE = rb"Date: \w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d GMT"
 OK = re.compile(rb"HTTP/1\.1 200 OK\r\n" + DATE + rb"\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")
 
 
-def dial():
-    return socket.create_connection(("127.0.0.1", PORT), 5)
+def dial(port=PORT):
+    return socket.create_connection(("127.0.0.1", port), 5)
 
 
-def reply(f):
+def reply(f, head_only=False):
     """One whole reply from a buffered reader: (status, bytes)."""
     head = b""
     while not head.endswith(b"\r\n\r\n"):
         line = f.readline()
         assert line, f"closed inside a reply: {head!r}"
         head += line
-    length = int(re.search(rb"Content-Length: (\d+)", head)[1])
-    return int(head.split()[1]), head + f.read(length)
+    length = int(re.search(rb"Content-Length: +(\d+)", head)[1])
+    return int(head.split()[1]), head if head_only else head + f.read(length)
 
 
 def expect_ok(chunks, count):
@@ -80,7 +82,13 @@ def check_workers():
 
 
 def check_idle():
-    """With `idle_secs` 2: a silent connection and a half-sent request go, a busy one stays."""
+    """With `idle_secs` 2: a silent connection and a half-sent request go, a busy one stays. A request
+    that arrives late on a server with nothing else to wake it is still answered."""
+    with dial() as s, s.makefile("rb") as f:
+        assert ask(s, f, "GET", "/")[2] == b"ok"
+        time.sleep(5)
+        assert ask(s, f, "GET", "/")[2] == b"ok"
+    print("ok  a lone client's request after 5 s of silence is answered")
     with dial() as idle, dial() as half, dial() as busy, busy.makefile("rb") as f:
         half.sendall(GET[:20])
         start = time.monotonic()
@@ -95,6 +103,18 @@ def check_idle():
     print(f"ok  idle connection closed after {closed[idle]:.1f} s, half-sent request after {closed[half]:.1f} s")
 
 
+def body_of(port, target):
+    with dial(port) as s, s.makefile("rb") as f:
+        status, _, body = ask(s, f, "GET", target)
+        assert status == 200, (port, status)
+        return body
+
+
+if sys.argv[2:3] == ["rival"]:
+    ours, theirs = body_of(PORT, "/json"), body_of(int(sys.argv[3]), "/json")
+    assert ours == theirs, (ours, theirs)
+    print(f"ok  /json equals the rival's body, {len(ours)} bytes")
+    sys.exit()
 if sys.argv[2:] == ["workers"]:
     check_workers()
     sys.exit()
@@ -147,6 +167,10 @@ with dial() as s, s.makefile("rb") as f:
         assert status == 200, (path, status)
         if number == 0:
             assert body == b"ok", body
+        elif number == 4:
+            assert len(json.loads(body)["items"]) == 12, body
+        elif number == 5:
+            assert body == b"x" * 102400, len(body)
         elif number == 1:
             assert body == params[1].encode(), (path, body)
         elif number in (2, 3):
@@ -186,17 +210,48 @@ def rounds(n, requests):
             assert reply(f)[0] == want
 
 
-def grown(name, requests):
+def growth(requests, times=12500):
+    """How much /allocs rises over `times` requests on each of the 8 warm connections."""
     rounds(1000, requests)
     allocs(conns[0], files[0])
     before = allocs(conns[0], files[0])
-    rounds(12500, requests)
-    grew = allocs(conns[0], files[0]) - before
+    rounds(times, requests)
+    return allocs(conns[0], files[0]) - before
+
+
+def grown(name, requests, times=12500):
+    grew = growth(requests, times)
     assert grew <= 64, f"/allocs rose by {grew}"
-    print(f"ok  /allocs rose by {grew} over 100000 {name}")
+    print(f"ok  /allocs rose by {grew} over {8 * times} {name}")
 
 
 grown("requests", [(b"GET", b"/", 200)])
 grown("requests with parameters, 404 and 405", [
     (b"GET", b"/users/42/posts/7", 200), (b"GET", b"/posts/5/comments/6", 200),
     (b"GET", b"/nope", 404), (b"DELETE", b"/", 405)])
+grown("/big requests", [(b"GET", b"/big", 200)], 250)
+built = growth([(b"POST", b"/?build", 200)])
+written = growth([(b"GET", b"/json", 200)])
+assert abs(written - built) <= 64, f"/json: {written}, building the object alone: {built}"
+print(f"ok  /allocs rose by {written} over 100000 /json requests, {built} over 100000 that only build the object")
+
+with dial() as s, s.makefile("rb") as f:
+    want = {b"/": b"ok", b"/json": ask(s, f, "GET", "/json")[2], b"/big": b"x" * 102400}
+    s.sendall(b"HEAD /json HTTP/1.1\r\n\r\n")
+    status, head = reply(f, head_only=True)
+    assert status == 200 and int(re.search(rb"Content-Length: +(\d+)", head)[1]) == len(want[b"/json"]), head
+    assert ask(s, f, "GET", "/")[2] == b"ok"
+    print("ok  HEAD /json has the length of GET and no body")
+    mix = [b"/", b"/json", b"/big", b"/json", b"/", b"/big", b"/big", b"/big", b"/json", b"/"] * 3
+    s.sendall(b"".join(b"GET %s HTTP/1.1\r\n\r\n" % target for target in mix))
+    for target in mix:
+        status, whole = reply(f)
+        assert status == 200 and whole.partition(b"\r\n\r\n")[2] == want[target], (target, status, whole[:200])
+    assert ask(s, f, "GET", "/")[2] == b"ok"
+    print(f"ok  {len(mix)} pipelined /, /json and /big come back whole and in order")
+    for body, want_status in [(want[b"/json"], 200), (want[b"/json"] + b" \r\n\t", 200), (want[b"/json"] + b"x", 400),
+                              (want[b"/json"][:-1], 400), (b'{"total":0,"items":[]}', 200),
+                              (want[b"/json"].replace(b"normal 0", b"normal \xff"), 400), (b"", 400)]:
+        assert ask(s, f, "POST", "/json", body)[0] == want_status, (body[:80], want_status)
+    assert ask(s, f, "GET", "/")[2] == b"ok"
+    print("ok  POST /json takes the object, refuses bad JSON and bad UTF-8, and keeps the connection")

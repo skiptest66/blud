@@ -29,7 +29,8 @@ priv struct Node {
 
 /// The routes of an application: path patterns and the id the handler gets for each. A pattern has
 /// literal segments, `{name}` for one non-empty segment and, as its last segment, `*name` for the
-/// rest of the path. `serve` fails on the first pattern that is malformed or already taken.
+/// rest of the path. Literals are compared with the path as it arrives, without percent-decoding.
+/// `serve` fails on the first pattern that is malformed or already taken.
 pub struct Routes {
     priv nodes: Vec<Node>
     /// Open addressing over `nodes`, 0 is empty. The length is a power of two.
@@ -61,6 +62,8 @@ pub fn Routes.new() -> Routes {
 
 /// Sends `method` requests whose path matches `pattern` to the handler as route `id`, which must
 /// not be `u32.MAX`. The names in `{name}` and `*name` are documentation: parameters are numbered.
+/// `HEAD` is refused, because the `GET` route answers it. So is a pattern with a space, a control
+/// byte, `?` or `#`, which no path can match.
 pub fn Routes.on(mut r: Routes, method: Method, pattern: str, id: u32) {
     if r.bad is .None && !insert(mut r, method, pattern, id) { r.bad = .Some(pattern.clone()) }
 }
@@ -159,9 +162,18 @@ priv fn is_param(text: [u8], at: u64, stop: u64) -> bool {
         && std.bytes.find_byte(text, at, stop, '}') == stop - 1
 }
 
-/// Adds one pattern. False if it is malformed or already there.
+/// Whether every byte of `pattern` can be in a path.
+priv fn is_path(pattern: str) -> bool {
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if c <= 32 || c == '?' || c == '#' { return false }
+    }
+    true
+}
+
+/// Adds one pattern. False if it is refused or already there.
 priv fn insert(mut r: Routes, method: Method, pattern: str, id: u32) -> bool {
-    if !pattern.starts_with("/") || id == NO_ID { return false }
+    if method == .Head || id == NO_ID || !pattern.starts_with("/") || !is_path(pattern) { return false }
     let base = r.text.len()
     r.text.push_str(pattern)
     // `segment_key` reads 8 bytes from the start of any segment.

@@ -266,8 +266,9 @@ HTTP/1.1 stays open unless the request says `Connection: close`. HTTP/1.0 always
 buffer are answered before the send. Once 256 KiB of replies are queued, parsing stops and resumes after the send.
 
 Limits: head 16 KiB (431), body `max_body` 1 MiB (413), `max_conns` per worker, idle timeout from phase 2. Idle
-connections are swept on the first turn of a new second. A worker with no traffic sleeps and sweeps at its next
-event, which saves a timer and costs only late reaping of a server nobody uses.
+connections are swept on the first turn of a new second, after its completions: a worker with no traffic sleeps and
+sweeps at its next event, and sweeping first would reset the client whose request woke it. Without a timer a quiet
+connection on a quiet server is closed late.
 
 ## 10. Failures
 

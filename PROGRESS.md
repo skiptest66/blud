@@ -4,7 +4,7 @@ Toolchain pin: Blood **v0.0.30** (source read at tag `v0.0.30`, commit `c28f090`
 the install. It was installed from the official installer on a cloud machine (Ubuntu 24.04, Clang 18.1.3), where a new
 `blood new` project checks, tests and runs. A new machine needs the steps in README.md.
 
-Phases 1 and 2 are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
+Phases 1 to 3 are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
 
 ## State
 
@@ -12,8 +12,8 @@ Phases 1 and 2 are written: `blood check` passes, `blood lint` has no findings a
 |---|---|
 | 0 Toolchain and target number | done |
 | 1 One worker that serves HTTP | coded and reviewed, findings fixed. Acceptance 1 to 4 pass. Item 5, the benchmark, ran before the fixes |
-| 2 Routes, handlers that do I/O, lasting connections | coded, acceptance 1 to 5 pass. Review is running |
-| 3 JSON and large replies | in progress |
+| 2 Routes, handlers that do I/O, lasting connections | done and reviewed, findings fixed. Measured before the fixes |
+| 3 JSON and large replies | coded, functional acceptance passes. The four candidates are unmeasured, not reviewed |
 | 4 to 7 | outlined in PLAN.md |
 
 ## Done
@@ -28,8 +28,8 @@ Phases 1 and 2 are written: `blood check` passes, `blood lint` has no findings a
 
 ## Next
 
-1. Review of phase 2 and fixes.
-2. Phase 3: bench changes first, then the candidates in the order of PLAN.md.
+1. Measure the four candidates of phase 3 and drop those that do not gain. Commands below.
+2. Review of phase 3.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
@@ -47,6 +47,75 @@ Blood 0.0.30. Items 2 to 6 and 9 of phase 1 were tried in throwaway programs fir
 | 11 | Holds: `/allocs` rose by 0 over 100,000 requests on 8 warm connections |
 | 1, 7, 8 | Not checked (they need the assembly) |
 | 12 | Holds for `GET /` with one worker, weakly at 256 connections. See "Measured numbers" |
+
+## Phase 3 acceptance
+
+Run by the coder on Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, on an uncommitted tree.
+Build: `blood build bench_app.main --release -o /tmp/blud/app`. Then `/tmp/blud/app PORT 1`, `/tmp/blud/rival PORT2`,
+`python3 -I bench/accept.py PORT` and `python3 -I bench/accept.py PORT rival PORT2`:
+
+```text
+ok  one request
+ok  two pipelined requests in one write
+ok  one request, a byte at a time
+ok  POST of 100 KB in 1 KB writes, then a GET
+ok  bare LF: 400 and close
+ok  two Content-Length: 400 and close
+ok  Content-Length : 5: 400 and close
+ok  Transfer-Encoding;: 400 and close
+ok  Transfer-Encoding\xa0: 400 and close
+ok  20 KB header: 431 and close
+ok  still answers /
+ok  all 40 routes give their id and parameters
+ok  10 misses give 404 and keep the connection
+ok  5 wrong methods give 405 with Allow and keep the connection
+ok  a header value with CR LF stays one line, Content-Length cannot be set
+ok  /allocs rose by 1 over 100000 requests
+ok  /allocs rose by 0 over 100000 requests with parameters, 404 and 405
+ok  /allocs rose by 0 over 2000 /big requests
+ok  /allocs rose by 1500000 over 100000 /json requests, 1500000 over 100000 that only build the object
+ok  HEAD /json has the length of GET and no body
+ok  30 pipelined /, /json and /big come back whole and in order
+ok  POST /json takes the object, refuses bad JSON and bad UTF-8, and keeps the connection
+ok  /json equals the rival's body, 1151 bytes
+```
+
+`accept.py PORT idle` against `app PORT 1 2` and `accept.py PORT workers` against `app PORT 2` on CPUs 0-1:
+
+```text
+ok  a lone client's request after 5 s of silence is answered
+ok  idle connection closed after 2.7 s, half-sent request after 2.7 s
+ok  /worker shows workers 0 and 1 over 50 connections
+```
+
+The 1,500,000 allocations over 100,000 `/json` requests are the object's own, 15 per request: `json_of` adds none.
+Also tried once on a throwaway copy of the app: `write` with 404, 204, `HEAD`, `Connection: close` and a closure
+that clears the buffer (one 500, then close), `json_of` with 201, 204 and `HEAD`, and 800 KB JSON replies between
+3-byte ones. `blood lint` has no findings.
+
+## Phase 3 candidates: unmeasured
+
+One binary per step in `/tmp/blud`, each with its patch (`c1.patch` to `c4.patch`). `c0` is phase 2's library with
+the new bench (`/json` through `std.json.encode`, `/big` through `res.text`). None of `c0` to `c4base` has the phase 2
+review fixes, so that they compare like with like. Each binary completed 2 short rounds on its path, which is no
+result. `drop-c2.patch` and `drop-c3.patch` remove candidate 2 or 3 from the final tree.
+
+| # | Change | Before | After | Result |
+|---|---|---|---|---|
+| 1 | `json_of` | `c0` | `c1` | unmeasured |
+| 2 | `KEEP_MAX` 1 MiB, pool limit 16 MiB | `c1` | `c2` | unmeasured. `/allocs` per `/big` request: 2 before, 0 after |
+| 3 | `write` | `c2` | `c3` | unmeasured |
+| 4 | `Req.json` | `c4base` | `c4` | unmeasured |
+
+```sh
+B=/tmp/blud
+run() { bench/run.sh 14 0.7 "$1" "blud=$B/$2 %P 1" "blud-again=$B/$2 %P 1" "prev=$B/$3 %P 1" "rival=$B/rival %P"; }
+LOAD_PATH=/json run "3 64 1;3 64 16" c1 c0
+LOAD_PATH=/big run "3 16 1;3 64 1" c2 c1
+LOAD_PATH=/big run "3 16 1;3 64 1" c3 c2
+curl -s http://127.0.0.1:PORT/json > $B/body.json   # from any running bench app
+LOAD_PATH=/json LOAD_BODY="$(cat $B/body.json)" run "3 64 16" c4 c4base
+```
 
 ## Phase 2 acceptance
 
@@ -250,6 +319,24 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 - `bench/app` takes an optional `IDLE_SECS`, and `POST /?echo` puts the body into `X-Echo` so that `accept.py` can
   send CR LF into a header value. `accept.py` takes `workers` or `idle` for items 3 and 4.
 - `bench/run.sh` also prints the reply size, which PLAN.md asks to compare.
+- Phase 3: `json_of` does not keep `room` for good. A value under a quarter of it halves it, down to 256 bytes,
+  because the room is zeroed for every reply and one large value would cost every later one (`res.blood`).
+- `KEEP_MAX` of 1 MiB is for reply buffers only. A connection's request buffer is still dropped above 64 KiB
+  (`TAIL_KEEP`), because every connection may hold one. The pool moved to `src/pool.blood`.
+- `answer_all` closes on `res.close`, which is `!head.keep_alive` unless `write` found the buffer shortened.
+- `Req.json` is `std.json.decode_bytes` on the body slice, which does what PLAN.md describes.
+- `bench/accept.py` takes `rival PORT2` for the byte comparison. `POST /?build` of `bench/app` only builds the
+  object, so that `accept.py` can subtract its allocations. `pkg/http` needs its own id for `POST /json`.
+- `/json` and `/big` replace `/tags` and `/search` in the route table and have ids 4 and 5.
+
+## Phase 2 review
+
+- The idle sweep ran before the completions of its turn and reset connections whose request had arrived, also a
+  lone client's next request after a quiet spell. It now runs after them, and a request that starts or is answered
+  sets the connection's time (`worker.blood`). `accept.py idle` covers the lone client.
+- `idle_secs` of 0 or less means no timeout. Before, 0 reset live clients and `i64.MIN` trapped.
+- The automatic 500 no longer carries the headers the handler added.
+- Routes refuse `HEAD`, and patterns with a byte up to 32, `?` or `#`.
 
 ## Known limits
 
@@ -264,6 +351,10 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 - `Expect: 100-continue` is not answered: a client that waits for it sends the body after its own timeout.
 - The idle timeout also closes a connection whose request takes longer than `idle_secs` to arrive, and one whose
   client takes that long to read one `SEND`.
+- Idle time is wall-clock time: a forward step of the clock closes quiet connections, a backward step delays the
+  timeout.
+- `json_of` and `write` pad `Content-Length` with up to 9 spaces, and `write` trusts its closure to only append:
+  overwriting earlier bytes without shortening the buffer is not noticed.
 - `header` does not filter `Content-Type`, `Date` or `Connection`: setting one writes a second line, and
   `Connection: close` set this way does not close. Use `send` for the content type and not these two.
 

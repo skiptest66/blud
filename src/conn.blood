@@ -12,7 +12,8 @@ priv const GEN_MASK: u32 = 0xff_ffff
 priv struct Conn {
     fd: Option<std.os.Fd> = .None
     gen: u32 = 0
-    /// The second in which the slot was opened or a `SEND` of it last completed.
+    /// The second in which the slot was opened, a request of it started or was answered, or a `SEND`
+    /// of it completed.
     seen: i64 = 0
     /// Received bytes of an unfinished request.
     tail: std.bytes.Bytes = std.bytes.Bytes.new()

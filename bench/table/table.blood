@@ -2,13 +2,15 @@
 /// `blud`. The index is the route id. `bench/accept.py` reads the literals below, one per line.
 namespace table
 
-/// The patterns. Ids 0 to 3 are the routes with their own replies.
+/// The patterns. Ids 0 to 5 are the routes with their own replies.
 pub fn patterns() -> Vec<str> {
     [
         "/",
         "/users/{id}/posts/{post}",
         "/allocs",
         "/worker",
+        "/json",
+        "/big",
         "/health",
         "/version",
         "/status",
@@ -27,8 +29,6 @@ pub fn patterns() -> Vec<str> {
         "/posts/{id}/comments",
         "/posts/{id}/comments/{comment}",
         "/comments",
-        "/tags",
-        "/search",
         "/login",
         "/logout",
         "/signup",

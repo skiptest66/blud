@@ -1,0 +1,48 @@
+/// The reply buffers a worker keeps for reuse.
+namespace blud
+
+priv const POOL_START: u64 = 64
+priv const POOL_MAX: u64 = 256
+priv const REPLY_CAP: u64 = 4_096
+/// A larger buffer is dropped instead of kept for reuse.
+priv const KEEP_MAX: u64 = 1_048_576
+/// The most capacity the pool holds, over all its buffers.
+priv const POOL_BYTES: u64 = 16_777_216
+
+/// A stack of empty buffers: the one returned last is used next.
+priv struct Pool {
+    bufs: Vec<std.bytes.Bytes>
+    /// The sum of their capacities.
+    held: u64 = 0
+}
+
+priv fn pool_new() -> Pool {
+    let bufs: Vec<std.bytes.Bytes> = Vec.with_capacity(POOL_MAX)
+    let held: u64 = 0
+    for _ in 0..POOL_START {
+        let buf = std.bytes.Bytes.with_capacity(REPLY_CAP)
+        held += buf.cap()
+        bufs.push(move buf)
+    }
+    Pool { bufs, held }
+}
+
+priv fn pool_take(mut p: Pool) -> std.bytes.Bytes {
+    match (try p.bufs.pop()) {
+        .Ok(buf) => {
+            p.held -= buf.cap()
+            buf
+        }
+        .Err(_) => std.bytes.Bytes.with_capacity(REPLY_CAP)
+    }
+}
+
+priv fn pool_put(mut p: Pool, move buf: std.bytes.Bytes) {
+    let cap = buf.cap()
+    if p.bufs.len() < POOL_MAX && cap <= KEEP_MAX && p.held + cap <= POOL_BYTES {
+        let kept = move buf
+        kept.clear()
+        p.held += cap
+        p.bufs.push(move kept)
+    }
+}

@@ -39,6 +39,12 @@ pub fn Req.body(r: Req) -> [u8] from { r } {
     r.buf[r.body_at..r.body_at + r.head.body_len]
 }
 
+/// The request body decoded from JSON, without copying it first. Only white space may follow the
+/// value.
+pub fn Req.json<T: std.Json>(r: Req) -> T fails { std.json.Bad } {
+    std.json.decode_bytes<T>(r.body())?
+}
+
 /// The id of the route that matched.
 pub fn Req.route(r: Req) -> u32 { r.route }
 

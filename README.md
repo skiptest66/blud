@@ -3,8 +3,8 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: phase 2. Routes with path parameters, handlers that can do I/O, reply headers and an idle timeout run.
-There is no JSON encoding yet, and the speed of phase 2 has not been measured against `pkg/http`.** See
+**State: phase 3. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
+out and large replies run. Phase 2 is measured against `pkg/http`, the phase 3 changes are not yet.** See
 [PROGRESS.md](PROGRESS.md).
 
 ## Example
@@ -54,6 +54,30 @@ of the path. Parameters are read by number, from 0. Blud answers 404 and 405 its
 `res.header(name, value)` before it replies, and `res.send(code, content_type, body)` replies with any status and type.
 A handler that blocks stops its whole worker.
 
+## JSON and large replies
+
+For a type with `@derive(std.Json)`:
+
+```blood
+res.json_of(200, page)              // encodes straight into the reply buffer
+match (try req.json<Page>()) {      // decodes the body; only white space may follow the value
+    .Ok(page) => res.json_of(201, page)
+    .Err(_) => res.status(400)
+}
+```
+
+`res.write` appends a large reply where it is sent from, instead of building it elsewhere and copying it:
+
+```blood
+res.write(200, "text/plain") { mut out =>
+    for row in rows { out.push_str(row) }
+}
+```
+
+The closure must only append to `out`: if the buffer comes back shorter, Blud answers 500 and closes. The length of a
+`json_of` or `write` reply is written after the body, so `Content-Length` has spaces before the number, which HTTP
+allows.
+
 ## Files
 
 | File | Holds |
@@ -64,7 +88,7 @@ A handler that blocks stops its whole worker.
 | [PROGRESS.md](PROGRESS.md) | What is done, what is next, measured numbers |
 | `src/` | The library |
 | `examples/hello/` | A small application |
-| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes, `accept.py` checks, `load.c` client, `run.sh` driver, `probe.c` C reference server |
+| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept.py` checks, `load.c` client, `run.sh` driver, `probe.c` C reference server |
 
 ## Build and run
 
@@ -86,12 +110,13 @@ blood build bench_app.main --release -o /tmp/blud/app
 python3 -I bench/accept.py 8080           # app PORT 1
 python3 -I bench/accept.py 8080 workers   # app PORT 2
 python3 -I bench/accept.py 8080 idle      # app PORT 1 2
+python3 -I bench/accept.py 8080 rival 8081  # app PORT 1 and rival 8081
 
 # the server it is compared with: rival PORT
 bench/rival/stage.sh /tmp/blood /tmp/blud/rival
 /tmp/blud/rival 8081
 
-# 2 rounds of CPU per request for both; LOAD_PATH picks the path
+# 2 rounds of CPU per request for both; LOAD_PATH picks the path, LOAD_BODY is POSTed to it if set
 LOAD_PATH=/users/42/posts/7 bench/run.sh 2 0.7 "3 64 1" "blud=/tmp/blud/app %P 1" "rival=/tmp/blud/rival %P"
 ```
 

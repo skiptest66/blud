@@ -1,0 +1,42 @@
+namespace table
+
+/// One line of the `/json` object.
+@derive(std.Json)
+pub struct Item {
+    pub id: u64
+    pub name: str
+    pub price: f64
+    pub stock: i64
+    pub active: bool
+}
+
+/// The object both bench servers answer `GET /json` with, and decode on `POST /json`.
+@derive(std.Json)
+pub struct Page {
+    pub total: u64
+    pub items: Vec<Item>
+}
+
+/// The length of the `/big` body.
+pub const BIG_LEN: u64 = 102_400
+
+/// Builds the object: 12 items, about 1.1 KB as JSON.
+pub fn page() -> Page {
+    let items: Vec<Item> = []
+    for i in 0..12 {
+        items.push(Item {
+            id: i * 7919,
+            name: "A product name that is normal $i",
+            price: 19.99 + i.to_f64(),
+            stock: 120 - i.to_i64(),
+            active: i % 3 != 0,
+        })
+    }
+    Page { total: 12, items }
+}
+
+/// Appends the `/big` body, 100 times 1 KB.
+pub fn push_big(mut out: std.bytes.Bytes) {
+    let chunk: [u8; 1024] = ['x'; 1024]
+    for _ in 0..BIG_LEN / 1024 { out.push_bytes(chunk) }
+}

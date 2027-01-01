@@ -1,4 +1,5 @@
 // Closed-loop HTTP/1.1 keep-alive load generator: T epoll threads, C connections, P pipelined GETs.
+// With LOAD_BODY set in the environment, POSTs its value as `application/json` instead.
 // The first reply on each connection fixes the reply length; any later length change is an error.
 // Prints one line: requests/s, server CPU ns per request (utime+stime from /proc/PID/stat), p50/p99
 // batch latency. Server CPU per request stays meaningful even when this client is the bottleneck.
@@ -84,13 +85,26 @@ int main(int argc, char **argv) {
     if (argc < 7) return fprintf(stderr, "usage: load PORT SERVER_PID THREADS CONNS PIPELINE SECONDS [PATH]\n"), 2;
     port = atoi(argv[1]); int pid = atoi(argv[2]), T = atoi(argv[3]), C = atoi(argv[4]); pipe_ = atoi(argv[5]);
     double secs = atof(argv[6]); const char *path = argc > 7 ? argv[7] : "/";
-    char one[2048]; path_len = strlen(path);
-    int n = snprintf(one, sizeof one, "GET %s HTTP/1.1\r\nHost: localhost\r\nUser-Agent: load\r\nAccept: */*\r\n\r\n", path);
+    static char one[8192]; path_len = strlen(path);
+    const char *body = getenv("LOAD_BODY");
+    char extra[128] = "";
+    if (body) snprintf(extra, sizeof extra, "Content-Type: application/json\r\nContent-Length: %zu\r\n", strlen(body));
+    int n = snprintf(one, sizeof one, "%s %s HTTP/1.1\r\nHost: localhost\r\nUser-Agent: load\r\nAccept: */*\r\n%s\r\n%s",
+                     body ? "POST" : "GET", path, extra, body ? body : "");
+    if (n >= (int)sizeof one || (long)n * pipe_ > (long)sizeof req) { fprintf(stderr, "request too large\n"); return 2; }
     for (int i = 0; i < pipe_; i++) { memcpy(req + req_len, one, n); req_len += n; }
-    int fd = dial(); static char first[1 << 16];
+    int fd = dial(); static char first[1 << 18]; long got = 0;
     if (send(fd, one, n, 0) != n) die("send");
-    usleep(100000); reply_len = recv(fd, first, sizeof first, 0); close(fd);
-    if (reply_len <= 0 || memcmp(first, "HTTP/1.1 200", 12)) { fprintf(stderr, "first reply is not 200\n"); return 1; }
+    // The whole first reply: its head and as many body bytes as Content-Length says.
+    while (!reply_len || got < reply_len) {
+        long r = recv(fd, first + got, sizeof first - 1 - got, 0);
+        if (r <= 0) break;
+        got += r; first[got] = 0;
+        char *end = strstr(first, "\r\n\r\n"), *length = strstr(first, "Content-Length:");
+        if (end && length && length < end) reply_len = end + 4 - first + strtol(length + 15, 0, 10);
+    }
+    close(fd);
+    if (!reply_len || got != reply_len || memcmp(first, "HTTP/1.1 200", 12)) { fprintf(stderr, "first reply is not a whole 200\n"); return 1; }
     struct worker *w = calloc(T, sizeof *w);
     for (int i = 0; i < T; i++) { w[i].conns = C / T + (i < C % T); pthread_create(&w[i].th, 0, run, &w[i]); }
     usleep(300000);

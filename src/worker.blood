@@ -7,11 +7,8 @@ priv const RECV_MAX: u64 = 16_384
 priv const MAX_HEAD: u64 = 16_384
 /// Parsing stops once this many reply bytes are queued, and resumes after the send.
 priv const REPLY_LIMIT: u64 = 262_144
-priv const POOL_START: u64 = 64
-priv const POOL_MAX: u64 = 256
-priv const REPLY_CAP: u64 = 4_096
-/// A larger buffer is dropped instead of kept for reuse.
-priv const KEEP_MAX: u64 = 65_536
+/// A connection drops an empty request buffer that grew larger than this.
+priv const TAIL_KEEP: u64 = 65_536
 
 priv linear struct Loop {
     ring: std.sys.Uring
@@ -21,7 +18,7 @@ priv linear struct Loop {
     res: Res
     /// The one receive buffer. An unfinished request moves into its connection by swapping.
     rx: std.bytes.Bytes
-    pool: Vec<std.bytes.Bytes>
+    pool: Pool
     conns: Vec<Conn>
     free: Vec<u32>
     live: u64 = 0
@@ -44,8 +41,6 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
         .Some(ring) => {
             // Accepted sockets inherit TCP_NODELAY from the listener.
             if std.sys.Net.native_fd(listener) is .Some(native) { ring.tune_tcp(native) }
-            let pool: Vec<std.bytes.Bytes> = Vec.with_capacity(POOL_MAX)
-            for _ in 0..POOL_START { pool.push(std.bytes.Bytes.with_capacity(REPLY_CAP)) }
             let lp = Loop {
                 ring: move ring,
                 listener: move listener,
@@ -53,7 +48,7 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
                 routes,
                 res: res_new(),
                 rx: std.bytes.Bytes.with_capacity(RX_CAP),
-                pool,
+                pool: pool_new(),
                 conns: [],
                 free: [],
             }
@@ -85,10 +80,8 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs 
         if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
             return std.sys.io_of(-rc, "io_uring_enter")
         }
-        if res_tick(mut w.res, std.sys.Clock.wall()) {
-            if !w.accepting { arm_accept(mut w) }
-            sweep(mut w)
-        }
+        let ticked = res_tick(mut w.res, std.sys.Clock.wall())
+        if ticked && !w.accepting { arm_accept(mut w) }
         loop {
             let c = w.ring.pop_cqe()
             if !c.ok { break }
@@ -109,6 +102,8 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs 
             }
         }
         w.ring.commit_cq()
+        // After the completions, so that a request which has arrived counts before its age does.
+        if ticked { sweep(mut w) }
     }
 }
 
@@ -199,6 +194,7 @@ priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
 /// Closes the connections that have been quiet for longer than `idle_secs`. One with a `SEND` in
 /// flight is shut down, and the failed `SEND` closes it.
 priv fn sweep(mut w: Loop) needs { std.sys.Net } {
+    if w.options.idle_secs <= 0 { return }
     let oldest = w.res.second - w.options.idle_secs
     for slot in 0..w.conns.len() {
         if w.conns[slot].fd is .None || w.conns[slot].closing || w.conns[slot].seen >= oldest { continue }
@@ -235,7 +231,7 @@ priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) 
     w.conns[slot].busy = false
     w.conns[slot].seen = w.res.second
     if result <= 0 {
-        recycle(mut w.pool, move buf)
+        pool_put(mut w.pool, move buf)
         start_close(mut w, slot)
         return
     }
@@ -246,7 +242,7 @@ priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) 
         return
     }
     w.conns[slot].sent = 0
-    recycle(mut w.pool, move buf)
+    pool_put(mut w.pool, move buf)
     if w.conns[slot].last {
         start_close(mut w, slot)
         return
@@ -259,14 +255,6 @@ priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) 
     pump(mut w, slot, handle)
 }
 
-priv fn recycle(mut pool: Vec<std.bytes.Bytes>, move buf: std.bytes.Bytes) {
-    if pool.len() < POOL_MAX && buf.cap() <= KEEP_MAX {
-        let kept = move buf
-        kept.clear()
-        pool.push(move kept)
-    }
-}
-
 /// Queues `buf[from..]` on `slot`, or closes the connection if the ring takes nothing.
 priv fn push_reply(mut w: Loop, slot: u64, move buf: std.bytes.Bytes, from: u64) needs { std.sys.Net } {
     let ud = user_data(OP_SEND, w.conns[slot].gen, slot)
@@ -274,13 +262,13 @@ priv fn push_reply(mut w: Loop, slot: u64, move buf: std.bytes.Bytes, from: u64)
         if std.sys.Net.native_fd(fd) is .Some(native) {
             match move w.ring.push_send(native, move buf, from, ud) {
                 .Queued => w.conns[slot].busy = true
-                .Empty { buf: back } => recycle(mut w.pool, move back)
+                .Empty { buf: back } => pool_put(mut w.pool, move back)
                 .Full { buf: back } => {
                     let _ = w.ring.submit_and_wait(0)
                     match move w.ring.push_send(native, move back, from, ud) {
                         .Queued => w.conns[slot].busy = true
-                        .Empty { buf: rest } => recycle(mut w.pool, move rest)
-                        .Full { buf: rest } => recycle(mut w.pool, move rest)
+                        .Empty { buf: rest } => pool_put(mut w.pool, move rest)
+                        .Full { buf: rest } => pool_put(mut w.pool, move rest)
                     }
                 }
             }
@@ -332,13 +320,15 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.s
     } else if !w.rx.is_empty() {
         w.conns[slot].tail.push_bytes(w.rx.view_of())
     }
-    if w.conns[slot].tail.is_empty() && w.conns[slot].tail.cap() > KEEP_MAX {
+    if w.conns[slot].tail.is_empty() && w.conns[slot].tail.cap() > TAIL_KEEP {
         w.conns[slot].tail = std.bytes.Bytes.new()
     }
     w.conns[slot].ready = ready
+    // A request that starts or is answered counts as traffic; more bytes of an unfinished one do not.
+    if !had || !w.res.out.is_empty() { w.conns[slot].seen = w.res.second }
     if !w.res.out.is_empty() {
         w.conns[slot].last = last
-        let fresh = w.pool.pop() ?? std.bytes.Bytes.with_capacity(REPLY_CAP)
+        let fresh = pool_take(mut w.pool)
         let out = std.mem.replace(mut w.res.out, move fresh)
         push_reply(mut w, slot, move out, 0)
     } else if eof || last {
@@ -380,7 +370,8 @@ priv fn answer_all(routes: Routes, buf: [u8], to: u64, max_body: u64, mut res: R
                 }
                 res_finish(mut res)
                 at = next
-                if !head.keep_alive { return (at, true, false) }
+                // The request asked for the close, or `Res.write` broke the queued replies.
+                if res.close { return (at, true, false) }
             }
         }
     }

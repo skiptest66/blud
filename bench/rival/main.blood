@@ -1,6 +1,6 @@
 /// The server Blud is measured against: `pkg/http`'s `App` on `serve_on`, one shard, no task pool,
-/// every option at its default, with the routes of `bench/table`. Same shape as `App.Ok` and `serve_http_fd` in the Blood
-/// repository's `bench/io-uring/src/server.blood`.
+/// every option at its default, with the routes of `bench/table`. Same shape as `App.Ok` and
+/// `serve_http_fd` in the Blood repository's `bench/io-uring/src/server.blood`.
 ///
 /// Run: `rival PORT`, listening on 127.0.0.1.
 namespace rival
@@ -8,11 +8,27 @@ namespace rival
 // The ids of `bench/table` that have their own reply.
 priv const ROUTE_OK: u32 = 0
 priv const ROUTE_POST: u32 = 1
+priv const ROUTE_JSON: u32 = 4
+priv const ROUTE_BIG: u32 = 5
+// `pkg/http` refuses two routes with one id, so `POST /json` has its own, past the table.
+priv const ROUTE_DECODE: u32 = 40
+
+priv fn decoded(req: http.Request) -> http.Response {
+    match (try req.json<table.Page>()) {
+        .Ok(page) => if page.items.len() == page.total {
+            http.Response.text(200, "ok")
+        } else {
+            http.Response.status(400)
+        }
+        .Err(_) => http.Response.status(400)
+    }
+}
 
 priv layer App.Ok: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let patterns = table.patterns()
         for i in 0..patterns.len() { b.add(.Get, patterns[i], i.to_u32())? }
+        b.add(.Post, "/json", ROUTE_DECODE)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         let id = req.route_id()
@@ -20,6 +36,14 @@ priv layer App.Ok: http.App {
             http.Response.text(200, "ok")
         } else if id == ROUTE_POST {
             http.Response.text(200, req.param(1) ?? "")
+        } else if id == ROUTE_JSON {
+            http.Response.json(200, table.page())
+        } else if id == ROUTE_DECODE {
+            decoded(req)
+        } else if id == ROUTE_BIG {
+            let out = std.bytes.Bytes.with_capacity(table.BIG_LEN)
+            table.push_big(mut out)
+            http.Response.text(200, out.into_str_lossy())
         } else if id == http.NO_ROUTE {
             http.unmatched_response(req) ?? http.Response.status(404)
         } else {

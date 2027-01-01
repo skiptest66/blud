@@ -2,7 +2,7 @@
 # Interleaved benchmark. Every round runs every contender once per load, each in a fresh process.
 #   bench/run.sh ROUNDS SECONDS "CLIENT_THREADS CONNS PIPELINE[;...]" NAME=COMMAND...
 # In COMMAND, %P becomes the port. SERVER_CPUS (default 0) and CLIENT_CPUS (default 1-3) set the pinning,
-# LOAD_PATH (default /) the path that is requested.
+# LOAD_PATH (default /) the path that is requested, LOAD_BODY (unset by default) a JSON body to POST there.
 #   bench/run.sh 14 0.7 "3 64 1;3 64 16" "floor=/tmp/blud/probe poll %P" "blud=/tmp/blud/bench %P 1"
 # Prints machine, then median [min-max] of CPU ns per request and requests/s, median p99 and the reply size.
 set -u

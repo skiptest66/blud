@@ -10,7 +10,8 @@ pub struct Options {
     /// Per worker.
     pub max_conns: u64 = 16_384
     pub max_body: u64 = 1_048_576
-    /// A connection is closed when no reply of it was sent for longer than this.
+    /// A connection is closed when it had no traffic for longer than this. One request must arrive
+    /// whole within it. 0 or less means no timeout.
     pub idle_secs: i64 = 60
 }
 

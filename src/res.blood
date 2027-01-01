@@ -8,6 +8,8 @@ priv enum Kind { Text, Html, Json, Bytes }
 
 /// Where the 29 date bytes start in a template: after `HTTP/1.1 200 OK\r\nDate: `.
 priv const DATE_AT: u64 = 23
+/// The fewest bytes `json_of` gives a value to be written into.
+priv const MIN_ROOM: u64 = 256
 
 /// Writes the one reply of the current request.
 pub struct Res {
@@ -22,6 +24,8 @@ pub struct Res {
     priv done: bool = false
     priv head_only: bool = false
     priv close: bool = false
+    /// The bytes `json_of` gives a value at the first try: what recent values needed.
+    priv room: u64 = MIN_ROOM
 }
 
 priv fn content_type(kind: Kind) -> str {
@@ -51,6 +55,17 @@ priv fn res_new() -> Res {
     let date = std.bytes.Bytes.with_capacity(32)
     date.push_str("Thu, 01 Jan 1970 00:00:00 GMT")
     Res { out: std.bytes.Bytes.with_capacity(4096), heads, date, extra: std.bytes.Bytes.with_capacity(256) }
+}
+
+/// The template whose content type is `name`.
+priv fn template_of(name: str) -> Option<Kind> {
+    match name {
+        "text/plain" => .Some(.Text)
+        "text/html; charset=utf-8" => .Some(.Html)
+        "application/json" => .Some(.Json)
+        "application/octet-stream" => .Some(.Bytes)
+        _ => .None
+    }
 }
 
 priv fn head_index(kind: Kind) -> u64 {
@@ -102,9 +117,12 @@ priv fn res_begin(mut r: Res, head_only: bool, close: bool) {
     r.close = close
 }
 
-/// Answers 500 for a handler that wrote nothing.
+/// Answers 500 for a handler that wrote nothing, without the headers it added.
 priv fn res_finish(mut r: Res) {
-    if !r.done { r.status(500) }
+    if !r.done {
+        r.extra.clear()
+        r.status(500)
+    }
 }
 
 /// Answers a request that never reaches the application, and announces the close.
@@ -154,11 +172,12 @@ priv fn push_clean(mut out: std.bytes.Bytes, value: [u8]) {
     }
 }
 
-/// Builds a head that has no template: any status but 200, or another content type.
-@cold
-priv fn write_other(mut r: Res, code: u16, kind: str, body: [u8]) {
-    let status: u16 = if code >= 200 && code <= 599 { code } else { 500 }
-    let bare = status == 204 || status == 304
+priv fn final_status(code: u16) -> u16 {
+    if code >= 200 && code <= 599 { code } else { 500 }
+}
+
+/// A status line and the headers before the length, for a head that has no template.
+priv fn push_status(mut r: Res, status: u16, content_type: str) {
     r.out.push_str("HTTP/1.1 ")
     r.out.push_u64(status.to_u64())
     r.out.push_byte(' ')
@@ -166,21 +185,46 @@ priv fn write_other(mut r: Res, code: u16, kind: str, body: [u8]) {
     r.out.push_str("\r\nDate: ")
     r.out.push_bytes(r.date.view_of())
     r.out.push_str("\r\n")
-    if !bare && !kind.is_empty() {
+    if !content_type.is_empty() {
         r.out.push_str("Content-Type: ")
-        push_clean(mut r.out, kind)
+        push_clean(mut r.out, content_type)
         r.out.push_str("\r\n")
     }
     if r.close { r.out.push_str("Connection: close\r\n") }
-    if !bare {
-        r.out.push_str("Content-Length: ")
-        r.out.push_u64(body.len())
-        r.out.push_str("\r\n")
-    }
+}
+
+/// The handler's header lines and the blank line.
+priv fn end_headers(mut r: Res) {
     r.out.push_bytes(r.extra.view_of())
     r.extra.clear()
     r.out.push_str("\r\n")
-    if !bare && !r.head_only { r.out.push_bytes(body) }
+}
+
+/// Ends the `Content-Length` line and the head.
+@inline
+priv fn end_length_line(mut r: Res) {
+    if r.extra.is_empty() {
+        r.out.push_str("\r\n\r\n")
+    } else {
+        r.out.push_str("\r\n")
+        end_headers(mut r)
+    }
+}
+
+/// Builds a whole reply that has no template: any status but 200, or another content type.
+@cold
+priv fn write_other(mut r: Res, code: u16, kind: str, body: [u8]) {
+    let status = final_status(code)
+    let bare = status == 204 || status == 304
+    push_status(mut r, status, if bare { "" } else { kind })
+    if bare {
+        end_headers(mut r)
+        return
+    }
+    r.out.push_str("Content-Length: ")
+    r.out.push_u64(body.len())
+    end_length_line(mut r)
+    if !r.head_only { r.out.push_bytes(body) }
 }
 
 /// Answers a request without a route: 404 for an unknown path, 405 for a known path.
@@ -196,10 +240,9 @@ priv fn res_unmatched(mut r: Res, routes: Routes, leaf: u32) {
     r.status(405)
 }
 
-/// The 200 reply from the prebuilt head of `kind`.
-priv fn Res.templated(mut r: Res, kind: Kind, body: [u8]) {
-    if r.done { return }
-    r.done = true
+/// The prebuilt 200 head of `kind`, up to where the length goes.
+@inline
+priv fn push_template(mut r: Res, kind: Kind) {
     let head: [u8] = r.heads[head_index(kind)].view_of()
     if r.close {
         // `Connection` goes before `Content-Length`, as in `pkg/http`.
@@ -208,16 +251,98 @@ priv fn Res.templated(mut r: Res, kind: Kind, body: [u8]) {
     } else {
         r.out.push_bytes(head)
     }
+}
+
+/// The 200 reply from the prebuilt head of `kind`.
+priv fn Res.templated(mut r: Res, kind: Kind, body: [u8]) {
+    if r.done { return }
+    r.done = true
+    push_template(mut r, kind)
     r.out.push_u64(body.len())
-    if r.extra.is_empty() {
-        r.out.push_str("\r\n\r\n")
-    } else {
-        r.out.push_str("\r\n")
-        r.out.push_bytes(r.extra.view_of())
-        r.extra.clear()
-        r.out.push_str("\r\n")
-    }
+    end_length_line(mut r)
     if !r.head_only { r.out.push_bytes(body) }
+}
+
+/// Writes a head whose length is still blank, for a body that is then appended to `out`. A 200 of
+/// `kind` comes from its template. Returns where the blank ends (0 if the status has no body) and
+/// where the body starts.
+priv fn open_body(mut r: Res, code: u16, kind: Option<Kind>, content_type: str) -> (u64, u64) {
+    if code == 200 && kind is .Some(k) {
+        push_template(mut r, k)
+    } else {
+        let status = final_status(code)
+        let bare = status == 204 || status == 304
+        push_status(mut r, status, if bare { "" } else { content_type })
+        if bare {
+            end_headers(mut r)
+            return (0, r.out.len())
+        }
+        r.out.push_str("Content-Length: ")
+    }
+    // Spaces before a header value are legal (RFC 9112, section 5), so the body never moves.
+    r.out.push_str("          ")
+    let field = r.out.len()
+    end_length_line(mut r)
+    (field, r.out.len())
+}
+
+/// Writes the length of the body into the blank that ends at `field`, and drops a body that is not
+/// sent: the one of `HEAD`, 204 and 304.
+priv fn close_body(mut r: Res, field: u64, start: u64) {
+    if field != 0 {
+        let n = r.out.len() - start
+        loop (at: u64 = field - 1) {
+            r.out.set(at, '0' + (n % 10).to_u8())
+            n /= 10
+            if n == 0 { break }
+            continue(at - 1)
+        }
+    }
+    if field == 0 || r.head_only { r.out.truncate(start) }
+}
+
+/// The handler of `write` removed bytes of earlier replies: nothing queued can be sent any more.
+@cold
+priv fn write_broken(mut r: Res) {
+    r.out.clear()
+    r.close = true
+    write_other(mut r, 500, "", "")
+}
+
+/// Replies `code` with what `body` appends to the reply buffer, so a large reply is not copied.
+/// `body` must only append: if the buffer comes back shorter, the answer is 500 and a close.
+pub fn Res.write(mut r: Res, code: u16, content_type: str, body: (mut std.bytes.Bytes) -> ()) {
+    if r.done { return }
+    r.done = true
+    let (field, start) = open_body(mut r, code, template_of(content_type), content_type)
+    body(mut r.out)
+    if r.out.len() < start {
+        write_broken(mut r)
+        return
+    }
+    close_body(mut r, field, start)
+}
+
+/// Replies `code` with `value` as JSON, written straight into the reply buffer.
+pub fn Res.json_of<T: std.Json>(mut r: Res, code: u16, value: T) {
+    if r.done { return }
+    r.done = true
+    let (field, start) = open_body(mut r, code, .Some(.Json), "application/json")
+    let room = r.room
+    let need: u64 = 0
+    loop {
+        r.out.resize(start + room, 0)
+        need = 0
+        let into: [u8] = r.out.slice_mut(start, start + room)
+        // Counts what does not fit, so one more pass with that much room holds it all.
+        std.Json.to_json(value, mut into, mut need)
+        if need <= room { break }
+        room = need + need / 8
+    }
+    r.out.truncate(start + need)
+    // The room is zeroed for every reply: after one large value it shrinks back.
+    r.room = if need < room / 4 { std.num.max(room / 2, MIN_ROOM) } else { room }
+    close_body(mut r, field, start)
 }
 
 /// Adds the header line `name: value` to the reply; call it before the finishing call. Control bytes
@@ -238,15 +363,7 @@ pub fn Res.header(mut r: Res, name: str, value: [u8]) {
 
 /// Replies with any status and content type. Only the first reply of a request is written.
 pub fn Res.send(mut r: Res, code: u16, content_type: str, body: [u8]) {
-    if code == 200 {
-        match content_type {
-            "text/plain" => return r.templated(.Text, body)
-            "text/html; charset=utf-8" => return r.templated(.Html, body)
-            "application/json" => return r.templated(.Json, body)
-            "application/octet-stream" => return r.templated(.Bytes, body)
-            _ => ()
-        }
-    }
+    if code == 200 && template_of(content_type) is .Some(kind) { return r.templated(kind, body) }
     if r.done { return }
     r.done = true
     write_other(mut r, code, content_type, body)
