@@ -4,17 +4,23 @@ namespace blud
 /// Queues an accept. While draining it is cancelled right away, so it only takes a connection that
 /// already waits.
 priv fn arm_accept(mut w: Loop) needs { std.sys.Net } {
+    if w.ring.is_empty() {
+        if w.listener is .None { return }
+        w.accepting = true
+        w.epoll[0].due.push(user_data(OP_ACCEPT, 0, 0))
+        return
+    }
     if w.listener is .Some(l) {
         if std.sys.Net.native_fd(l) is .Some(native) {
             let ud = user_data(OP_ACCEPT, 0, 0)
-            w.accepting = w.ring.push_accept(native, ud)
+            w.accepting = w.ring[0].push_accept(native, ud)
             if !w.accepting {
-                let _ = w.ring.submit_and_wait(0)
-                w.accepting = w.ring.push_accept(native, ud)
+                let _ = w.ring[0].submit_and_wait(0)
+                w.accepting = w.ring[0].push_accept(native, ud)
             }
         }
     }
-    if w.res.draining && w.accepting { cancel_accept(mut w.ring) }
+    if w.res.draining && w.accepting { cancel_accept(mut w.ring[0]) }
 }
 
 priv fn cancel_accept(mut ring: std.sys.Uring) {
@@ -31,13 +37,14 @@ priv fn stop(mut w: Loop, order: u32) needs { std.sys.Net } {
     if order == HALT { w.halt = true }
     if w.res.draining { return }
     w.res.draining = true
-    if w.accepting { cancel_accept(mut w.ring) } else { arm_accept(mut w) }
+    if w.accepting && !w.ring.is_empty() { cancel_accept(mut w.ring[0]) } else { arm_accept(mut w) }
 }
 
-priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net } {
+priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net, std.sys.Poll } {
     w.accepting = false
     if result >= 0 {
-        match move w.ring.take_accepted_fd() {
+        let fd = if w.ring.is_empty() { w.epoll[0].taken.take() } else { w.ring[0].take_accepted_fd() }
+        match move fd {
             .Some(fd) => {
                 if w.live >= w.options.max_conns {
                     std.sys.Net.close_quiet(move fd)

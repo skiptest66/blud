@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check:
-    # The prebuilt Blood needs x86-64-v3 and the server io_uring: both are there on this image.
+    # The prebuilt Blood needs x86-64-v3 and the ring runs of check.sh io_uring: both are there on this image.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -26,3 +26,5 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Check, lint, test and acceptance
         run: bench/check.sh
+      - name: Run it under Docker's default seccomp profile
+        run: bench/docker.sh

@@ -8,9 +8,14 @@ namespace blud
 priv fn resume_later(mut w: Loop, slot: u64) -> bool {
     if w.conns[slot].resume { return true }
     let ud = user_data(OP_RESUME, w.conns[slot].gen, slot)
-    if !w.ring.push_timeout(0, ud) {
-        let _ = w.ring.submit_and_wait(0)
-        if !w.ring.push_timeout(0, ud) { return false }
+    if w.ring.is_empty() {
+        w.epoll[0].due.push(ud)
+        w.conns[slot].resume = true
+        return true
+    }
+    if !w.ring[0].push_timeout(0, ud) {
+        let _ = w.ring[0].submit_and_wait(0)
+        if !w.ring[0].push_timeout(0, ud) { return false }
     }
     w.conns[slot].resume = true
     true
@@ -23,7 +28,7 @@ priv fn resumed(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { Io
 }
 
 /// Ends a connection whose last reply is out.
-priv fn end_last(mut w: Loop, slot: u64) needs { std.sys.Net } {
+priv fn end_last(mut w: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
     if w.conns[slot].gentle { start_linger(mut w, slot) } else { start_close(mut w, slot) }
 }
 
@@ -31,7 +36,7 @@ priv fn end_last(mut w: Loop, slot: u64) needs { std.sys.Net } {
 /// unread bytes resets the connection, which can cut that reply. `sweep` closes the slot after one to
 /// two seconds, whatever the client does.
 @cold
-priv fn start_linger(mut w: Loop, slot: u64) needs { std.sys.Net } {
+priv fn start_linger(mut w: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
     let shut = if w.conns[slot].fd is .Some(fd) {
         match (try std.sys.Net.shutdown_write(fd)) {
             .Ok(_) => true

@@ -4,7 +4,8 @@
 #
 #     bench/check.sh            OUT (default /tmp/blud/check) gets the binary and the logs
 #
-# The acceptance modes run at the same time, each against its own server on its own port.
+# The acceptance modes run at the same time, each against its own server on its own port, and all of them
+# twice: on the ring, and on `epoll` under `noring`, which blocks io_uring as a container does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=${OUT:-/tmp/blud/check}
@@ -22,6 +23,9 @@ for command in "blood check" "blood lint" "blood test" "blood test --fuzz 100" \
     $command
 done
 
+step "cc bench/noring.c"
+cc -O2 -Wall -o "$out/noring" bench/noring.c
+
 listening() {
     (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
@@ -32,7 +36,7 @@ mode() {
     local port=$1 name=$2 server status=0
     shift 2
     if listening "$port"; then echo "port $port is taken"; return 1; fi
-    "$out/app" "$port" "$@" &
+    $app "$port" "$@" 2>"$out/$name-$run.err" &
     server=$!
     trap 'kill -9 "$server" 2>/dev/null || true' EXIT
     for _ in $(seq 500); do
@@ -44,26 +48,35 @@ mode() {
     timeout -s INT 120 python3 -I bench/accept "$port" "${args[@]}" || status=1
     if ! kill -TERM "$server" 2>/dev/null; then echo "the server ended by itself"; status=1; fi
     wait "$server" || { echo "the server ended with status $?"; status=1; }
+    cat "$out/$name-$run.err"
+    # So that no run tests the other way of waiting.
+    if [ "$(grep -c 'runs on epoll' "$out/$name-$run.err")" != "$epoll" ]; then echo "not on $run"; status=1; fi
     trap - EXIT
     return $status
 }
 
-step "bench/accept: plain, workers, idle, helpers, stop, files"
-names=(plain workers idle helpers stop files)
-(mode 24611 plain 1) >"$out/plain.log" 2>&1 &
-pids=($!)
-(mode 24612 workers 2) >"$out/workers.log" 2>&1 &
-pids+=($!)
-(mode 24613 idle 1 2) >"$out/idle.log" 2>&1 &
-pids+=($!)
-(mode 24614 helpers 1 1 4) >"$out/helpers.log" 2>&1 &
-pids+=($!)
-# `stop` starts its own servers, on the ports after this one.
-timeout -s INT 120 python3 -I bench/accept 24620 stop "$out/app" >"$out/stop.log" 2>&1 &
-pids+=($!)
-# So does `files`, with a directory that it writes and removes.
-timeout -s INT 120 python3 -I bench/accept 24640 files "$out/app" >"$out/files.log" 2>&1 &
-pids+=($!)
+step "bench/accept: plain, workers, idle, helpers, stop, files, on the ring and on epoll"
+names=()
+pids=()
+# start NAME COMMAND...: runs one mode in the background.
+start() {
+    local name=$1-$run
+    shift
+    "$@" >"$out/$name.log" 2>&1 &
+    pids+=($!)
+    names+=("$name")
+}
+for run in ring epoll; do
+    if [ $run = ring ]; then app=$out/app base=24600 epoll=0; else app="$out/noring $out/app" base=24700 epoll=1; fi
+    start plain mode $((base + 11)) plain 1
+    start workers mode $((base + 12)) workers 2
+    start idle mode $((base + 13)) idle 1 2
+    start helpers mode $((base + 14)) helpers 1 1 4
+    # `stop` starts its own servers, on the ports after this one.
+    start stop timeout -s INT 120 python3 -I bench/accept $((base + 20)) stop "$app"
+    # So does `files`, with a directory that it writes and removes.
+    start files timeout -s INT 120 python3 -I bench/accept $((base + 40)) files "$app"
+done
 
 failed=()
 for i in "${!names[@]}"; do

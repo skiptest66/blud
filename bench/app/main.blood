@@ -103,12 +103,13 @@ priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError> needs { std.s
 }
 
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { blud.Io }
+    needs { blud.Io, std.sys.Stdio }
 {
     let id = w.id()
     let out = std.bytes.Bytes.with_capacity(256)
     let kept = std.bytes.Bytes.new()
     kept.resize(COPY_MAX * 1024, 'x')
+    if w.id() == 0 && w.on_epoll() { std.sys.Stdio.eprintln("app: io_uring is blocked here, so it runs on epoll and takes more CPU") }
     w.run() { req, mut res =>
         match req.route() {
             ROOT => {

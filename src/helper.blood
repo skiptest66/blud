@@ -7,9 +7,20 @@ priv const JOBS_MAX: u64 = 1_024
 /// Where a worker gets its finished jobs back. Every job it has out holds a reference.
 priv struct Port {
     done: std.sync.Channel<Done>
-    wake: std.sys.UringWake
+    wake: Wake
     /// What `serve` asks of the worker: one of `RUN`, `DRAIN` and `HALT`.
     stop: std.sync.Atomic<u32>
+}
+
+/// What ends the wait of a worker, with a ring and without.
+priv struct Wake {
+    ring: Option<std.sys.UringWake> = .None
+    poll: Option<std.sys.Waker> = .None
+}
+
+priv fn wake_up(w: Wake) {
+    if w.ring.view_of() is .Some(e) { e.signal() }
+    if w.poll.view_of() is .Some(e) { e.wake() }
 }
 
 priv const RUN: u32 = 0
@@ -35,21 +46,18 @@ priv struct Done {
     close: bool
 }
 
-priv fn port_new(listener: std.sys.NativeSocketFd) -> Option<std.sync.Shared<Port>> needs { std.sys.Net } {
-    match move std.sys.UringWake.open(listener) {
-        .Some(wake) => {
-            let done = std.sync.Channel.new<Done>(JOBS_MAX)
-            .Some(std.sync.Shared.new<Port>(Port { done: move done, wake: move wake, stop: std.sync.Atomic.new<u32>(RUN) }))
-        }
-        .None => .None
-    }
+priv fn port_new(move wake: Wake) -> std.sync.Shared<Port> {
+    let done = std.sync.Channel.new<Done>(JOBS_MAX)
+    std.sync.Shared.new<Port>(Port { done: move done, wake: move wake, stop: std.sync.Atomic.new<u32>(RUN) })
 }
 
 priv fn port_release(move port: std.sync.Shared<Port>) {
     std.sync.Shared.release_with<Port>(move port) { move p =>
         let Port { done, wake, .. } = move p
         std.sync.Channel.release<Done>(move done)
-        std.sys.UringWake.close(move wake)
+        let Wake { ring, poll } = move wake
+        if move ring is .Some(e) { std.sys.UringWake.close(move e) }
+        if move poll is .Some(e) { std.sys.Waker.release(move e) }
     }
 }
 
@@ -66,19 +74,21 @@ priv fn job_finish(
     std.sync.Shared.with<Port, ()>(port) { p =>
         // Refused only when the worker has ended.
         if std.mem.take(mut done) is .Some(d) { let _ = p.done.send(move d).is_ok() }
-        p.wake.signal()
+        wake_up(p.wake)
     }
     port_release(move port)
 }
 
 /// Queues the poll that reports finished jobs, and says whether the ring took it. It fires once.
 priv fn arm_wake(mut ring: std.sys.Uring, port: std.sync.Shared<Port>) -> bool {
-    std.sync.Shared.with<Port, bool>(port) { p => ring.push_poll_wake(p.wake, user_data(OP_WAKE, 0, 0)) }
+    std.sync.Shared.with<Port, bool>(port) { p =>
+        if p.wake.ring.view_of() is .Some(wake) { ring.push_poll_wake(wake, user_data(OP_WAKE, 0, 0)) } else { false }
+    }
 }
 
 /// Hands the request in `res.parked` to the helpers, with the replies that go before its own.
 @cold
-priv fn park(mut w: Loop, slot: u64) needs { std.sys.Net } {
+priv fn park(mut w: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
     w.res.later = false
     let (a, b) = (pool_take(mut w.pool), pool_take(mut w.pool))
     let req = std.mem.replace(mut w.res.parked, move a)
@@ -95,7 +105,7 @@ priv fn park(mut w: Loop, slot: u64) needs { std.sys.Net } {
 }
 
 /// Answers 503 and closes when no helper can take the job.
-priv fn refuse(mut w: Loop, slot: u64, move job: Job) needs { std.sys.Net } {
+priv fn refuse(mut w: Loop, slot: u64, move job: Job) needs { std.sys.Net, std.sys.Poll } {
     let Job { req, out, port, .. } = move job
     port_release(move port)
     pool_put(mut w.pool, move req)
@@ -110,9 +120,12 @@ priv fn refuse(mut w: Loop, slot: u64, move job: Job) needs { std.sys.Net } {
 
 /// Queues the replies of the helpers.
 @cold
-priv fn finished(mut w: Loop) needs { std.sys.Net } {
+priv fn finished(mut w: Loop) needs { std.sys.Net, std.sys.Poll } {
     // Drained before the channel is read, so that a later signal is not lost.
-    std.sync.Shared.with<Port, ()>(w.port) { p => p.wake.drain() }
+    std.sync.Shared.with<Port, ()>(w.port) { p =>
+        // `Poll.wait` has drained the other one.
+        if p.wake.ring.view_of() is .Some(wake) { wake.drain() }
+    }
     let order = std.sync.Shared.with<Port, u32>(w.port) { p => p.stop.load(.Acquire) }
     if order != RUN { stop(mut w, order) }
     loop {

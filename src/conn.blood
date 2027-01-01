@@ -91,19 +91,19 @@ priv fn close_slot(mut conns: Vec<Conn>, mut free: Vec<u32>, slot: u64) needs { 
 priv fn start_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
     if w.conns[slot].closing { return }
     w.conns[slot].closing = true
-    if !w.conns[slot].armed {
+    if !w.conns[slot].armed || w.ring.is_empty() {
         finish_close(mut w, slot)
         return
     }
     let target = user_data(OP_POLL, w.conns[slot].gen, slot)
     let ud = user_data(OP_CANCEL, w.conns[slot].gen, slot)
-    if !w.ring.push_cancel_raw(target, ud) {
-        let _ = w.ring.submit_and_wait(0)
-        if !w.ring.push_cancel_raw(target, ud) {
+    if !w.ring[0].push_cancel_raw(target, ud) {
+        let _ = w.ring[0].submit_and_wait(0)
+        if !w.ring[0].push_cancel_raw(target, ud) {
             // `shutdown` does not end a multishot poll, it only posts one more event. The slot stays
             // open so that this event reads the end and closes again.
             if w.conns[slot].fd is .Some(fd) {
-                if std.sys.Net.native_fd(fd) is .Some(native) { w.ring.shutdown_rdwr(native) }
+                if std.sys.Net.native_fd(fd) is .Some(native) { w.ring[0].shutdown_rdwr(native) }
             }
             w.conns[slot].closing = false
         }
@@ -112,6 +112,7 @@ priv fn start_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
 
 priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
     if w.conns[slot].lingering { w.lingering -= 1 }
+    if w.ring.is_empty() { drop_held(mut w, slot) }
     close_slot(mut w.conns, mut w.free, slot)
     w.live -= 1
     if !w.accepting { arm_accept(mut w) }
@@ -144,8 +145,10 @@ priv fn sweep(mut w: Loop, handle: (Req, mut Res) -> ()) needs { Io } {
             // judging. The read answers the request, or closes the slot, or finds nothing.
             pump(mut w, slot, handle)
             if expired(w, slot) && !w.conns[slot].busy { start_close(mut w, slot) }
+        } else if w.ring.is_empty() {
+            start_close(mut w, slot)
         } else if w.conns[slot].fd is .Some(fd) {
-            if std.sys.Net.native_fd(fd) is .Some(native) { w.ring.shutdown_rdwr(native) }
+            if std.sys.Net.native_fd(fd) is .Some(native) { w.ring[0].shutdown_rdwr(native) }
         }
     }
 }

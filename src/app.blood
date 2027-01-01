@@ -2,7 +2,7 @@ namespace blud
 
 /// The services a worker function needs. One that Blud starts to use is added here, so that
 /// `needs { blud.Io }` stays true.
-pub layer Io = { std.sys.Net, std.sys.Clock, std.sys.Fs }
+pub layer Io = { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Poll }
 
 /// How `serve` listens and what it accepts.
 @derive(Copy)
@@ -34,13 +34,18 @@ pub linear struct Worker {
     priv port: std.sync.Shared<Port>
     priv files: Vec<File>
     priv opened: std.sync.Shared<Opened>
+    /// What it waits with if io_uring is blocked.
+    priv poller: Option<std.sys.Poller>
 }
 
 /// This worker's number, from 0.
 pub fn Worker.id(w: Worker) -> u64 { w.id }
 
-/// Serves on the calling thread. Returns when `serve` has told the worker to stop, or the ring
-/// fails.
+/// Whether io_uring is blocked here, so that the worker runs on `epoll` and takes more CPU per request.
+pub fn Worker.on_epoll(w: Worker) -> bool { w.poller is .Some(_) }
+
+/// Serves on the calling thread. Returns when `serve` has told the worker to stop, or the ring,
+/// or `epoll`, fails.
 pub fn Worker.run(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
     needs { Io }
 {
@@ -48,8 +53,12 @@ pub fn Worker.run(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), st
 }
 
 /// For a worker function that cannot start.
-pub fn Worker.close(move w: Worker) needs { std.sys.Net } {
-    let Worker { listener, jobs, port, opened, .. } = move w
+pub fn Worker.close(move w: Worker) needs { std.sys.Net, std.sys.Poll } {
+    let Worker { listener, jobs, port, opened, poller, .. } = move w
+    if move poller is .Some(p) {
+        let poll = move p
+        let _ = (try std.sys.Poll.close(mut poll)).is_ok()
+    }
     release_opened(move opened)
     jobs.release()
     port_release(move port)
@@ -115,7 +124,7 @@ priv fn tell(ports: Vec<std.sync.Shared<Port>>, order: u32) {
     for i in 0..ports.len() {
         std.sync.Shared.with<Port, ()>(ports[i]) { p =>
             p.stop.store(order, .Release)
-            p.wake.signal()
+            wake_up(p.wake)
         }
     }
 }
@@ -179,6 +188,28 @@ priv fn start_helpers(
     }
 }
 
+/// Whether the kernel, or the container around us, lets us use io_uring.
+priv fn ring_works(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    if std.sys.Net.native_fd(listener) is .Some(native) {
+        if move std.sys.Uring.open(native) is .Some(ring) {
+            std.sys.Uring.close(move ring)
+            return true
+        }
+    }
+    false
+}
+
+/// The wake of one worker, and what it waits with if it has no ring.
+priv fn wake_new(listener: std.os.Fd, ring: bool) -> (Option<std.sys.Poller>, Wake) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if ring && std.sys.Net.native_fd(listener) is .Some(native) {
+        if move std.sys.UringWake.open(native) is .Some(wake) { return (.None, Wake { ring: .Some(move wake) }) }
+        fail std.sys.io_of(std.os.ENOSYS, "eventfd is unavailable")
+    }
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(std.sys.Token { raw: user_data(OP_WAKE, 0, 0) })?
+    (.Some(move poller), Wake { poll: .Some(move waker) })
+}
+
 /// Starts one worker per listener, up to the first that cannot start. `ports` gets a reference to
 /// the port of each.
 priv fn start_workers(
@@ -191,25 +222,23 @@ priv fn start_workers(
     mut ports: Vec<std.sync.Shared<Port>>,
     mut threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
     mut failure: Option<std.sys.IoError>,
-) needs { std.sys.Net, std.sys.Threads } {
+) needs { std.sys.Net, std.sys.Threads, std.sys.Poll } {
+    let ring = !listeners.is_empty() && ring_works(listeners[0])
     for id in 0..listeners.len() {
         if failure is .Some(_) { break }
         let listener = match (try listeners.pop()) {
             .Ok(fd) => fd
             .Err(_) => break
         }
-        let opened: Option<std.sync.Shared<Port>> = match std.sys.Net.native_fd(listener) {
-            .Some(native) => port_new(native)
-            .None => .None
-        }
-        match move opened {
-            .None => {
+        match move (try wake_new(listener, ring)) {
+            .Err(e) => {
                 std.sys.Net.close_quiet(move listener)
-                failure = .Some(std.sys.io_of(std.os.ENOSYS, "eventfd is unavailable"))
+                failure = .Some(move e)
             }
-            .Some(port) => {
+            .Ok((poller, wake)) => {
+                let port = port_new(move wake)
                 ports.push(port.share())
-                let args = Worker { id, listener: move listener, options, routes: routes.clone(), jobs: sink.share(), port: move port, files: site.files.clone(), opened: site.opened.share() }
+                let args = Worker { id, listener: move listener, options, routes: routes.clone(), jobs: sink.share(), port: move port, files: site.files.clone(), opened: site.opened.share(), poller: move poller }
                 // `worker` itself is the entry: a thread entry captures nothing, callbacks included.
                 match std.sys.Thread.spawn(move args, worker) {
                     .Ok(t) => threads.push(move t)
@@ -282,9 +311,9 @@ pub fn serve_with(
     if failure is .Some(e) { fail e }
 }
 
-/// Runs `worker` on `options.workers` threads, each with its own listener and ring. Returns after
-/// SIGTERM or SIGINT, once the workers have drained, or when all have ended. There are no helpers:
-/// `Res.later` does nothing.
+/// Runs `worker` on `options.workers` threads, each with its own listener and ring, or `epoll` where
+/// io_uring is blocked. Returns after SIGTERM or SIGINT, once the workers have drained, or when all
+/// have ended. There are no helpers: `Res.later` does nothing.
 pub fn serve(options: Options, routes: Routes, worker: (move Worker) -> Result<(), std.sys.IoError>)
     needs { Io, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError }
 {

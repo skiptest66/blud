@@ -1,5 +1,5 @@
 /// The event loop: one multishot `POLL` per connection, `recv` until `WouldBlock`, one `SEND` per
-/// connection at a time.
+/// connection at a time. Where io_uring is blocked, `poll.blood` plays the ring.
 namespace blud
 
 priv const RX_CAP: u64 = 65_536
@@ -10,7 +10,9 @@ priv const READS_MAX: u64 = 16
 priv const TAIL_KEEP: u64 = 65_536
 
 priv linear struct Loop {
-    ring: std.sys.Uring
+    /// The ring, or else `epoll`: one of the two has one element, the other none.
+    ring: Vec<std.sys.Uring>
+    epoll: Vec<Epoll>
     /// Gone once the worker drains.
     listener: Option<std.os.Fd>
     options: Options
@@ -41,49 +43,49 @@ priv linear struct Loop {
 priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
     needs { Io }
 {
-    let Worker { listener, options, routes, jobs, port, files, opened, .. } = move w
-    let ring: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
-        .Some(native) => std.sys.Uring.open(native)
-        .None => .None
-    }
-    match move ring {
-        .None => {
-            std.sys.Net.close_quiet(move listener)
-            jobs.release()
-            port_release(move port)
-            release_opened(move opened)
-            .Err(std.sys.io_of(std.os.ENOSYS, "io_uring is unavailable"))
-        }
-        .Some(ring) => {
+    let Worker { listener, options, routes, jobs, port, files, opened, poller, .. } = move w
+    let ring: Vec<std.sys.Uring> = []
+    let epoll: Vec<Epoll> = []
+    if move poller is .Some(p) {
+        epoll.push(epoll_new(move p))
+    } else if std.sys.Net.native_fd(listener) is .Some(native) {
+        if move std.sys.Uring.open(native) is .Some(made) {
             // Accepted sockets inherit TCP_NODELAY from the listener.
-            if std.sys.Net.native_fd(listener) is .Some(native) { ring.tune_tcp(native) }
-            let res = res_new(options.helpers > 0)
-            res.files = move files
-            let lp = Loop {
-                ring: move ring,
-                listener: .Some(move listener),
-                options,
-                routes,
-                res,
-                rx: std.bytes.Bytes.with_capacity(RX_CAP),
-                pool: pool_new(),
-                conns: [],
-                free: [],
-                jobs: move jobs,
-                port: move port,
-                opened: move opened,
-            }
-            let ended = run(mut lp, handle)
-            shut_down(move lp)
-            ended
+            made.tune_tcp(native)
+            ring.push(move made)
         }
     }
+    let res = res_new(options.helpers > 0)
+    res.files = move files
+    let lp = Loop {
+        ring: move ring,
+        epoll: move epoll,
+        listener: .Some(move listener),
+        options,
+        routes,
+        res,
+        rx: std.bytes.Bytes.with_capacity(RX_CAP),
+        pool: pool_new(),
+        conns: [],
+        free: [],
+        jobs: move jobs,
+        port: move port,
+        opened: move opened,
+    }
+    let ended = if lp.ring.is_empty() && lp.epoll.is_empty() {
+        .Err(std.sys.io_of(std.os.ENOSYS, "io_uring is unavailable"))
+    } else {
+        run(mut lp, handle)
+    }
+    shut_down(move lp)
+    ended
 }
 
-priv fn shut_down(move w: Loop) needs { std.sys.Net } {
-    let Loop { ring, listener, conns, jobs, port, opened, .. } = move w
+priv fn shut_down(move w: Loop) needs { std.sys.Net, std.sys.Poll } {
+    let Loop { ring, epoll, listener, conns, jobs, port, opened, .. } = move w
     // Closing the ring first ends every operation that still names a descriptor.
-    std.sys.Uring.close(move ring)
+    ring.drain_with { move r => std.sys.Uring.close(move r) }
+    epoll.drain_with { move e => epoll_close(move e) }
     release_opened(move opened)
     close_fd(move listener)
     conns.drain_with { move c =>
@@ -96,24 +98,32 @@ priv fn shut_down(move w: Loop) needs { std.sys.Net } {
     port_release(move port)
 }
 
-/// Turns the ring until the worker is told to stop and has drained, or `io_uring_enter` fails.
+/// Turns the ring until the worker is told to stop and has drained, or the wait fails.
 priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
     needs { Io }
 {
+    if w.ring.is_empty() {
+        match watch_listener(mut w) { .Ok(_) => (), .Err(e) => return .Err(e) }
+    }
     arm_accept(mut w)
     loop {
-        if !w.waking { w.waking = arm_wake(mut w.ring, w.port) }
+        if !w.waking { w.waking = w.ring.is_empty() || arm_wake(mut w.ring[0], w.port) }
         // These wait for a later turn, and nothing else may wake the worker.
-        if !w.accepting || !w.waking || w.late || w.lingering > 0 { let _ = w.ring.push_timeout(500_000_000, user_data(OP_TIMER, 0, 0)) }
-        let rc = w.ring.submit_and_wait(1)
-        if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
-            return .Err(std.sys.io_of(-rc, "io_uring_enter"))
+        let tick = !w.accepting || !w.waking || w.late || w.lingering > 0
+        if w.ring.is_empty() {
+            match poll_wait(mut w, if tick { .Some(500_000_000u64) } else { .None }) { .Ok(_) => (), .Err(e) => return .Err(e) }
+        } else {
+            if tick { let _ = w.ring[0].push_timeout(500_000_000, user_data(OP_TIMER, 0, 0)) }
+            let rc = w.ring[0].submit_and_wait(1)
+            if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
+                return .Err(std.sys.io_of(-rc, "io_uring_enter"))
+            }
         }
         let before = w.res.second
         let ticked = res_tick(mut w.res, std.sys.Clock.wall())
         if ticked && !w.accepting { arm_accept(mut w) }
         loop {
-            let c = w.ring.pop_cqe()
+            let c = if w.ring.is_empty() { poll_next(mut w) } else { w.ring[0].pop_cqe() }
             if !c.ok { break }
             let op = c.user_data >> 56
             if op >= OP_ACCEPT {
@@ -125,9 +135,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
                 }
                 continue
             }
-            let slot = c.user_data & 0xffff_ffff
-            let gen = (c.user_data >> 32).to_u32() & GEN_MASK
-            if slot >= w.conns.len() || w.conns[slot].gen != gen { continue }
+            let .Some(slot) = slot_of(w, c.user_data) else { continue }
             if op == OP_POLL {
                 polled(mut w, slot, c.res, c.flags, handle)
             } else if op == OP_SEND {
@@ -136,7 +144,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
                 resumed(mut w, slot, handle)
             }
         }
-        w.ring.commit_cq()
+        if !w.ring.is_empty() { w.ring[0].commit_cq() }
         if ticked {
             // After a silence the requests that end it are still arriving: sweep a second later.
             // Only once, because a handler may block for that long every time.
@@ -147,16 +155,29 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
     }
 }
 
+/// The slot that `ud` names, if it still holds the same connection.
+@inline
+priv fn slot_of(w: Loop, ud: u64) -> Option<u64> {
+    let slot = ud & 0xffff_ffff
+    let gen = (ud >> 32).to_u32() & GEN_MASK
+    if slot < w.conns.len() && w.conns[slot].gen == gen { .Some(slot) } else { .None }
+}
+
 /// Queues the multishot poll of `slot`, or closes the connection if the ring takes nothing.
-priv fn arm_poll(mut w: Loop, slot: u64) needs { std.sys.Net } {
+priv fn arm_poll(mut w: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if w.ring.is_empty() {
+        w.conns[slot].armed = await_bytes(mut w, slot)
+        if !w.conns[slot].armed { start_close(mut w, slot) }
+        return
+    }
     let ud = user_data(OP_POLL, w.conns[slot].gen, slot)
     let queued = if w.conns[slot].fd is .Some(fd) {
         if std.sys.Net.native_fd(fd) is .Some(native) {
-            if w.ring.push_poll_mshot(native, ud) {
+            if w.ring[0].push_poll_mshot(native, ud) {
                 true
             } else {
-                let _ = w.ring.submit_and_wait(0)
-                w.ring.push_poll_mshot(native, ud)
+                let _ = w.ring[0].submit_and_wait(0)
+                w.ring[0].push_poll_mshot(native, ud)
             }
         } else {
             false
@@ -190,7 +211,7 @@ priv fn polled(mut w: Loop, slot: u64, result: i32, flags: u32, handle: (Req, mu
 }
 
 priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) needs { Io } {
-    let buf = w.ring.take_send_buf()
+    let buf = if w.ring.is_empty() { take_held(mut w, slot) } else { w.ring[0].take_send_buf() }
     w.conns[slot].busy = false
     w.conns[slot].seen = w.res.second
     if result <= 0 {
@@ -220,16 +241,17 @@ priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) 
 }
 
 /// Queues `buf[from..]` on `slot`, or closes the connection if the ring takes nothing.
-priv fn push_reply(mut w: Loop, slot: u64, move buf: std.bytes.Bytes, from: u64) needs { std.sys.Net } {
+priv fn push_reply(mut w: Loop, slot: u64, move buf: std.bytes.Bytes, from: u64) needs { std.sys.Net, std.sys.Poll } {
+    if w.ring.is_empty() { return hold(mut w, slot, move buf, from) }
     let ud = user_data(OP_SEND, w.conns[slot].gen, slot)
     if w.conns[slot].fd is .Some(fd) {
         if std.sys.Net.native_fd(fd) is .Some(native) {
-            match move w.ring.push_send(native, move buf, from, ud) {
+            match move w.ring[0].push_send(native, move buf, from, ud) {
                 .Queued => w.conns[slot].busy = true
                 .Empty { buf: back } => pool_put(mut w.pool, move back)
                 .Full { buf: back } => {
-                    let _ = w.ring.submit_and_wait(0)
-                    match move w.ring.push_send(native, move back, from, ud) {
+                    let _ = w.ring[0].submit_and_wait(0)
+                    match move w.ring[0].push_send(native, move back, from, ud) {
                         .Queued => w.conns[slot].busy = true
                         .Empty { buf: rest } => pool_put(mut w.pool, move rest)
                         .Full { buf: rest } => pool_put(mut w.pool, move rest)
@@ -242,7 +264,9 @@ priv fn push_reply(mut w: Loop, slot: u64, move buf: std.bytes.Bytes, from: u64)
 }
 
 /// One `recv` onto `rx`: 1 when bytes arrived, 0 when none are waiting, -1 at the end of the
-/// connection.
+/// connection. Kept out of line: inlined into `pump`, the compiler leaves `recv_upto` out of line
+/// instead, which takes 2 instructions more per request (callgrind, depth 16).
+@inline(never)
 priv fn read_some(conns: Vec<Conn>, slot: u64, mut rx: std.bytes.Bytes) -> i32 needs { std.sys.Net } {
     if conns[slot].fd is .Some(fd) {
         match (try std.sys.Net.recv_upto(fd, mut rx, RECV_MAX)) {
@@ -261,6 +285,8 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { Io } 
     let sent: u64 = 0
     for _ in 0..READS_MAX {
         let .Some(file) = pump_once(mut w, slot, handle) else { return }
+        // What was not read yet is an event of the next turn.
+        if w.ring.is_empty() && !w.conns[slot].ready { return }
         sent += file
         if sent >= FILE_STEP { break }
     }
@@ -354,7 +380,7 @@ priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof
         w.conns[slot].gentle = std.mem.replace(mut w.res.rejected, false) || w.res.draining
         let fresh = pool_take(mut w.pool)
         let out = std.mem.replace(mut w.res.out, move fresh)
-        if w.res.part.fd != NO_FILE { return send_with_file(mut w, slot, move out) }
+        if w.ring.is_empty() || w.res.part.fd != NO_FILE { return send_with_file(mut w, slot, move out) }
         push_reply(mut w, slot, move out, 0)
     } else if eof || last {
         start_close(mut w, slot)

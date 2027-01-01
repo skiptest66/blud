@@ -1,5 +1,6 @@
 /// A small Blud application: `GET /` counts the requests of its worker, `GET /users/{id}` answers
-/// the number and `GET /host` reads a file. Listens on 127.0.0.1:8080.
+/// the number and `GET /host` reads a file. Listens on 127.0.0.1:8080. Where io_uring is blocked it
+/// says so once on stderr.
 namespace hello
 
 const HOME: u32 = 0
@@ -15,8 +16,9 @@ priv fn host(mut res: blud.Res) needs { std.sys.Fs } {
 
 /// Runs on each worker's thread. Its locals are the worker's own state.
 priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
-    needs { blud.Io }
+    needs { blud.Io, std.sys.Stdio }
 {
+    if w.id() == 0 && w.on_epoll() { std.sys.Stdio.eprintln("hello: io_uring is blocked here, so it runs on epoll and takes more CPU") }
     let hits: u64 = 0
     w.run() { req, mut res =>
         hits += 1

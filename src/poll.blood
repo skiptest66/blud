@@ -1,0 +1,167 @@
+/// The ring's part played by `epoll` and plain system calls, where io_uring is blocked. The event loop is
+/// the same: `poll_wait` is its `submit_and_wait`, `poll_next` its `pop_cqe`.
+namespace blud
+
+priv struct Epoll {
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+    /// The next one of `events`.
+    event: u64 = 0
+    /// What the next turn starts with, as `user_data`: sends and accepts to try, slots to resume.
+    due: Vec<u64> = []
+    /// What this turn started with, and the next one of it.
+    now: Vec<u64> = []
+    at: u64 = 0
+    /// Replies that were not sent whole, by slot.
+    held: Vec<std.bytes.Bytes> = []
+    /// The connection that the last accept took.
+    taken: Option<std.os.Fd> = .None
+}
+
+priv fn epoll_new(move poller: std.sys.Poller) -> Epoll {
+    Epoll { poller: move poller, events: Vec.with_capacity(512) }
+}
+
+priv fn epoll_close(move e: Epoll) needs { std.sys.Net, std.sys.Poll } {
+    let Epoll { poller, taken, .. } = move e
+    let p = move poller
+    let _ = (try std.sys.Poll.close(mut p)).is_ok()
+    close_fd(move taken)
+}
+
+/// Watches the listener. Edge-triggered, so that it is quiet while no descriptor is left for a connection.
+priv fn watch_listener(mut w: Loop) -> Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+    let .Some(l) = w.listener else { return .Ok(()) }
+    match (try std.sys.Net.set_nonblocking(l, true)) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    let token = std.sys.Token { raw: user_data(OP_ACCEPT, 0, 0) }
+    try std.sys.Poll.register_fd(mut w.epoll[0].poller, std.os.Fd.borrow(l), token, std.sys.Interest.of(.Readable).with(.Edge))
+}
+
+/// Wakes the worker for as long as `slot` has something to read, from the start or after `await_room`.
+@cold
+priv fn await_bytes(mut w: Loop, slot: u64) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: user_data(OP_POLL, w.conns[slot].gen, slot) }
+    let .Some(fd) = w.conns[slot].fd else { return false }
+    let raw = std.os.Fd.borrow(fd)
+    let what = std.sys.Interest.of(.Readable)
+    // A new connection is the usual case, and then one call does it.
+    (try std.sys.Poll.register_fd(mut w.epoll[0].poller, raw, token, what)).is_ok()
+        || (try std.sys.Poll.modify_fd(mut w.epoll[0].poller, raw, token, what)).is_ok()
+}
+
+/// From here on only room in the socket, or its end, wakes the worker for the busy `slot`, and once.
+@cold
+priv fn await_room(mut w: Loop, slot: u64) needs { std.sys.Poll } {
+    if !w.conns[slot].armed { return }
+    w.conns[slot].armed = false
+    let token = std.sys.Token { raw: user_data(OP_POLL, w.conns[slot].gen, slot) }
+    if w.conns[slot].fd is .Some(fd) {
+        let _ = (try std.sys.Poll.modify_fd(mut w.epoll[0].poller, std.os.Fd.borrow(fd), token, std.sys.Interest.of(.Writable).with(.Edge))).is_ok()
+    }
+}
+
+/// Waits for events, at most `limit` ns, and not at all if something is due.
+@cold
+priv fn poll_wait(mut w: Loop, limit: Option<u64>) -> Result<(), std.sys.IoError> needs { std.sys.Poll } {
+    std.mem.swap(mut w.epoll[0].due, mut w.epoll[0].now)
+    w.epoll[0].at = 0
+    w.epoll[0].event = 0
+    let wait: Option<u64> = if w.epoll[0].now.is_empty() { limit } else { .Some(0) }
+    match (try std.sys.Poll.wait(mut w.epoll[0].poller, mut w.epoll[0].events, wait)) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+/// The next completion of this turn, as the ring would report it.
+@cold
+priv fn poll_next(mut w: Loop) -> std.sys.UringCqe needs { std.sys.Net, std.sys.Poll } {
+    while w.epoll[0].event < w.epoll[0].events.len() {
+        let i = w.epoll[0].event
+        let ud = w.epoll[0].events[i].token.raw
+        w.epoll[0].event = i + 1
+        let op = ud >> 56
+        if op == OP_WAKE { return std.sys.UringCqe { ok: true, user_data: ud } }
+        if op == OP_ACCEPT {
+            let c = try_accept(mut w)
+            if c.ok { return c }
+            continue
+        }
+        let .Some(slot) = slot_of(w, ud) else { continue }
+        if !w.conns[slot].busy { return std.sys.UringCqe { ok: true, user_data: ud, flags: std.sys.URING_CQE_F_MORE } }
+        if w.conns[slot].armed {
+            // It is not read before its reply is out, and would wake the worker all along.
+            await_room(mut w, slot)
+        } else {
+            let c = try_send(mut w, slot)
+            if c.ok { return c }
+        }
+    }
+    while w.epoll[0].at < w.epoll[0].now.len() {
+        let i = w.epoll[0].at
+        let ud = w.epoll[0].now[i]
+        w.epoll[0].at = i + 1
+        let op = ud >> 56
+        if op == OP_RESUME { return std.sys.UringCqe { ok: true, user_data: ud } }
+        let c = if op == OP_ACCEPT { try_accept(mut w) } else if slot_of(w, ud) is .Some(slot) { try_send(mut w, slot) } else { std.sys.UringCqe {} }
+        if c.ok { return c }
+    }
+    w.epoll[0].now.clear()
+    std.sys.UringCqe {}
+}
+
+/// Takes one connection. Nothing to report if none waits: the next one is an event.
+priv fn try_accept(mut w: Loop) -> std.sys.UringCqe needs { std.sys.Net } {
+    let .Some(l) = w.listener else { return std.sys.UringCqe {} }
+    let res: i32 = match (try std.sys.Net.accept_nonblocking(l)) {
+        .Ok(fd) => {
+            close_fd(std.mem.replace(mut w.epoll[0].taken, .Some(move fd)))
+            0
+        }
+        .Err(e) => match e.kind { .WouldBlock => -std.os.EAGAIN, .Other { code } => -code, _ => -std.os.EIO }
+    }
+    std.sys.UringCqe { ok: res != -std.os.EAGAIN || w.res.draining, user_data: user_data(OP_ACCEPT, 0, 0), res }
+}
+
+/// Keeps `buf[from..]` until the socket takes it. What was not tried yet is due in the next turn.
+@cold
+priv fn hold(mut w: Loop, slot: u64, move buf: std.bytes.Bytes, from: u64) needs { std.sys.Net, std.sys.Poll } {
+    if from >= buf.len() {
+        // A job that no helper took comes back without a reply.
+        pool_put(mut w.pool, move buf)
+        return start_close(mut w, slot)
+    }
+    while w.epoll[0].held.len() <= slot { w.epoll[0].held.push(std.bytes.Bytes.new()) }
+    w.epoll[0].held[slot] = move buf
+    w.conns[slot].busy = true
+    if from == 0 { w.epoll[0].due.push(user_data(OP_SEND, w.conns[slot].gen, slot)) } else { await_room(mut w, slot) }
+}
+
+/// Sends what is held for `slot`. Nothing to report if the socket is full, or if a helper has the slot.
+priv fn try_send(mut w: Loop, slot: u64) -> std.sys.UringCqe needs { std.sys.Net, std.sys.Poll } {
+    if slot >= w.epoll[0].held.len() || w.epoll[0].held[slot].is_empty() { return std.sys.UringCqe {} }
+    let .Some(fd) = w.conns[slot].fd else { return std.sys.UringCqe {} }
+    let res: i32 = match (try std.sys.Net.send_from(fd, w.epoll[0].held[slot], w.conns[slot].sent)) {
+        .Ok(n) => n.to_i32()
+        .Err(e) => if e.kind is .WouldBlock {
+            await_room(mut w, slot)
+            return std.sys.UringCqe {}
+        } else { -1 }
+    }
+    std.sys.UringCqe { ok: true, user_data: user_data(OP_SEND, w.conns[slot].gen, slot), res }
+}
+
+/// The reply that `try_send` has sent a part of.
+@cold
+priv fn take_held(mut w: Loop, slot: u64) -> std.bytes.Bytes {
+    std.mem.replace(mut w.epoll[0].held[slot], std.bytes.Bytes.new())
+}
+
+/// Gives back the reply that a closing `slot` still has.
+@cold
+priv fn drop_held(mut w: Loop, slot: u64) {
+    if slot < w.epoll[0].held.len() && !w.epoll[0].held[slot].is_empty() { pool_put(mut w.pool, take_held(mut w, slot)) }
+}
