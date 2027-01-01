@@ -102,7 +102,6 @@ blud.serve_with(blud.Options { workers: 2, helpers: 16 }, routes, worker, helper
   see the worker's locals, and headers added before `later` are dropped.
 - At most 1024 requests wait for a helper. One more is answered 503 and closed, as are all when no helper could start.
 - A connection that waits for a helper is never idle, so a helper needs its own time limits.
-- Handing over has a price, so quick work belongs in the worker.
 
 ## A database
 
