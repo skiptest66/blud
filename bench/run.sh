@@ -30,7 +30,7 @@ for c in "$@"; do label=${c%%=*}; if [[ $label == *@* ]]; then PATHS="$PATHS ${l
 HERE=$(cd "$(dirname "$0")" && pwd); BIN=$(mktemp -d); OUT=$BIN/out
 trap 'rm -rf "$BIN"' EXIT
 cc -O2 -pthread -o "$BIN/load" "$HERE/load.c" -lm || exit 1
-echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) cpus, Linux $(uname -r), server cpus $SERVER_CPUS, client cpus $CLIENT_CPUS, $ROUNDS rounds of ${SECS}s, path $LOAD_PATH${PATHS:+, paths$PATHS}${LOAD_HEADERS:+, headers $LOAD_HEADERS}${LOAD_ALSO:+, also $LOAD_ALSO on cpus $ALSO_CPUS}"
+echo "$(lscpu | sed -n 's/^ *Model name: *//p' | head -1), $(nproc) cpus, Linux $(uname -r), server cpus $SERVER_CPUS, client cpus $CLIENT_CPUS, $ROUNDS rounds of ${SECS}s, path $LOAD_PATH${PATHS:+, paths$PATHS}${LOAD_HEADERS:+, headers $LOAD_HEADERS}${LOAD_ALSO:+, also $LOAD_ALSO on cpus $ALSO_CPUS}"
 for _ in $(seq "$ROUNDS"); do for load in "${LOADS[@]}"; do for c in "$@"; do
     PORT=$((PORT + 1)); label=${c%%=*}; cmd=${c#*=}; name=${label%%@*}
     path=$LOAD_PATH; if [[ $label == *@* ]]; then path=${label#*@}; fi

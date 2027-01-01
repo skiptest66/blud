@@ -1,0 +1,72 @@
+name: bench
+
+# Runs when this file changes on main, or by hand, and not on other commits: a run takes some 20 minutes of the
+# account's allowance. To measure again, raise RUN and push.
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/bench.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench
+  cancel-in-progress: true
+
+env:
+  RUN: 1
+  BASE: b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca # v0.2.0
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # BASE is built from the history.
+          fetch-depth: 0
+      - name: Install Blood 0.0.30
+        # As in ci.yml. Blood wants Clang 18, which the arm64 image may not have.
+        run: |
+          command -v clang-18 || sudo apt-get install -y clang-18
+          git clone --depth 1 --branch v0.0.30 https://github.com/anomalyco/blood /tmp/blood
+          test "$(git -C /tmp/blood rev-parse HEAD)" = c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
+          sh /tmp/blood/tools/install/install.sh --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Machine
+        if: ${{ !cancelled() }}
+        run: uname -a; lscpu; clang --version
+      - name: Check
+        # ci.yml has x86-64.
+        if: ${{ !cancelled() && runner.arch == 'ARM64' }}
+        run: bench/check.sh
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p /tmp/blud && git worktree add --detach /tmp/blud/base "$BASE"
+          (cd /tmp/blud/base && blood build bench_app.main --release -o /tmp/blud/app_base)
+          blood build bench_app.main --release -o /tmp/blud/app
+          bench/rival/stage.sh /tmp/blood /tmp/blud/rival
+          bench/micro/build.sh /tmp/blud/micro
+          cc -O2 -Wall -o /tmp/blud/waits bench/waits.c && cc -O2 -Wall -o /tmp/blud/noring bench/noring.c
+      - name: Kernel and parser
+        if: ${{ !cancelled() }}
+        run: |
+          for min in 0 1 64; do /tmp/blud/waits 200 $min; done
+          printf 'Host: localhost\nUser-Agent: load\nAccept: */*\n' > /tmp/blud/short.txt
+          for h in /tmp/blud/short.txt bench/headers.txt; do /tmp/blud/micro $h /users/42/posts/7; done
+      - name: Benchmark
+        # 5 contenders, 4 loads, 14 rounds, about 1.3 s each: 6 minutes.
+        if: ${{ !cancelled() }}
+        run: |
+          SERVER_CPUS=0 CLIENT_CPUS=1 bench/run.sh 14 0.7 "1 16 1;1 64 1;1 256 1;1 64 16" \
+            "base=/tmp/blud/app_base %P 1" "blud=/tmp/blud/app %P 1" "blud-again=/tmp/blud/app %P 1" \
+            "rival=/tmp/blud/rival %P" "noring=/tmp/blud/noring /tmp/blud/app %P 1"
