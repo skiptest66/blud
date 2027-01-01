@@ -85,7 +85,7 @@ def check_pipeline(s, f, root, base="/file/"):
     wants = [(b"/", b"ok"), (url("f100.txt", base), (root / "f100.txt").read_bytes()), (b"/", b"ok"),
              (url("big.bin"), (root / "big.bin").read_bytes()), (url("one.txt", base), (root / "one.txt").read_bytes()),
              (url("nope"), b""), (url("large.bin", base), (root / "large.bin").read_bytes()),
-             (url("f100.txt"), (root / "f100.txt").read_bytes())]
+             (url("f100.txt", base), (root / "f100.txt").read_bytes())]
     last = len(wants) - 1
     s.sendall(b"".join(b"GET %s HTTP/1.1\r\n%s\r\n" % (target, b"Connection: close\r\n" if i == last else b"")
                        for i, (target, _) in enumerate(wants)))
@@ -113,6 +113,7 @@ def check_many(s, f, root):
 def check_allocs(s, f, root):
     """No allocation per file on a warm worker."""
     kinds = [(b"/file/one.txt", b""), (b"/file/f100.txt", b""), (b"/file/large.bin", b""), (b"/file/nope", b""),
+             (b"/file-later/one.txt", b""), (b"/file-later/large.bin", b""),
              (b"/file/one.txt?cc", b"If-None-Match: *\r\n")]
 
     def run(times):
@@ -309,11 +310,12 @@ def check_cut(app, root):
 
 
 def check_serving(app, root):
-    server = Server(app, idle=60, directory=(str(root),)).ready()
-    for check in [check_contents, check_pipeline, check_many]:
+    server = Server(app, helpers=4, directory=(str(root),)).ready()
+    for check, base in [(check_contents, ("/file/",)), (check_contents, ("/file-later/",)),
+                        (check_pipeline, ("/file/",)), (check_pipeline, ("/file-later/",)), (check_many, ())]:
         s, f = connect(server)
         with s, f:
-            check(s, f, root)
+            check(s, f, root, *base)
     s, f = connect(server)
     with s, f:
         check_misses(s, f)

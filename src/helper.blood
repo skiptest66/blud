@@ -30,6 +30,8 @@ priv struct Done {
     slot: u64
     req: std.bytes.Bytes
     out: std.bytes.Bytes
+    /// The file that goes behind `out`, if the helper answered with a large one.
+    part: Part
     close: bool
 }
 
@@ -52,8 +54,15 @@ priv fn port_release(move port: std.sync.Shared<Port>) {
 }
 
 /// Gives the reply back to the worker that handed the request over.
-priv fn job_finish(slot: u64, move req: std.bytes.Bytes, move out: std.bytes.Bytes, close: bool, move port: std.sync.Shared<Port>) {
-    let done: Option<Done> = .Some(Done { slot, req: move req, out: move out, close })
+priv fn job_finish(
+    slot: u64,
+    move req: std.bytes.Bytes,
+    move out: std.bytes.Bytes,
+    part: Part,
+    close: bool,
+    move port: std.sync.Shared<Port>,
+) {
+    let done: Option<Done> = .Some(Done { slot, req: move req, out: move out, part, close })
     std.sync.Shared.with<Port, ()>(port) { p =>
         // Refused only when the worker has ended.
         if std.mem.take(mut done) is .Some(d) { let _ = p.done.send(move d).is_ok() }
@@ -110,12 +119,14 @@ priv fn finished(mut w: Loop) needs { std.sys.Net } {
         let next = std.sync.Shared.with<Port, Option<Done>>(w.port) { p =>
             match p.done.try_recv() { .Ok(d) => .Some(d), .Err(_) => .None }
         }
-        let Done { slot, req, out, close } = match move next { .Some(d) => d, .None => break }
+        let Done { slot, req, out, part, close } = match move next { .Some(d) => d, .None => break }
         pool_put(mut w.pool, move req)
         // The slot was busy all along, so it still holds the same connection.
         w.conns[slot].busy = false
         w.conns[slot].seen = w.res.second
         w.conns[slot].last = close
+        // `sent` goes on with the file.
+        w.conns[slot].part = part
         push_reply(mut w, slot, move out, 0)
     }
 }
@@ -124,13 +135,15 @@ priv fn finished(mut w: Loop) needs { std.sys.Net } {
 pub linear struct Helper {
     priv jobs: std.sync.Receiver<Job>
     priv routes: Routes
+    priv files: Vec<File>
 }
 
 /// Answers requests that were handed over with `Res.later`, on the calling thread. Returns when
 /// every worker has ended.
 pub fn Helper.run(move h: Helper, handle: (Req, mut Res) -> ()) needs { std.sys.Clock } {
-    let Helper { jobs, routes } = move h
+    let Helper { jobs, routes, files } = move h
     let res = res_new(false)
+    res.files = move files
     loop {
         let job = match (try jobs.recv()) {
             .Ok(j) => j
@@ -144,7 +157,8 @@ pub fn Helper.run(move h: Helper, handle: (Req, mut Res) -> ()) needs { std.sys.
         // The whole request is scanned and routed again, so no offset crosses the threads.
         let (_, close, _) = answer_all(routes, req.view_of(), to, std.u64.MAX, mut res, handle)
         let reply = std.mem.replace(mut res.out, std.bytes.Bytes.new())
-        job_finish(slot, move req, move reply, close, move port)
+        let part = std.mem.replace(mut res.part, Part {})
+        job_finish(slot, move req, move reply, part, close, move port)
     }
     jobs.release()
 }

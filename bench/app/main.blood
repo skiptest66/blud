@@ -9,8 +9,8 @@
 /// `/pass` answers `ok` from a helper, and needs one.
 /// `POST /echo` answers the request body, and `POST /pass` the same from a helper.
 /// `/decode/{value}` answers what `param_str`, `query_param` and `cookie` give.
-/// With `DIR`, `/file/*name` answers the file of that directory and `/copy/{kb}` that many KB from a
-/// buffer in memory.
+/// With `DIR`, `/file/*name` answers the file of that directory, `/file-later/*name` the same from a
+/// helper, which it needs, and `/copy/{kb}` that many KB from a buffer in memory.
 ///
 /// Run: `app PORT WORKERS [IDLE_SECS [HELPERS [DIR]]]`, listening on 127.0.0.1.
 namespace bench_app
@@ -29,6 +29,7 @@ const DECODE: u32 = 43
 const ECHO: u32 = 44
 const FILE: u32 = 45
 const COPY: u32 = 46
+const FILE_LATER: u32 = 47
 
 /// The KB that `/copy/{kb}` can answer.
 const COPY_MAX: u64 = 256
@@ -94,6 +95,7 @@ priv fn helper(move h: blud.Helper) -> Result<(), std.sys.IoError> needs { std.s
         match req.route() {
             SLOW_LATER => nap(req, mut res)
             PASS => if req.method() == blud.Method.Post { res.bytes(req.body()) } else { res.text("ok") }
+            FILE_LATER => send_named(req, mut res)
             _ => res.status(404)
         }
     }
@@ -149,7 +151,7 @@ priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
                 _ => res.status(404)
             }
             DECODE => decode_values(req, mut res, mut out)
-            SLOW_LATER | PASS => res.later()
+            SLOW_LATER | PASS | FILE_LATER => res.later()
             _ => {
                 out.clear()
                 describe(mut out, req)
@@ -184,6 +186,7 @@ pub fn main() -> u8 {
         if args.len() == 5 {
             routes.files(args[4])
             routes.get("/file/*name", FILE)
+            routes.get("/file-later/*name", FILE_LATER)
             routes.get("/copy/{kb}", COPY)
         }
         try {

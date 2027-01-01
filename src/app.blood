@@ -100,7 +100,7 @@ priv fn drop_jobs(jobs: std.sync.Channel<Job>) {
         match move jobs.try_recv() {
             .Ok(job) => {
                 let Job { slot, req, out, port } = move job
-                job_finish(slot, move req, move out, true, move port)
+                job_finish(slot, move req, move out, Part {}, true, move port)
             }
             .Err(_) => return
         }
@@ -153,6 +153,7 @@ priv fn start_helpers(
     count: u64,
     jobs: std.sync.Channel<Job>,
     routes: Routes,
+    files: Vec<File>,
     helper: (move Helper) -> Result<(), std.sys.IoError>,
     mut helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
     mut failure: Option<std.sys.IoError>,
@@ -161,7 +162,7 @@ priv fn start_helpers(
     jobs.with_receiver() { receiver =>
         for _ in 0..count {
             if failure is .Some(_) { break }
-            let args = Helper { jobs: receiver.share(), routes: routes.clone() }
+            let args = Helper { jobs: receiver.share(), routes: routes.clone(), files: files.clone() }
             match std.sys.Thread.spawn(move args, helper) {
                 .Ok(t) => helpers.push(move t)
                 .Err(e) => {
@@ -252,7 +253,7 @@ pub fn serve_with(
     let threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>> = []
     let helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>> = []
     let failure: Option<std.sys.IoError> = .None
-    start_helpers(options.helpers, jobs, routes, helper, mut helpers, mut failure)
+    start_helpers(options.helpers, jobs, routes, site.files, helper, mut helpers, mut failure)
     start_workers(options, routes, mut listeners, sink, worker, site, mut ports, mut threads, mut failure)
     close_listeners(move listeners)
     sink.release()
@@ -270,7 +271,7 @@ pub fn serve_with(
     join_all(move helpers, mut failure)
     jobs.close_drain() { move job =>
         let Job { slot, req, out, port } = move job
-        job_finish(slot, move req, move out, true, move port)
+        job_finish(slot, move req, move out, Part {}, true, move port)
     }
     ports.drain_with { move port => port_release(move port) }
     release_site(move site)
