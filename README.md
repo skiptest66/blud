@@ -4,8 +4,8 @@ An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). On
 request than Blood's own `pkg/http`.
 
 **State: phase 5. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
-out, large replies, several workers and helper threads for handlers that wait run. Phases 2 and 3 are measured against
-`pkg/http`; phases 4 and 5 are not in PROGRESS.md as measured yet.** See [PROGRESS.md](PROGRESS.md).
+out, large replies, several workers and helper threads for handlers that wait run. Measured against
+`pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).** See [PROGRESS.md](PROGRESS.md).
 
 ## Example
 
@@ -97,6 +97,7 @@ blud.serve_with(blud.Options { workers: 2, helpers: 16 }, routes, worker, helper
 | `h.run(handle)` | Answers handed requests on this thread; returns when every worker has ended |
 | `h.close()` | For a helper function that cannot start. It should print why: `serve_with` returns the error only when the workers end |
 
+- Handing over costs about 6 us of CPU (measured), so shorter work belongs in the worker.
 - The helper's handler gets the whole request, with the same route and parameters, and replies as usual. It does not
   see the worker's locals, and headers added before `later` are dropped.
 - At most 1024 requests wait for a helper. One more is answered 503 and closed, as are all when no helper could start.

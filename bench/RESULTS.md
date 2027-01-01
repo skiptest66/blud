@@ -1,0 +1,253 @@
+# Blud measurements
+
+Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
+machine over loopback, so it compares servers with each other and says nothing absolute.
+
+### Phases 4 and 5, commit fa488bb
+
+`prev` is 97d23d9 (phase 3 after its review), `phase2` is d4be1f4, `helpers` is the same binary with helper threads.
+`/big` was measured with 97d23d9, after the rival got `http.Body.Bytes`, and replaces the older `/big` comparison.
+
+```text
+## phase 5, direct path
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     blud         14  3599 [3228-5294]         273868 [191551-314154]           314     1.00  103
+3 64 1     blud-again   14  3470 [3228-3762]         286090 [265785-305344]           288     1.00  103
+3 64 1     helpers      14  4013 [3225-5954]         247430 [167910-309977]           383     1.00  103
+3 64 1     prev         14  3537 [3042-5221]         281990 [191508-323970]           326     1.00  103
+3 64 1     phase2       14  3786 [3071-9623]         264089 [105379-320966]           378     1.00  103
+3 64 16    blud         14  270 [259-294]            3703809 [3370264-3854888]        405     1.00  103
+3 64 16    blud-again   14  272 [246-475]            3703818 [2132706-4012620]        420     1.00  103
+3 64 16    helpers      14  292 [257-518]            3425876 [1928073-3885802]        480     1.00  103
+3 64 16    prev         14  293 [251-567]            3415116 [1761909-3984541]        396     1.00  103
+3 64 16    phase2       14  290 [244-381]            3445662 [2625462-4095374]        480     1.00  103
+## phase 3 again, /big
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /big
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 16 1     blud         14  22086 [19989-23736]      44885 [41519-49303]              494     0.99  102510
+3 16 1     blud-again   14  21568 [18956-23126]      46031 [42613-51990]              475     0.99  102510
+3 16 1     rival        14  27267 [26155-31482]      36493 [31299-38079]              606     0.99  102506
+3 64 1     blud         14  22500 [19510-25431]      42794 [37064-50511]              1710    0.96  102510
+3 64 1     blud-again   14  22480 [19900-23737]      42568 [39111-49525]              1758    0.96  102510
+3 64 1     rival        14  26271 [25810-27364]      36286 [34770-37401]              2590    0.96  102506
+## phase 4, two cores
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0-1, client cpus 2-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+2 16 1     blud2        14  4592 [3883-6376]         421410 [306901-479250]           96      1.94  103
+2 16 1     blud2-again  14  4502 [4108-5389]         434602 [365678-468885]           94      1.97  103
+2 16 1     blud1        14  5412 [4796-5908]         184931 [169222-208446]           148     1.00  103
+2 16 1     rival2       14  6060 [5794-7035]         328488 [282182-342634]           98      1.99  103
+2 256 1    blud2        14  2932 [2800-4102]         678762 [487465-707176]           743     2.00  103
+2 256 1    blud2-again  14  2923 [2831-3789]         686508 [523994-706427]           934     2.00  103
+2 256 1    blud1        14  3070 [2855-7584]         324252 [129945-349887]           946     0.99  103
+2 256 1    rival2       14  3611 [3514-4125]         551376 [481169-568983]           657     2.00  103
+2 64 1     blud2        14  3275 [3113-4222]         606954 [470273-642331]           209     2.00  103
+2 64 1     blud2-again  14  3228 [3114-4225]         615090 [459764-642103]           198     2.00  103
+2 64 1     blud1        14  3156 [3008-5185]         313298 [192818-332334]           356     1.00  103
+2 64 1     rival2       14  4109 [3720-5449]         484863 [364332-537315]           222     2.00  103
+2 64 16    blud2        14  270 [264-318]            7366659 [6291744-7588641]        208     2.00  103
+2 64 16    blud2-again  14  278 [263-308]            7177391 [6482584-7538456]        234     2.00  103
+2 64 16    blud1        14  241 [222-592]            4151079 [1663623-4448443]        300     1.00  103
+2 64 16    rival2       14  436 [406-605]            4585424 [3304732-4922599]        347     2.00  103
+## phase 5, neighbours
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0-1, client cpus 2-3, 14 rounds of 0.7s, path /, also 16 /slow/5
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+2 64 1     w16          14  6680 [5516-8483]         287760 [228971-351089]           5120    1.94  103
+2 64 1     w16+         14  -                        1916 [1714-2307]                 17536   1.50  103
+2 64 1     w64          14  7700 [7149-8848]         242358 [211472-268580]           4992    1.93  103
+2 64 1     w64+         14  -                        2596 [2242-2971]                 12160   1.50  103
+2 64 1     helpers      14  3546 [3357-4525]         561268 [441892-595426]           236     1.99  103
+2 64 1     helpers+     14  -                        2967 [2945-2990]                 6272    1.56  103
+## phase 5, no neighbours
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0-1, client cpus 2-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+2 64 1     helpers      14  3328 [3165-3891]         600898 [510241-631790]           202     2.00  103
+2 64 1     plain2       14  3345 [3208-3972]         593968 [496103-623320]           205     2.00  103
+## phase 5, /pass
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0-1, client cpus 2-3, 14 rounds of 0.7s, path /pass
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+2 64 1     helpers      14  9540 [8028-11090]        208858 [179007-247299]           532     2.00  103
+```
+
+A second look at `helpers` at 64 connections, because the first table showed a distance:
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 20 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     blud         20  3369 [3025-6074]         296319 [166954-321113]           276     1.00  103
+3 64 1     helpers      20  3434 [3097-4451]         291120 [224614-322866]           297     1.00  103
+3 64 1     blud-again   20  3346 [3097-5322]         299899 [187851-322876]           274     1.00  103
+```
+
+- **Two workers on two cores** (phase 4): less median CPU than two shards of `pkg/http` at all four loads, 19 to 25%
+  at depth 1 and about 37% at depth 16. The exit test holds. At 256 connections the rival has the lower p99 (657
+  against 743 and 934 us).
+- **Two workers against one**: about 14% more CPU per request at depth 16, under the 20% of the stop rule.
+- **Direct path** (phase 5): a server without helpers is within the noise of `prev`. With 4 helper threads started and
+  unused, about 2% more at 64 connections in the 20-round run, and nothing visible with two workers.
+- **Neighbours**: beside 16 connections on a 5 ms route, `/` has a p99 of 236 us with helpers, against 202 without the
+  neighbours and about 5 ms with 16 or 64 blocking workers. The slow route reached 2967 replies per second.
+- **Handing a request over** costs about 6 us of CPU (`/pass` 9540 against `/` 3328 ns), twice what the screening said.
+- **100 KB replies** with `write`: 14 to 21% less CPU than the rival.
+
+### Phase 3 candidates, commit 657565c
+
+Each table compares one change (`blud`, and again as `blud-again`) with the tree before it (`prev`). Table 5 is the
+final tree against phase 2. Release defaults. The binaries of tables 1 to 4 lack the phase 2 review fixes.
+
+```text
+## 1 json_of
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /json
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 64 1     blud         14  5122 [4222-7529]         196654 [134630-233418]           569     1267
+3 64 1     blud-again   14  4978 [4483-9073]         199401 [110194-223020]           621     1267
+3 64 1     prev         14  5330 [4815-8037]         187600 [124405-207647]           612     1261
+3 64 1     rival        14  7427 [6899-9768]         134268 [103818-143347]           905     1261
+3 64 16    blud         14  1392 [1249-1593]         717755 [618604-800649]           2151    1267
+3 64 16    blud-again   14  1414 [1215-1973]         707362 [506694-822716]           2048    1267
+3 64 16    prev         14  1808 [1657-2749]         549456 [368825-603484]           2735    1261
+3 64 16    rival        14  2019 [1931-2814]         493533 [355316-513368]           2899    1261
+## 2 pool
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /big
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 16 1     blud         14  25038 [23592-28605]      39591 [34951-42054]              604     102506
+3 16 1     blud-again   14  25134 [22563-28350]      39212 [35265-43674]              620     102506
+3 16 1     prev         14  26576 [23514-41187]      37351 [23925-41911]              647     102506
+3 16 1     rival        14  28312 [26721-32222]      34776 [30586-36430]              680     102506
+3 64 1     blud         14  25485 [21808-34065]      38334 [28510-45842]              2234    102506
+3 64 1     blud-again   14  26738 [20950-31461]      36322 [28602-46356]              2347    102506
+3 64 1     prev         14  26626 [23965-29030]      36445 [32467-41121]              2402    102506
+3 64 1     rival        14  28001 [26458-36438]      34485 [26651-36252]              2834    102506
+## 3 write
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /big
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 16 1     blud         14  23574 [21181-27473]      41500 [35346-46528]              548     102510
+3 16 1     blud-again   14  22941 [20955-29088]      43186 [33384-47021]              578     102510
+3 16 1     prev         14  24829 [23323-31186]      39688 [31596-42251]              606     102506
+3 16 1     rival        14  30184 [27568-44663]      32654 [21744-35551]              696     102506
+3 64 1     blud         14  23127 [20139-26810]      41988 [34625-48927]              1951    102510
+3 64 1     blud-again   14  23726 [20570-31967]      40330 [29936-47904]              1950    102510
+3 64 1     prev         14  26214 [23147-40210]      36314 [23443-41951]              2098    102506
+3 64 1     rival        14  28792 [27130-32797]      33882 [29175-35585]              2837    102506
+## 4 Req.json
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /json
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 64 16    blud         14  1554 [1406-2724]         638908 [361811-711157]           2488    103
+3 64 16    blud-again   14  1587 [1417-2703]         633910 [369868-695443]           2414    103
+3 64 16    prev         14  1605 [1427-2453]         622482 [407598-700374]           2395    103
+3 64 16    rival        14  4057 [3457-5657]         242173 [174198-289174]           4095    103
+## 5 GET / regression
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 64 1     blud         14  3802 [3483-5658]         264846 [176723-287043]           408     103
+3 64 1     blud-again   14  3940 [3459-6278]         253800 [161542-293222]           372     103
+3 64 1     prev         14  3850 [3405-7738]         261880 [129209-293616]           390     103
+3 64 16    blud         14  297 [258-704]            3387448 [1399905-3826724]        494     103
+3 64 16    blud-again   14  283 [251-608]            3513540 [1620218-3976987]        462     103
+3 64 16    prev         14  292 [259-401]            3371430 [2491821-3865437]        499     103
+```
+
+| # | Change | Result | Decision |
+|---|---|---|---|
+| 1 | `json_of` | 1392 and 1414 against 1808 ns at depth 16. Inside the overlap at depth 1 | kept |
+| 2 | 1 MiB reply buffers kept | about 6% less at 16 connections, inside the noise at 64. `/big` no longer allocates per request | kept, mainly for rule 6 |
+| 3 | `write` | lower at both loads, 5 to 8% at 16 connections and 9 to 12% at 64 | kept |
+| 4 | `Req.json` on the body slice | inside the noise against decoding a copy | kept as the simpler code, no speed claim |
+| 5 | `GET /` against phase 2 | inside the noise | no regression |
+
+Against `pkg/http`, median CPU per request: JSON replies about 30% less at depth 16, 100 KB replies about 20% less with
+`write`, and `POST /json` with 1.1 KB about 60% less at depth 16. Every `/json` and `write` reply of Blud is up to 6
+bytes longer, because its length is padded.
+
+### Phase 2 against phase 1 and `pkg/http`, commit d4be1f4
+
+Release defaults for all Blood servers. `prev` is the phase 1 binary after its review fixes (4980563). `blud-again` is
+`blud` under a second name. Both Blood servers hold the same 40-route table. Command: PLAN.md, "Benchmark plan".
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 16 1     floor        14  5842 [5441-7515]         170194 [133032-184014]           167     103
+3 16 1     blud         14  5845 [5397-6091]         172279 [163604-185248]           156     103
+3 16 1     blud-again   14  5791 [5356-6597]         172636 [151554-189313]           158     103
+3 16 1     prev         14  5870 [5309-6651]         171612 [150318-185635]           166     103
+3 16 1     rival        14  7230 [6601-9591]         138323 [104249-151475]           180     103
+3 256 1    floor        14  4294 [2820-10315]        229566 [94159-349417]            1962    103
+3 256 1    blud         14  4680 [2889-6945]         210545 [141903-341082]           1854    103
+3 256 1    blud-again   14  3850 [3012-9435]         260469 [104460-327199]           1896    103
+3 256 1    prev         14  4076 [3013-13175]        247088 [74804-331880]            1679    103
+3 256 1    rival        14  5964 [5625-7656]         167646 [130553-178595]           2167    103
+3 64 1     floor        14  3483 [3096-5249]         287048 [187769-322895]           324     103
+3 64 1     blud         14  3498 [3234-4781]         281680 [209120-309162]           354     103
+3 64 1     blud-again   14  3576 [3119-4285]         277592 [233343-319193]           329     103
+3 64 1     prev         14  3533 [3106-5550]         285180 [180146-317255]           344     103
+3 64 1     rival        14  6675 [6466-8934]         149786 [111907-154627]           738     103
+3 64 16    floor        14  276 [248-615]            3631673 [1625764-4037642]        436     103
+3 64 16    blud         14  271 [255-475]            3673560 [2106134-3955354]        444     103
+3 64 16    blud-again   14  296 [251-466]            3375054 [2113347-3924997]        477     103
+3 64 16    prev         14  266 [253-379]            3753654 [2637498-3945041]        446     103
+3 64 16    rival        14  548 [504-751]            1835542 [1311930-1954105]        894     103
+--- LOAD_PATH=/users/42/posts/7
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /users/42/posts/7
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 16 1     blud         14  5724 [5204-6571]         173866 [152156-192100]           148     102
+3 16 1     blud-again   14  5750 [5370-6316]         173544 [158303-188850]           148     102
+3 16 1     rival        14  7444 [6721-10015]        133698 [99829-148757]            187     102
+3 256 1    blud         14  5124 [3014-9274]         195115 [106273-331669]           1915    102
+3 256 1    blud-again   14  5312 [2944-7860]         188373 [127202-339613]           1901    102
+3 256 1    rival        14  6198 [5496-7968]         162078 [123680-179320]           2109    102
+3 64 1     blud         14  3718 [3123-6005]         269031 [166472-320117]           346     102
+3 64 1     blud-again   14  3556 [3256-5502]         281170 [179124-307027]           312     102
+3 64 1     rival        14  6872 [6592-8162]         145540 [122488-151655]           728     102
+3 64 16    blud         14  302 [277-388]            3312645 [2580078-3604339]        454     102
+3 64 16    blud-again   14  306 [276-467]            3264449 [2110284-3622153]        450     102
+3 64 16    rival        14  663 [616-746]            1500006 [1340817-1600524]        1001    102
+```
+
+- The exit test holds: lower median CPU per request than the rival at every load and on both paths, and `GET /` is
+  within the noise of phase 1.
+- At 256 connections the ranges overlap and two runs of the same binary differ by 20% on `/`. No ratio is quoted there.
+
+### Phase 1 against `pkg/http`, commit dda2bfb
+
+Blood 0.0.30, `blood build` release defaults for both servers, no extra flags. `blud-again` is the same binary under a
+second name: the distance between the two rows is noise. Every reply is 103 bytes.
+
+```text
+$ bench/run.sh 14 0.7 "3 16 1;3 64 1;3 256 1;3 64 16" "floor=/tmp/blud/probe poll %P" \
+    "blud=/tmp/blud/app_p1 %P 1" "blud-again=/tmp/blud/app_p1 %P 1" "rival=/tmp/blud/rival %P"
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s
+load       name          n  cpu ns/request           requests/s                       p99 us
+3 16 1     floor        14  5812 [5114-6798]         172010 [149173-195500]           151
+3 16 1     blud         14  5622 [5395-7239]         178294 [138125-182897]           154
+3 16 1     blud-again   14  5720 [5344-5997]         174020 [166722-187090]           152
+3 16 1     rival        14  6886 [6445-8289]         144212 [120619-155132]           172
+3 256 1    floor        14  4282 [2908-6492]         233728 [151988-343775]           1798
+3 256 1    blud         14  5206 [3080-6468]         192710 [152468-329261]           1898
+3 256 1    blud-again   14  5136 [2869-11056]        190470 [89142-343508]            1868
+3 256 1    rival        14  5822 [5614-6536]         170793 [150781-176465]           2076
+3 64 1     floor        14  3446 [3062-8666]         290128 [115379-326531]           328
+3 64 1     blud         14  3610 [3154-6219]         273195 [160776-312459]           418
+3 64 1     blud-again   14  3418 [3226-4081]         291546 [241509-309889]           297
+3 64 1     rival        14  6574 [6215-6988]         151374 [141024-158565]           690
+3 64 16    floor        14  255 [231-332]            3914066 [3056490-4332556]        399
+3 64 16    blud         14  270 [235-352]            3698398 [2843532-4196099]        451
+3 64 16    blud-again   14  273 [243-374]            3635604 [2638390-4108054]        396
+3 64 16    rival        14  536 [470-574]            1846812 [1757646-2095124]        882
+```
+
+- Median CPU per request, Blud against the rival: about half at 64 connections, with and without pipelining, and 17%
+  less at 16 connections.
+- At 256 connections the median is 11% lower, but the ranges overlap widely. Treat that one as weak.
+- Blud is within about 6% of the C floor except at 256 connections. There is little user-space time left to win with
+  this reply, so the socket pattern is now most of the cost.
+
+### C probe, earlier machine
+
+A reference for what the kernel costs. Intel Xeon 2.60 GHz, 4 virtual CPUs, Linux 6.18.44,
+loopback, server on CPU 0, client on CPUs 1-3, `cc -O2`, before the first commit, 12 interleaved rounds of 0.7 s:
+pattern `reread` takes 5880 ns CPU per request [5283-14564] at 64 connections and 442 ns [397-654] with 16 pipelined.
+Full table and command: ARCHITECTURE.md section 1.
+
+Spread between rounds is up to 2-3x on this shared machine. Treat any single run as noise.
