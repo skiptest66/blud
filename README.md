@@ -3,8 +3,8 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: design and benchmark tools only. No framework code exists yet, and nothing here serves HTTP yet.**
-See [PROGRESS.md](PROGRESS.md).
+**State: phase 1. One worker serves HTTP/1.1. There is no router and no idle timeout, and no speed comparison
+with `pkg/http` has been measured.** See [PROGRESS.md](PROGRESS.md).
 
 | File | Holds |
 |---|---|
@@ -12,7 +12,33 @@ See [PROGRESS.md](PROGRESS.md).
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The design, its alternatives, and what is still unverified |
 | [PLAN.md](PLAN.md) | The phases, the public API, and the benchmark plan |
 | [PROGRESS.md](PROGRESS.md) | What is done, what is next, measured numbers |
-| `bench/` | `load.c` client, `run.sh` interleaved driver, `probe.c` C reference server |
+| `src/` | The library |
+| `examples/hello/` | The smallest application |
+| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `accept.py` checks, `load.c` client, `run.sh` driver, `probe.c` C reference server |
+
+## Build and run
+
+From the repository root, with the toolchain below on `PATH`:
+
+```sh
+mkdir -p /tmp/blud
+blood check
+
+# hello: GET / on 127.0.0.1:8080 answers "hello"
+blood build hello.main --release -o /tmp/blud/hello
+/tmp/blud/hello
+
+# the benchmark app: app PORT WORKERS
+blood build bench_app.main --release -o /tmp/blud/app
+/tmp/blud/app 8080 1
+
+# against a running bench app with one worker, from another shell
+python3 -I bench/accept.py 8080
+
+# the server it is compared with: rival PORT
+bench/rival/stage.sh /tmp/blood /tmp/blud/rival
+/tmp/blud/rival 8081
+```
 
 ## Toolchain
 

@@ -1,0 +1,38 @@
+namespace blud
+
+/// One request, borrowed from the receive buffer. It is valid only while `handle` runs.
+@derive(Copy)
+pub struct Req {
+    priv buf: [u8]
+    priv head: Head
+    priv body_at: u64
+}
+
+/// The request method.
+pub fn Req.method(r: Req) -> Method {
+    r.head.method
+}
+
+/// The target up to `?`, not percent-decoded.
+pub fn Req.path(r: Req) -> [u8] from { r } {
+    let a = r.head.target.off.to_u64()
+    r.buf[a..a + r.head.path_len.to_u64()]
+}
+
+/// The target after `?`, or empty.
+pub fn Req.query(r: Req) -> [u8] from { r } {
+    let a = r.head.target.off.to_u64()
+    let end = a + r.head.target.len.to_u64()
+    let mark = a + r.head.path_len.to_u64()
+    r.buf[if mark < end { mark + 1 } else { end }..end]
+}
+
+/// The trimmed value of the first header called `name`, in any case.
+pub fn Req.header(r: Req, name: str) -> Option<[u8]> from { r } {
+    find_header(r.buf, r.head, name)
+}
+
+/// The request body, whole.
+pub fn Req.body(r: Req) -> [u8] from { r } {
+    r.buf[r.body_at..r.body_at + r.head.body_len]
+}

@@ -1,0 +1,81 @@
+namespace blud
+
+/// An application. Each worker builds its own, so its fields need no lock.
+pub trait App {
+    /// Builds this worker's own state, on the worker's thread.
+    fn start(worker: u64) -> Self from {}
+    /// Answers one request by calling one finishing method of `res`.
+    fn handle(mut app: Self, req: Req, mut res: Res)
+}
+
+/// How `serve` listens and what it accepts.
+@derive(Copy)
+pub struct Options {
+    /// IPv4 address, `127.0.0.1` by default.
+    pub addr: u32 = 2130706433
+    pub port: u16 = 8080
+    pub workers: u64 = 1
+    /// Per worker.
+    pub max_conns: u64 = 16_384
+    pub max_body: u64 = 1_048_576
+}
+
+priv struct WorkerArgs {
+    id: u64
+    listener: std.os.Fd
+    options: Options
+}
+
+priv fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
+    listeners.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// One `SO_REUSEPORT` listener per worker, all bound before any thread starts.
+priv fn bind_all(options: Options, workers: u64) -> Vec<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(options.addr), options.port)
+    let listeners: Vec<std.os.Fd> = []
+    for _ in 0..workers {
+        match (try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: workers > 1, backlog: 1024 })) {
+            .Ok(fd) => listeners.push(move fd)
+            .Err(e) => {
+                close_listeners(move listeners)
+                fail e
+            }
+        }
+    }
+    listeners
+}
+
+/// Serves `A` on `options.workers` threads, each with its own ring, and returns only when every
+/// worker has failed.
+pub fn serve<A: App + std.Storable>(options: Options)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError }
+{
+    let workers = std.num.max(options.workers, 1)
+    let listeners = bind_all(options, workers)?
+    let threads: Vec<std.sys.Thread<Option<std.sys.IoError>>> = []
+    let failure: Option<std.sys.IoError> = .None
+    for id in 0..workers {
+        if failure is .Some(_) { break }
+        let listener = match (try listeners.pop()) {
+            .Ok(fd) => fd
+            .Err(_) => break
+        }
+        let args = WorkerArgs { id, listener: move listener, options }
+        match std.sys.Thread.spawn(move args, { move a => worker_main<A>(move a) }) {
+            .Ok(t) => threads.push(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let WorkerArgs { listener, .. } = move arg
+                std.sys.Net.close_quiet(move listener)
+                failure = .Some(error)
+            }
+        }
+    }
+    close_listeners(move listeners)
+    threads.drain_with { move t =>
+        let result = std.sys.Thread.join(move t)
+        if failure is .None { failure = result }
+    }
+    if failure is .Some(e) { fail e }
+}

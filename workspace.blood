@@ -1,0 +1,4 @@
+Workspace {
+    members: [".", "examples/hello", "bench/app"]
+    toolchain: "0.0.30"
+}

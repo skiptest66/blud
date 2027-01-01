@@ -1,0 +1,202 @@
+/// Request head parser: one pass, offsets only, no allocation. Every scan relies on the 32 zero
+/// bytes that follow the received bytes: a zero is a control byte, so it stops the scan.
+namespace blud
+
+/// The request methods Blud accepts. Any other is answered 501.
+@derive(Copy, Eq)
+pub enum Method { Get, Head, Post, Put, Delete, Patch, Options }
+
+/// One parsed request head, as offsets into the receive buffer.
+@derive(Copy)
+pub struct Head {
+    pub method: Method
+    pub minor: u8
+    pub keep_alive: bool
+    pub target: std.bytes.Span
+    /// Target bytes before `?`.
+    pub path_len: u32
+    /// First header line up to the blank line.
+    pub headers: std.bytes.Span
+    pub body_len: u64
+}
+
+/// What `scan_head` found: a whole head ending at `end`, not enough bytes yet, or a refusal.
+@derive(Copy)
+pub enum Scan {
+    Done { head: Head, end: u64 },
+    More,
+    Bad { status: u16 },
+}
+
+/// The headers that decide framing, collected while the head is scanned.
+@derive(Copy)
+priv struct Framing {
+    keep_alive: bool = true
+    sized: bool = false
+    coded: bool = false
+    body_len: u64 = 0
+}
+
+/// Parses the head at `buf[at..to]`. The caller guarantees 32 zero bytes at `buf[to..to + 32]`.
+pub fn scan_head(buf: [u8], at: u64, to: u64, max_body: u64) -> Scan requires at <= to && to + 32 <= buf.len() {
+    if to - at < 18 { return .More }
+    let (method, skip) = match parse_method(buf, at) {
+        .Some(found) => found
+        .None => return .Bad { status: 501 }
+    }
+    let start = at + skip
+    if buf[start] != '/' { return .Bad { status: 400 } }
+    let p = start
+    let query: u64 = 0
+    let end = loop {
+        let v = std.simd.u8x32.load(buf, p)
+        let stop = (v < 33u8).bitmask()
+        let mark = (v == 63u8).bitmask()
+        if mark != 0 && query == 0 && mark.trailing_zeros() < stop.trailing_zeros() {
+            query = p + mark.trailing_zeros().to_u64()
+        }
+        if stop != 0 { break p + stop.trailing_zeros().to_u64() }
+        p += 32
+    }
+    if end >= to { return .More }
+    if buf[end] != ' ' { return .Bad { status: 400 } }
+    let version = end + 1
+    if to - version < 11 { return .More }
+    let word = std.bytes.load_u64_le(buf, version)
+    let minor: u8 = if word == 0x312e_312f_5054_5448u64 {
+        1
+    } else if word == 0x302e_312f_5054_5448u64 {
+        0
+    } else {
+        return .Bad { status: 505 }
+    }
+    if buf[version + 8] != '\r' || buf[version + 9] != '\n' { return .Bad { status: 400 } }
+
+    let first = version + 10
+    let line = first
+    let framing = Framing {}
+    loop {
+        let e = line_end(buf, line)
+        if e >= to { return .More }
+        if buf[e] != '\r' { return .Bad { status: 400 } }
+        if e + 1 >= to { return .More }
+        if buf[e + 1] != '\n' { return .Bad { status: 400 } }
+        if e == line { break }
+        if buf[line] == ' ' || buf[line] == '\t' { return .Bad { status: 400 } }
+        let name = std.bytes.load_u32_le(buf, line) | 0x2020_2020u32
+        // `conn`, `cont` and `tran`: every other header is skipped unread.
+        if name == 0x6e6e_6f63u32 || name == 0x746e_6f63u32 || name == 0x6e61_7274u32 {
+            let status = note_header(buf, line, e, mut framing, max_body)
+            if status != 0 { return .Bad { status } }
+        }
+        line = e + 2
+    }
+    if framing.coded {
+        return .Bad { status: if framing.sized { 400 } else { 501 } }
+    }
+    let path_end = if query == 0 { end } else { query }
+    .Done {
+        head: Head {
+            method,
+            minor,
+            keep_alive: framing.keep_alive && minor == 1,
+            target: std.bytes.Span { off: start.to_u32(), len: (end - start).to_u32() },
+            path_len: (path_end - start).to_u32(),
+            headers: std.bytes.Span { off: first.to_u32(), len: (line - first).to_u32() },
+            body_len: framing.body_len,
+        },
+        end: line + 2,
+    }
+}
+
+/// The method at `at` and the bytes it takes with its space.
+@inline
+priv fn parse_method(buf: [u8], at: u64) -> Option<(Method, u64)> {
+    let w = std.bytes.load_u32_le(buf, at)
+    if w == 0x2054_4547u32 { return .Some((.Get, 4)) }
+    if w == 0x5453_4f50u32 && buf[at + 4] == ' ' { return .Some((.Post, 5)) }
+    if w == 0x2054_5550u32 { return .Some((.Put, 4)) }
+    if w == 0x4441_4548u32 && buf[at + 4] == ' ' { return .Some((.Head, 5)) }
+    if w == 0x454c_4544u32 && std.bytes.load_u32_le(buf, at + 3) == 0x2045_5445u32 { return .Some((.Delete, 7)) }
+    if w == 0x4354_4150u32 && std.bytes.load_u16_le(buf, at + 4) == 0x2048u16 { return .Some((.Patch, 6)) }
+    if w == 0x4954_504fu32 && std.bytes.load_u32_le(buf, at + 4) == 0x2053_4e4fu32 { return .Some((.Options, 8)) }
+    .None
+}
+
+/// The first byte at or after `from` below 32 that is not a tab.
+@inline
+priv fn line_end(buf: [u8], from: u64) -> u64 {
+    let p = from
+    loop {
+        let v = std.simd.u8x32.load(buf, p)
+        let stop = ((v < 32u8) & (v != 9u8)).bitmask()
+        if stop != 0 { return p + stop.trailing_zeros().to_u64() }
+        p += 32
+    }
+}
+
+/// `buf[from..to]` without leading and trailing spaces and tabs.
+priv fn trim_ows(buf: [u8], from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let b = to
+    while a < b && (buf[a] == ' ' || buf[a] == '\t') { a += 1 }
+    while b > a && (buf[b - 1] == ' ' || buf[b - 1] == '\t') { b -= 1 }
+    (a, b)
+}
+
+/// Applies the line `buf[line..e]` to `framing` if it names a framing header. Returns the status
+/// that refuses the request, or 0.
+priv fn note_header(buf: [u8], line: u64, e: u64, mut framing: Framing, max_body: u64) -> u16 {
+    let length = std.bytes.eq_ignore_ascii_case(buf, line, line + 14, "content-length")
+    let coding = std.bytes.eq_ignore_ascii_case(buf, line, line + 17, "transfer-encoding")
+    let connection = std.bytes.eq_ignore_ascii_case(buf, line, line + 10, "connection")
+    let colon = line + if length { 14 } else if coding { 17 } else if connection { 10 } else { return 0 }
+    if buf[colon] == ' ' || buf[colon] == '\t' { return 400 }
+    if buf[colon] != ':' { return 0 }
+    let (a, b) = trim_ows(buf, colon + 1, e)
+    if length {
+        if framing.sized || a == b || b - a > 19 { return 400 }
+        let n: u64 = 0
+        for i in a..b {
+            let c = buf[i]
+            if c < '0' || c > '9' { return 400 }
+            n = n * 10 + (c - 48).to_u64()
+        }
+        if n > max_body { return 413 }
+        framing.sized = true
+        framing.body_len = n
+    } else if coding {
+        framing.coded = true
+    } else if has_close(buf, a, b) {
+        framing.keep_alive = false
+    }
+    0
+}
+
+/// Whether the comma-separated `buf[from..to]` holds the token `close`.
+priv fn has_close(buf: [u8], from: u64, to: u64) -> bool {
+    let at = from
+    while at < to {
+        let comma = std.bytes.find_byte(buf, at, to, ',')
+        let (a, b) = trim_ows(buf, at, comma)
+        if std.bytes.eq_ignore_ascii_case(buf, a, b, "close") { return true }
+        at = comma + 1
+    }
+    false
+}
+
+/// The trimmed value of the first header called `name` in `head`, which `scan_head` returned for `buf`.
+pub fn find_header(buf: [u8], head: Head, name: str) -> Option<[u8]> from { buf } {
+    let line = head.headers.off.to_u64()
+    let end = line + head.headers.len.to_u64()
+    while line < end {
+        let e = line_end(buf, line)
+        let colon = line + name.len()
+        if colon < e && buf[colon] == ':' && std.bytes.eq_ignore_ascii_case(buf, line, colon, name) {
+            let (a, b) = trim_ows(buf, colon + 1, e)
+            return .Some(buf[a..b])
+        }
+        line = e + 2
+    }
+    .None
+}

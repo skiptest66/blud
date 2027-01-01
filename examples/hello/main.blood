@@ -1,0 +1,30 @@
+/// The smallest useful Blud application: `GET /` answers `hello`, anything else 404.
+namespace hello
+
+@derive(Copy)
+pub struct Hello {}
+
+impl blud.App for Hello {
+    fn start(_worker: u64) -> Self { Hello {} }
+    fn handle(mut _app: Self, req: blud.Req, mut res: blud.Res) {
+        if req.method() == blud.Method.Get && std.bytes.eq(req.path(), "/") {
+            res.text("hello")
+        } else {
+            res.status(404)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        try {
+            blud.serve<Hello>(blud.Options {})?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("hello: $path: ${kind.message()}")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,221 @@
+/// Reply writer: a 200 is a prebuilt head, the length and the body, appended to the buffer that
+/// goes to the socket.
+namespace blud
+
+/// The `Content-Type` of a reply.
+@derive(Copy, Eq)
+pub enum Kind { Text, Html, Json, Bytes }
+
+/// Where the 29 date bytes start in a template: after `HTTP/1.1 200 OK\r\nDate: `.
+priv const DATE_AT: u64 = 23
+
+/// Writes the one reply of the current request.
+pub struct Res {
+    /// The replies of this turn for one connection.
+    priv out: std.bytes.Bytes
+    /// One 200 head per `Kind`, up to `Content-Length: `.
+    priv heads: Vec<std.bytes.Bytes>
+    priv date: std.bytes.Bytes
+    priv second: i64 = -1
+    priv done: bool = false
+    priv head_only: bool = false
+    priv close: bool = false
+}
+
+priv fn content_type(kind: Kind) -> str {
+    match kind {
+        .Text => "text/plain"
+        .Html => "text/html; charset=utf-8"
+        .Json => "application/json"
+        .Bytes => "application/octet-stream"
+    }
+}
+
+priv fn head_template(kind: Kind) -> std.bytes.Bytes {
+    let t = std.bytes.Bytes.with_capacity(128)
+    t.push_str("HTTP/1.1 200 OK\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nContent-Type: ")
+    t.push_str(content_type(kind))
+    t.push_str("\r\nContent-Length: ")
+    t
+}
+
+priv fn res_new() -> Res {
+    // In the order of `Kind`.
+    let heads: Vec<std.bytes.Bytes> = []
+    heads.push(head_template(.Text))
+    heads.push(head_template(.Html))
+    heads.push(head_template(.Json))
+    heads.push(head_template(.Bytes))
+    let date = std.bytes.Bytes.with_capacity(32)
+    date.push_str("Thu, 01 Jan 1970 00:00:00 GMT")
+    Res { out: std.bytes.Bytes.with_capacity(4096), heads, date }
+}
+
+priv fn head_index(kind: Kind) -> u64 {
+    match kind { .Text => 0, .Html => 1, .Json => 2, .Bytes => 3 }
+}
+
+priv fn push_two(mut d: std.bytes.Bytes, v: u8) {
+    d.push_byte(48 + v / 10)
+    d.push_byte(48 + v % 10)
+}
+
+/// Writes `t` as the 29 bytes of an IMF-fixdate, as `http.date_header` of `pkg/http` does.
+priv fn write_date(mut d: std.bytes.Bytes, t: std.time.Timestamp) {
+    let dt = std.time.utc(t)
+    let year: u32 = if dt.date.year < 0 { 0 } else if dt.date.year > 9999 { 9999 } else { dt.date.year.to_u32() }
+    d.clear()
+    d.push_str(std.time.weekday_short(std.time.weekday(dt.date)))
+    d.push_str(", ")
+    push_two(mut d, dt.date.day)
+    d.push_byte(' ')
+    d.push_str(std.time.month_short(dt.date.month))
+    d.push_byte(' ')
+    push_two(mut d, (year / 100).to_u8())
+    push_two(mut d, (year % 100).to_u8())
+    d.push_byte(' ')
+    push_two(mut d, dt.time.hour)
+    d.push_byte(':')
+    push_two(mut d, dt.time.minute)
+    d.push_byte(':')
+    push_two(mut d, dt.time.second)
+    d.push_str(" GMT")
+}
+
+/// Rewrites the cached date when the wall-clock second changed, and says whether it did.
+priv fn res_tick(mut r: Res, t: std.time.Timestamp) -> bool {
+    let second = t.ns / 1_000_000_000
+    if second == r.second { return false }
+    r.second = second
+    write_date(mut r.date, t)
+    for i in 0..r.heads.len() {
+        r.heads[i].copy_from_slice(DATE_AT, r.date.view_of(), 0, r.date.len())
+    }
+    true
+}
+
+priv fn res_begin(mut r: Res, head_only: bool, close: bool) {
+    r.done = false
+    r.head_only = head_only
+    r.close = close
+}
+
+/// Answers 500 for a handler that wrote nothing.
+priv fn res_finish(mut r: Res) {
+    if !r.done { r.status(500) }
+}
+
+/// Answers a request that never reaches the application, and announces the close.
+@cold
+priv fn res_reject(mut r: Res, code: u16) {
+    res_begin(mut r, false, true)
+    r.status(code)
+}
+
+priv fn reason(code: u16) -> str {
+    match code {
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        413 => "Content Too Large"
+        415 => "Unsupported Media Type"
+        422 => "Unprocessable Content"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        505 => "HTTP Version Not Supported"
+        _ => ""
+    }
+}
+
+/// Builds a head that has no template: any status but 200, or a reply with no body type.
+@cold
+priv fn write_other(mut r: Res, code: u16, kind: str, body: [u8]) {
+    let status: u16 = if code >= 100 && code <= 599 { code } else { 500 }
+    let bare = status < 200 || status == 204 || status == 304
+    r.out.push_str("HTTP/1.1 ")
+    r.out.push_u64(status.to_u64())
+    r.out.push_byte(' ')
+    r.out.push_str(reason(status))
+    r.out.push_str("\r\nDate: ")
+    r.out.push_bytes(r.date.view_of())
+    r.out.push_str("\r\n")
+    if !bare && !kind.is_empty() {
+        r.out.push_str("Content-Type: ")
+        r.out.push_str(kind)
+        r.out.push_str("\r\n")
+    }
+    if r.close { r.out.push_str("Connection: close\r\n") }
+    if !bare {
+        r.out.push_str("Content-Length: ")
+        r.out.push_u64(body.len())
+        r.out.push_str("\r\n")
+    }
+    r.out.push_str("\r\n")
+    if !bare && !r.head_only { r.out.push_bytes(body) }
+}
+
+/// Replies with `code`, the `Content-Type` of `kind` and `body`. Only the first reply of a request
+/// is written.
+pub fn Res.send(mut r: Res, code: u16, kind: Kind, body: [u8]) {
+    if r.done { return }
+    r.done = true
+    if code != 200 {
+        write_other(mut r, code, content_type(kind), body)
+        return
+    }
+    let head: [u8] = r.heads[head_index(kind)].view_of()
+    if r.close {
+        // `Connection` goes before `Content-Length`, as in `pkg/http`.
+        r.out.push_bytes(head[0..head.len() - 16])
+        r.out.push_str("Connection: close\r\nContent-Length: ")
+    } else {
+        r.out.push_bytes(head)
+    }
+    r.out.push_u64(body.len())
+    r.out.push_str("\r\n\r\n")
+    if !r.head_only { r.out.push_bytes(body) }
+}
+
+/// Replies 200 `text/plain`.
+pub fn Res.text(mut r: Res, body: [u8]) {
+    r.send(200, .Text, body)
+}
+
+/// Replies 200 `text/html`.
+pub fn Res.html(mut r: Res, body: [u8]) {
+    r.send(200, .Html, body)
+}
+
+/// Replies 200 `application/json` with a body that is already encoded.
+pub fn Res.json(mut r: Res, body: [u8]) {
+    r.send(200, .Json, body)
+}
+
+/// Replies 200 `application/octet-stream`.
+pub fn Res.bytes(mut r: Res, body: [u8]) {
+    r.send(200, .Bytes, body)
+}
+
+/// Replies `code` with an empty body.
+pub fn Res.status(mut r: Res, code: u16) {
+    if r.done { return }
+    r.done = true
+    write_other(mut r, code, "", "")
+}

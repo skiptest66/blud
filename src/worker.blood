@@ -1,0 +1,355 @@
+/// The event loop: one multishot `POLL` per connection, `recv` until `WouldBlock`, one `SEND` per
+/// connection at a time.
+namespace blud
+
+priv const RX_CAP: u64 = 65_536
+priv const RECV_MAX: u64 = 16_384
+priv const MAX_HEAD: u64 = 16_384
+/// Parsing stops once this many reply bytes are queued, and resumes after the send.
+priv const REPLY_LIMIT: u64 = 262_144
+priv const POOL_START: u64 = 64
+priv const POOL_MAX: u64 = 256
+priv const REPLY_CAP: u64 = 4_096
+/// A larger buffer is dropped instead of kept for reuse.
+priv const KEEP_MAX: u64 = 65_536
+
+priv linear struct Worker {
+    ring: std.sys.Uring
+    listener: std.os.Fd
+    options: Options
+    res: Res
+    /// The one receive buffer. An unfinished request moves into its connection by swapping.
+    rx: std.bytes.Bytes
+    pool: Vec<std.bytes.Bytes>
+    conns: Vec<Conn>
+    free: Vec<u32>
+    live: u64 = 0
+    accepting: bool = false
+}
+
+priv fn worker_main<A: App + std.Storable>(move args: WorkerArgs) -> Option<std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let WorkerArgs { id, listener, options } = move args
+    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+        .Some(native) => std.sys.Uring.open(native)
+        .None => .None
+    }
+    match move opened {
+        .None => {
+            std.sys.Net.close_quiet(move listener)
+            .Some(std.sys.io_of(std.os.ENOSYS, "io_uring is unavailable"))
+        }
+        .Some(ring) => {
+            // Accepted sockets inherit TCP_NODELAY from the listener.
+            if std.sys.Net.native_fd(listener) is .Some(native) { ring.tune_tcp(native) }
+            let app = App.start<A>(id)
+            let pool: Vec<std.bytes.Bytes> = Vec.with_capacity(POOL_MAX)
+            for _ in 0..POOL_START { pool.push(std.bytes.Bytes.with_capacity(REPLY_CAP)) }
+            let w = Worker {
+                ring: move ring,
+                listener: move listener,
+                options,
+                res: res_new(),
+                rx: std.bytes.Bytes.with_capacity(RX_CAP),
+                pool,
+                conns: [],
+                free: [],
+            }
+            let error = run<A>(mut w, mut app)
+            shut_down(move w)
+            .Some(error)
+        }
+    }
+}
+
+priv fn shut_down(move w: Worker) needs { std.sys.Net } {
+    let Worker { ring, listener, conns, .. } = move w
+    // Closing the ring first ends every operation that still names a descriptor.
+    std.sys.Uring.close(move ring)
+    std.sys.Net.close_quiet(move listener)
+    conns.drain_with { move c =>
+        let Conn { fd, .. } = move c
+        close_fd(move fd)
+    }
+}
+
+/// Turns the ring until `io_uring_enter` fails.
+priv fn run<A: App>(mut w: Worker, mut app: A) -> std.sys.IoError needs { std.sys.Net, std.sys.Clock } {
+    arm_accept(mut w)
+    loop {
+        let rc = w.ring.submit_and_wait(1)
+        if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
+            return std.sys.io_of(-rc, "io_uring_enter")
+        }
+        if res_tick(mut w.res, std.sys.Clock.wall()) && !w.accepting { arm_accept(mut w) }
+        loop {
+            let c = w.ring.pop_cqe()
+            if !c.ok { break }
+            let op = c.user_data >> 56
+            if op == OP_ACCEPT {
+                accepted(mut w, c.res)
+                continue
+            }
+            let slot = c.user_data & 0xffff_ffff
+            let gen = ((c.user_data >> 32) & 0xff_ffff).to_u32()
+            if op == OP_CANCEL || slot >= w.conns.len() || w.conns[slot].gen != gen { continue }
+            if op == OP_POLL {
+                polled<A>(mut w, mut app, slot, c.res, c.flags)
+            } else if op == OP_SEND {
+                sent<A>(mut w, mut app, slot, c.res)
+            }
+        }
+        w.ring.commit_cq()
+    }
+}
+
+priv fn arm_accept(mut w: Worker) needs { std.sys.Net } {
+    if std.sys.Net.native_fd(w.listener) is .Some(native) {
+        let ud = user_data(OP_ACCEPT, 0, 0)
+        w.accepting = w.ring.push_accept(native, ud)
+        if !w.accepting {
+            let _ = w.ring.submit_and_wait(0)
+            w.accepting = w.ring.push_accept(native, ud)
+        }
+    }
+}
+
+priv fn accepted(mut w: Worker, result: i32) needs { std.sys.Net } {
+    w.accepting = false
+    if result >= 0 {
+        match move w.ring.take_accepted_fd() {
+            .Some(fd) => {
+                if w.live >= w.options.max_conns {
+                    std.sys.Net.close_quiet(move fd)
+                } else {
+                    let slot = open_slot(mut w.conns, mut w.free, move fd)
+                    w.live += 1
+                    arm_poll(mut w, slot)
+                }
+            }
+            .None => ()
+        }
+    } else if result == -std.os.EMFILE || result == -std.os.ENFILE || result == -std.os.ENOMEM || result == -std.os.ENOBUFS {
+        // Tried again when a connection closes or the second changes.
+        return
+    }
+    arm_accept(mut w)
+}
+
+/// Queues the multishot poll of `slot`, or closes the connection if the ring takes nothing.
+priv fn arm_poll(mut w: Worker, slot: u64) needs { std.sys.Net } {
+    let ud = user_data(OP_POLL, w.conns[slot].gen, slot)
+    let queued = if w.conns[slot].fd is .Some(fd) {
+        if std.sys.Net.native_fd(fd) is .Some(native) {
+            if w.ring.push_poll_mshot(native, ud) {
+                true
+            } else {
+                let _ = w.ring.submit_and_wait(0)
+                w.ring.push_poll_mshot(native, ud)
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    w.conns[slot].armed = queued
+    if !queued { start_close(mut w, slot) }
+}
+
+/// Closes `slot`, after the pending poll has ended. Never called while a `SEND` is in flight.
+priv fn start_close(mut w: Worker, slot: u64) needs { std.sys.Net } {
+    if w.conns[slot].closing { return }
+    w.conns[slot].closing = true
+    if !w.conns[slot].armed {
+        finish_close(mut w, slot)
+        return
+    }
+    let target = user_data(OP_POLL, w.conns[slot].gen, slot)
+    let ud = user_data(OP_CANCEL, w.conns[slot].gen, slot)
+    if !w.ring.push_cancel_raw(target, ud) {
+        let _ = w.ring.submit_and_wait(0)
+        if !w.ring.push_cancel_raw(target, ud) {
+            // Ends the poll without a ring entry.
+            if w.conns[slot].fd is .Some(fd) {
+                if std.sys.Net.native_fd(fd) is .Some(native) { w.ring.shutdown_rdwr(native) }
+            }
+        }
+    }
+}
+
+priv fn finish_close(mut w: Worker, slot: u64) needs { std.sys.Net } {
+    close_slot(mut w.conns, mut w.free, slot)
+    w.live -= 1
+    if !w.accepting { arm_accept(mut w) }
+}
+
+priv fn polled<A: App>(mut w: Worker, mut app: A, slot: u64, result: i32, flags: u32) needs { std.sys.Net } {
+    let more = (flags & std.sys.URING_CQE_F_MORE) != 0
+    if !more { w.conns[slot].armed = false }
+    if w.conns[slot].closing {
+        if !more { finish_close(mut w, slot) }
+        return
+    }
+    // While a send is in flight nothing is read. Its completion reads and re-arms.
+    if w.conns[slot].busy { return }
+    if result < 0 {
+        start_close(mut w, slot)
+        return
+    }
+    if !more {
+        arm_poll(mut w, slot)
+        if !w.conns[slot].armed { return }
+    }
+    pump<A>(mut w, mut app, slot)
+}
+
+priv fn sent<A: App>(mut w: Worker, mut app: A, slot: u64, result: i32) needs { std.sys.Net } {
+    let buf = w.ring.take_send_buf()
+    w.conns[slot].busy = false
+    if result <= 0 {
+        recycle(mut w.pool, move buf)
+        start_close(mut w, slot)
+        return
+    }
+    let done = w.conns[slot].sent + result.to_u64()
+    if done < buf.len() {
+        w.conns[slot].sent = done
+        push_reply(mut w, slot, move buf, done)
+        return
+    }
+    w.conns[slot].sent = 0
+    recycle(mut w.pool, move buf)
+    if w.conns[slot].last {
+        start_close(mut w, slot)
+        return
+    }
+    if !w.conns[slot].armed {
+        arm_poll(mut w, slot)
+        if !w.conns[slot].armed { return }
+    }
+    // The next request is usually already there.
+    pump<A>(mut w, mut app, slot)
+}
+
+priv fn recycle(mut pool: Vec<std.bytes.Bytes>, move buf: std.bytes.Bytes) {
+    if pool.len() < POOL_MAX && buf.cap() <= KEEP_MAX {
+        let kept = move buf
+        kept.clear()
+        pool.push(move kept)
+    }
+}
+
+/// Queues `buf[from..]` on `slot`, or closes the connection if the ring takes nothing.
+priv fn push_reply(mut w: Worker, slot: u64, move buf: std.bytes.Bytes, from: u64) needs { std.sys.Net } {
+    let ud = user_data(OP_SEND, w.conns[slot].gen, slot)
+    if w.conns[slot].fd is .Some(fd) {
+        if std.sys.Net.native_fd(fd) is .Some(native) {
+            match move w.ring.push_send(native, move buf, from, ud) {
+                .Queued => w.conns[slot].busy = true
+                .Empty { buf: back } => recycle(mut w.pool, move back)
+                .Full { buf: back } => {
+                    let _ = w.ring.submit_and_wait(0)
+                    match move w.ring.push_send(native, move back, from, ud) {
+                        .Queued => w.conns[slot].busy = true
+                        .Empty { buf: rest } => recycle(mut w.pool, move rest)
+                        .Full { buf: rest } => recycle(mut w.pool, move rest)
+                    }
+                }
+            }
+        }
+    }
+    if !w.conns[slot].busy { start_close(mut w, slot) }
+}
+
+/// One `recv` onto `rx`: 1 when bytes arrived, 0 when none are waiting, -1 at the end of the
+/// connection.
+priv fn read_some(conns: Vec<Conn>, slot: u64, mut rx: std.bytes.Bytes) -> i32 needs { std.sys.Net } {
+    if conns[slot].fd is .Some(fd) {
+        match (try std.sys.Net.recv_upto(fd, mut rx, RECV_MAX)) {
+            .Ok(n) => if n == 0 { -1 } else { 1 }
+            .Err(e) => if e.kind is .WouldBlock { 0 } else { -1 }
+        }
+    } else {
+        -1
+    }
+}
+
+/// Reads and answers what `slot` has, then queues one send. Never called while busy or closing.
+priv fn pump<A: App>(mut w: Worker, mut app: A, slot: u64) needs { std.sys.Net } {
+    let had = !w.conns[slot].tail.is_empty()
+    if had { std.mem.swap(mut w.conns[slot].tail, mut w.rx) } else { w.rx.clear() }
+    let ready = w.conns[slot].ready
+    let eof = false
+    let last = false
+    loop {
+        if !ready {
+            // A multishot poll reports a new event, not remaining data, so read until none is left.
+            let got = read_some(w.conns, slot, mut w.rx)
+            if got <= 0 {
+                eof = got < 0
+                break
+            }
+        }
+        let to = w.rx.len()
+        w.rx.resize(to + 32, 0)
+        let (used, close, more) = answer_all<A>(mut app, w.rx.view_of(), to, w.options.max_body, mut w.res)
+        w.rx.truncate(to)
+        w.rx.consume(used)
+        last = close
+        ready = more
+        if !w.res.out.is_empty() { break }
+    }
+    if had {
+        std.mem.swap(mut w.conns[slot].tail, mut w.rx)
+    } else if !w.rx.is_empty() {
+        w.conns[slot].tail.push_bytes(w.rx.view_of())
+    }
+    if w.conns[slot].tail.is_empty() && w.conns[slot].tail.cap() > KEEP_MAX {
+        w.conns[slot].tail = std.bytes.Bytes.new()
+    }
+    w.conns[slot].ready = ready
+    if !w.res.out.is_empty() {
+        w.conns[slot].last = last
+        let fresh = w.pool.pop() ?? std.bytes.Bytes.with_capacity(REPLY_CAP)
+        let out = std.mem.replace(mut w.res.out, move fresh)
+        push_reply(mut w, slot, move out, 0)
+    } else if eof || last {
+        start_close(mut w, slot)
+    }
+}
+
+/// Answers every whole request in `buf[0..to]`. Returns the bytes used, whether the connection
+/// must close after the replies, and whether the reply limit left requests unparsed.
+priv fn answer_all<A: App>(mut app: A, buf: [u8], to: u64, max_body: u64, mut res: Res) -> (u64, bool, bool) {
+    let at: u64 = 0
+    while at < to {
+        if res.out.len() >= REPLY_LIMIT { return (at, false, true) }
+        match scan_head(buf, at, to, max_body) {
+            .More => {
+                if to - at < MAX_HEAD { break }
+                res_reject(mut res, 431)
+                return (to, true, false)
+            }
+            .Bad { status } => {
+                res_reject(mut res, status)
+                return (to, true, false)
+            }
+            .Done { head, end } => {
+                if end - at > MAX_HEAD {
+                    res_reject(mut res, 431)
+                    return (to, true, false)
+                }
+                let next = end + head.body_len
+                if next > to { break }
+                res_begin(mut res, head.method == Method.Head, !head.keep_alive)
+                app.handle(Req { buf, head, body_at: end }, mut res)
+                res_finish(mut res)
+                at = next
+                if !head.keep_alive { return (at, true, false) }
+            }
+        }
+    }
+    (at, false, false)
+}

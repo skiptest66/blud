@@ -1,0 +1,66 @@
+namespace blud
+
+priv const OP_ACCEPT: u64 = 1
+priv const OP_POLL: u64 = 2
+priv const OP_SEND: u64 = 3
+priv const OP_CANCEL: u64 = 4
+
+/// The bits of `gen` that travel in `user_data`.
+priv const GEN_MASK: u32 = 0xff_ffff
+
+priv struct Conn {
+    fd: Option<std.os.Fd> = .None
+    gen: u32 = 0
+    /// Received bytes of an unfinished request.
+    tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Bytes of the in-flight reply already written.
+    sent: u64 = 0
+    /// A multishot `POLL` names this descriptor.
+    armed: bool = false
+    /// A `SEND` names this descriptor.
+    busy: bool = false
+    /// `tail` may already hold a whole request.
+    ready: bool = false
+    /// Close once the reply is out.
+    last: bool = false
+    closing: bool = false
+}
+
+/// `op << 56 | gen << 32 | slot`, below `std.sys.URING_USER_DATA_MAX`.
+@inline
+priv fn user_data(op: u64, gen: u32, slot: u64) -> u64 {
+    (op << 56) | (gen.to_u64() << 32) | slot
+}
+
+/// Puts `fd` into a freed slot, or a new one, and returns its index.
+priv fn open_slot(mut conns: Vec<Conn>, mut free: Vec<u32>, move fd: std.os.Fd) -> u64 needs { std.sys.Net } {
+    if free.is_empty() {
+        conns.push(Conn { fd: .Some(move fd) })
+        return conns.len() - 1
+    }
+    let slot = (free.pop() ?? 0).to_u64()
+    // A free slot holds no descriptor.
+    close_fd(std.mem.replace(mut conns[slot].fd, .Some(move fd)))
+    slot
+}
+
+priv fn close_fd(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f)
+        .None => ()
+    }
+}
+
+/// Resets `slot` for its next connection and closes its descriptor. No ring operation may name it.
+priv fn close_slot(mut conns: Vec<Conn>, mut free: Vec<u32>, slot: u64) needs { std.sys.Net } {
+    close_fd(std.mem.replace(mut conns[slot].fd, .None))
+    conns[slot].gen = (conns[slot].gen + 1) & GEN_MASK
+    conns[slot].tail = std.bytes.Bytes.new()
+    conns[slot].sent = 0
+    conns[slot].armed = false
+    conns[slot].busy = false
+    conns[slot].ready = false
+    conns[slot].last = false
+    conns[slot].closing = false
+    free.push(slot.to_u32())
+}

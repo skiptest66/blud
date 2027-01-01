@@ -1,0 +1,45 @@
+/// `GET /` answers `ok` with the same bytes as `bench/rival`. `GET /allocs` answers the worker's
+/// heap allocation count.
+///
+/// Run: `app PORT WORKERS`, listening on 127.0.0.1.
+namespace bench_app
+
+pub struct Bench {
+    priv count: std.bytes.Bytes
+}
+
+impl blud.App for Bench {
+    fn start(_worker: u64) -> Self { Bench { count: std.bytes.Bytes.with_capacity(20) } }
+    fn handle(mut app: Self, req: blud.Req, mut res: blud.Res) {
+        if std.bytes.eq(req.path(), "/") {
+            res.text("ok")
+        } else if std.bytes.eq(req.path(), "/allocs") {
+            app.count.clear()
+            app.count.push_u64(std.perf.heap_allocs())
+            res.text(app.count.view_of())
+        } else {
+            res.status(404)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let args: Vec<str> = std.os.args()
+        let port: u16 = if args.len() == 2 { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
+        let workers: u64 = if args.len() == 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+        if port == 0 || workers == 0 {
+            std.sys.Stdio.eprintln("usage: app PORT WORKERS")
+            return 2
+        }
+        try {
+            blud.serve<Bench>(blud.Options { port, workers })?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("app: $path: ${kind.message()}")
+                1
+            }
+        }
+    }
+}

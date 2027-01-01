@@ -1,0 +1,7 @@
+/// The server the benchmark measures.
+Package {
+    name: "bench_app"
+    version: "0.1.0"
+    entry: "bench_app.main"
+    deps: [Dep { name: "blud", caps: [.Clock, .Net, .Scheduler] }]
+}

@@ -163,8 +163,8 @@ not refused, a header line without a colon is ignored, a leading empty line is r
 - Other statuses build the head from a status-line `match` and the same date bytes, out of line.
   204 and 304 send neither length nor body.
 - The header set and bytes must equal the rival's reply, so both servers send the same number of bytes:
-  for text that is `text/plain; charset=utf-8`. `bench/load.c` prints `reply_bytes`, and the benchmark is void
-  if they differ.
+  for text that is `text/plain`, with no charset (`GET /` is 103 bytes). `bench/load.c` prints `reply_bytes`,
+  and the benchmark is void if they differ.
 
 ### `conn.blood`
 
