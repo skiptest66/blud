@@ -9,7 +9,8 @@ priv const TAIL_KEEP: u64 = 65_536
 
 priv linear struct Loop {
     ring: std.sys.Uring
-    listener: std.os.Fd
+    /// Gone once the worker drains.
+    listener: Option<std.os.Fd>
     options: Options
     routes: Routes
     res: Res
@@ -27,37 +28,31 @@ priv linear struct Loop {
     waking: bool = false
     /// The sweep of the last tick was put off.
     late: bool = false
+    /// End at once, whatever is open.
+    halt: bool = false
 }
 
 priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
     needs { std.sys.Net, std.sys.Clock }
 {
-    let Worker { listener, options, routes, jobs, .. } = move w
-    let opened: Option<(std.sys.Uring, std.sync.Shared<Port>)> = match std.sys.Net.native_fd(listener) {
-        .Some(native) => match move std.sys.Uring.open(native) {
-            .Some(ring) => match move port_new(native) {
-                .Some(port) => .Some((move ring, move port))
-                .None => {
-                    std.sys.Uring.close(move ring)
-                    .None
-                }
-            }
-            .None => .None
-        }
+    let Worker { listener, options, routes, jobs, port, .. } = move w
+    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+        .Some(native) => std.sys.Uring.open(native)
         .None => .None
     }
     match move opened {
         .None => {
             std.sys.Net.close_quiet(move listener)
             jobs.release()
+            port_release(move port)
             .Err(std.sys.io_of(std.os.ENOSYS, "io_uring is unavailable"))
         }
-        .Some((ring, port)) => {
+        .Some(ring) => {
             // Accepted sockets inherit TCP_NODELAY from the listener.
             if std.sys.Net.native_fd(listener) is .Some(native) { ring.tune_tcp(native) }
             let lp = Loop {
                 ring: move ring,
-                listener: move listener,
+                listener: .Some(move listener),
                 options,
                 routes,
                 res: res_new(options.helpers > 0),
@@ -68,9 +63,9 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
                 jobs: move jobs,
                 port: move port,
             }
-            let error = run(mut lp, handle)
+            let ended = run(mut lp, handle)
             shut_down(move lp)
-            .Err(error)
+            ended
         }
     }
 }
@@ -79,7 +74,7 @@ priv fn shut_down(move w: Loop) needs { std.sys.Net } {
     let Loop { ring, listener, conns, jobs, port, .. } = move w
     // Closing the ring first ends every operation that still names a descriptor.
     std.sys.Uring.close(move ring)
-    std.sys.Net.close_quiet(move listener)
+    close_fd(move listener)
     conns.drain_with { move c =>
         let Conn { fd, .. } = move c
         close_fd(move fd)
@@ -90,8 +85,8 @@ priv fn shut_down(move w: Loop) needs { std.sys.Net } {
     port_release(move port)
 }
 
-/// Turns the ring until `io_uring_enter` fails.
-priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs { std.sys.Net, std.sys.Clock } {
+/// Turns the ring until the worker is told to stop and has drained, or `io_uring_enter` fails.
+priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Clock } {
     arm_accept(mut w)
     loop {
         if !w.waking { w.waking = arm_wake(mut w.ring, w.port) }
@@ -99,7 +94,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs 
         if !w.accepting || !w.waking || w.late { let _ = w.ring.push_timeout(500_000_000, user_data(OP_TIMER, 0, 0)) }
         let rc = w.ring.submit_and_wait(1)
         if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
-            return std.sys.io_of(-rc, "io_uring_enter")
+            return .Err(std.sys.io_of(-rc, "io_uring_enter"))
         }
         let before = w.res.second
         let ticked = res_tick(mut w.res, std.sys.Clock.wall())
@@ -133,6 +128,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> std.sys.IoError needs 
             w.late = !w.late && w.res.second - before > 1
             if !w.late { sweep(mut w, handle) }
         }
+        if w.res.draining && (w.halt || (w.live == 0 && w.listener is .None)) { return .Ok(()) }
     }
 }
 
@@ -186,23 +182,27 @@ priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
     if !w.accepting { arm_accept(mut w) }
 }
 
-/// Whether `slot` holds an open connection that had no traffic since before `oldest`.
-priv fn expired(w: Loop, slot: u64, oldest: i64) -> bool {
-    w.conns[slot].fd is .Some(_) && !w.conns[slot].closing && w.conns[slot].seen < oldest
+/// Whether `slot` holds an open connection that has been quiet for too long. While draining, one
+/// without a request may be quiet for a second: its client may be about to send the next one, and
+/// learns from that reply that the connection ends.
+priv fn expired(w: Loop, slot: u64) -> bool {
+    if w.conns[slot].fd is .None || w.conns[slot].closing { return false }
+    let quiet = w.res.second - w.conns[slot].seen
+    (w.options.idle_secs > 0 && quiet > w.options.idle_secs)
+        || (w.res.draining && quiet > 1 && !w.conns[slot].busy && w.conns[slot].tail.is_empty())
 }
 
-/// Closes the connections that have been quiet for longer than `idle_secs`. One with a `SEND` in
-/// flight is shut down, and the failed `SEND` closes it.
+/// Closes the connections that have been quiet for too long. One with a `SEND` in flight is shut
+/// down, and the failed `SEND` closes it.
 priv fn sweep(mut w: Loop, handle: (Req, mut Res) -> ()) needs { std.sys.Net } {
-    if w.options.idle_secs <= 0 { return }
-    let oldest = w.res.second - w.options.idle_secs
+    if w.options.idle_secs <= 0 && !w.res.draining { return }
     for slot in 0..w.conns.len() {
-        if !expired(w, slot, oldest) { continue }
+        if !expired(w, slot) { continue }
         if !w.conns[slot].busy {
             // Its request may be here while the completion that says so is not, so read before
             // judging. The read answers the request, or closes the slot, or finds nothing.
             pump(mut w, slot, handle)
-            if expired(w, slot, oldest) && !w.conns[slot].busy { start_close(mut w, slot) }
+            if expired(w, slot) && !w.conns[slot].busy { start_close(mut w, slot) }
         } else if w.conns[slot].fd is .Some(fd) {
             if std.sys.Net.native_fd(fd) is .Some(native) { w.ring.shutdown_rdwr(native) }
         }

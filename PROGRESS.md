@@ -4,7 +4,7 @@ Toolchain pin: Blood **v0.0.30** (source read at tag `v0.0.30`, commit `c28f090`
 the install. It was installed from the official installer on a cloud machine (Ubuntu 24.04, Clang 18.1.3), where a new
 `blood new` project checks, tests and runs. A new machine needs the steps in README.md.
 
-Phases 1 to 3 and 5 are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
+Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
 
 ## State
 
@@ -16,7 +16,7 @@ Phases 1 to 3 and 5 are written: `blood check` passes, `blood lint` has no findi
 | 3 JSON and large replies | done, measured and reviewed, findings fixed. Measured before the fixes |
 | 4 Several workers | done, measured and reviewed |
 | 5 Handlers that wait | done, measured and reviewed. The review fixes below are not in the measurements |
-| 5b What applications still lack | next |
+| 5b What applications still lack | coded, acceptance passes. Not reviewed, benchmark not run |
 | 6, 7 | outlined in PLAN.md |
 
 ## Done
@@ -33,8 +33,8 @@ Phases 1 to 3 and 5 are written: `blood check` passes, `blood lint` has no findi
 
 ## Next
 
-1. Phase 5b, one commit per item.
-2. What PLAN.md decides after it: phase 6 or a first tagged release with tests.
+1. Review phase 5b, then run its benchmark: `prev` is `/tmp/blud/app_p5f`, `blud` is `/tmp/blud/app`.
+2. Phase 5c of PLAN.md: a first tagged release, with tests. The user chose the MIT licence (LICENSE).
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
@@ -52,6 +52,49 @@ Blood 0.0.30. Items 2 to 6 and 9 of phase 1 were tried in throwaway programs fir
 | 11 | Holds: `/allocs` rose by 0 over 100,000 requests on 8 warm connections |
 | 1, 7, 8 | Not checked (they need the assembly) |
 | 12 | Holds for `GET /` with one worker, weakly at 256 connections. See "Measured numbers" |
+
+## Phase 5b acceptance
+
+Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, uncommitted tree on `5d6c79c`.
+Build: `blood build bench_app.main --release -o /tmp/blud/app`. `blood check` passes.
+
+```text
+$ app 25101 1; accept 25101                 26 lines ok, exit 0, 5.6 s; the new ones:
+ok  8 requests decode their parameter, query field and cookie, or give none
+ok  Expect on /echo: 100 first, then the body a byte at a time; no 100 if a byte came along
+ok  1257 chunked and other requests on 400 connections are answered, bodies echoed
+ok  33 malformed or refused chunked requests close the connection
+$ accept PORT workers (app PORT 2)          1 line ok, exit 0
+$ accept PORT idle (app PORT 1 2)           6 lines ok, exit 0, 27 s
+$ accept PORT helpers (app PORT 1 1 4)      10 lines ok, exit 0, 7.1 s; Expect and chunks also on /pass
+$ accept 25101 rival 25100
+ok  /json equals the rival's body, 1151 bytes
+$ accept 25200 stop /tmp/blud/app           exit 0, 20 s
+ok  4000 connections in a row to a fresh server take 0.04 s
+ok  SIGTERM, 1 workers: 300 quiet connections closed after 1.5 s, a half-sent and 4 parked requests answered, new ones refused, exit 0 after 2.5 s
+ok  SIGINT, 2 workers: 300 quiet connections closed after 2.0 s, a half-sent and 4 parked requests answered, new ones refused, exit 0 after 2.0 s
+ok  40 clients, 1 workers, 1 at a time: 8356 replies, each connection ends after `Connection: close`, exit 0 after 0.01 s
+ok  40 clients, 2 workers, 1 at a time: 8697 replies, each connection ends after `Connection: close`, exit 0 after 0.02 s
+ok  40 clients, 1 workers, 8 at a time: 57624 replies, each connection ends after `Connection: close`, exit 0 after 0.02 s
+ok  40 clients, 2 workers, 8 at a time: 50968 replies, each connection ends after `Connection: close`, exit 0 after 0.02 s
+ok  a second server binds the port while the first answers /slow/1000, and right after an end
+ok  a half-sent request and nothing else: exit 0 after 10.0 s
+ok  a second signal ends it in 1 ms
+ok  with a helper in /slow/3000 a third signal kills the process, in 1 ms
+```
+
+`blood lint` has no findings. `stop`, `plain` and `helpers` passed in two more rounds. A second server on a taken port
+still exits 1. Also tried:
+
+- `curl -H 'Expect: 100-continue' -d hello` on `/echo`: 0.3 ms, the same chunked.
+- Six `/slow/3000` behind one helper: two signals end it after 2.9 s without a reply; one signal ends it after 11.9 s
+  with three replies, as the helper finishes the job it has at the deadline.
+- SIGINT to `hello` and SIGTERM to `items` end them with status 0. `POST /items` takes a chunked body.
+- 40 and 200 Python clients that open a new connection for each request: the server still ended within 60 ms.
+- `bench/rival/stage.sh` builds.
+
+`answer_all` alone, 16 pipelined `GET /`, best of 40 rounds, three interleaved runs, ns per request: 23.5 to 23.6
+before 5b, 23.5 to 23.7 after item 2, 24.0 to 24.1 after item 3, 24.0 to 24.5 at the end. Under the 1 ns of PLAN.md.
 
 ## Phase 5 acceptance
 
@@ -296,8 +339,7 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
   (`head.blood`).
 - A `POLL` completion with an error closes the connection. A poll that ended while a `SEND` was in flight is armed
   again when the send completes (`worker.blood`).
-- If a thread cannot be spawned, `serve` starts no more, waits for the started ones and then fails, so the error
-  shows only when they end (`app.blood`).
+- If a thread cannot be spawned, `serve` starts no more, stops the started ones and fails (`app.blood`).
 - `bench/accept.py` also checks item 3.
 - A worker that stopped accepting or put a sweep off queues a half second `TIMEOUT` before each wait, although ARCHITECTURE.md has no
   ring timer: without connections nothing else would wake it (`run` in `worker.blood`).
@@ -338,6 +380,16 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - `bsqlite` opens a file in a missing directory for writing without an error and fails at the first insert (500, not
   503), so the 503 case was tried with a file that is not a database.
 
+## Phase 5b deviations
+
+- `serve_with` starts its threads through `start_helpers` and `start_workers`, and `pump` ends in `settle`, to stay
+  under 60 lines. `more_body` (`incoming.blood`) wraps `take_body` with the zeros and the refusal.
+- `serve_with` binds before it takes the signals, not after: a failed bind then has no watcher to close.
+- A thread that cannot start now halts the workers already started, so `serve` fails at once, not at their end.
+- A `Content-Length` of 2^62 or more is 413 whatever `max_body` is: 2^62 marks a chunked body.
+- `bodies.py` runs on `/echo` without a mode and again with `/pass` in `helpers`, because `/pass` needs a helper.
+- The 4000 connections are a case of `stop`, which has a fresh server.
+
 ## Phase 2 review
 
 - The idle sweep ran before the completions of its turn and reset connections whose request had arrived, also a
@@ -356,9 +408,12 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - A refused request is closed at once. With request bytes still unread the kernel sends a reset, and the client can
   lose the error reply, also on loopback: a Python client that was sending 2 MB got `ConnectionResetError` in five of
   five tries, for the 431 and for the 413.
-- Each `recv` scans an unfinished request again from its first byte, as far as its head goes (at most 16 KiB).
-  Measured by the reviewer: 6.2 us per 1-byte packet with a small head, 30.9 us with a 16 KB head of 4-byte lines.
-- `Expect: 100-continue` is not answered: a client that waits for it sends the body after its own timeout.
+- Each `recv` scans an unfinished head again from its first byte (at most 16 KiB). Measured by the reviewer before
+  5b: 6.2 us per 1-byte packet with a small head, 30.9 us with a 16 KB head of 4-byte lines. A body no longer
+  causes this.
+- A stop closes the listener once no connection waits in it. Clients that connect faster than a worker accepts would
+  keep it open until `stop_secs`. Not reproduced.
+- A parked request's reply does not say `Connection: close` during a stop; the connection closes when quiet.
 - The idle timeout also closes a connection whose request takes longer than `idle_secs` to arrive, and one whose
   client takes that long to read one `SEND`.
 - Idle time is wall-clock time: a forward step of the clock closes quiet connections, a backward step delays the
@@ -372,8 +427,7 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 
 - The helper's handler runs after the worker's: what the first one did before `later`, apart from headers, stays done.
 - A helper that hangs holds its connection for good, and a client that leaves does not cancel the helper's work.
-- Not run: a helper or worker thread that cannot be spawned, and the end of `serve_with` with jobs still queued
-  (workers end only when their ring fails).
+- Not run: a helper or worker thread that cannot be spawned.
 
 ## Open questions
 

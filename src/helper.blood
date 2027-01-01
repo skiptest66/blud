@@ -8,7 +8,15 @@ priv const JOBS_MAX: u64 = 1_024
 priv struct Port {
     done: std.sync.Channel<Done>
     wake: std.sys.UringWake
+    /// What `serve` asks of the worker: one of `RUN`, `DRAIN` and `HALT`.
+    stop: std.sync.Atomic<u32>
 }
+
+priv const RUN: u32 = 0
+/// Take no new connections, answer what has started, then end.
+priv const DRAIN: u32 = 1
+/// End at once.
+priv const HALT: u32 = 2
 
 /// One whole request, and the buffer its reply is appended to, behind the replies that go before it.
 priv linear struct Job {
@@ -27,14 +35,17 @@ priv struct Done {
 
 priv fn port_new(listener: std.sys.NativeSocketFd) -> Option<std.sync.Shared<Port>> needs { std.sys.Net } {
     match move std.sys.UringWake.open(listener) {
-        .Some(wake) => .Some(std.sync.Shared.new<Port>(Port { done: std.sync.Channel.new<Done>(JOBS_MAX), wake: move wake }))
+        .Some(wake) => {
+            let done = std.sync.Channel.new<Done>(JOBS_MAX)
+            .Some(std.sync.Shared.new<Port>(Port { done: move done, wake: move wake, stop: std.sync.Atomic.new<u32>(RUN) }))
+        }
         .None => .None
     }
 }
 
 priv fn port_release(move port: std.sync.Shared<Port>) {
     std.sync.Shared.release_with<Port>(move port) { move p =>
-        let Port { done, wake } = move p
+        let Port { done, wake, .. } = move p
         std.sync.Channel.release<Done>(move done)
         std.sys.UringWake.close(move wake)
     }
@@ -92,6 +103,8 @@ priv fn refuse(mut w: Loop, slot: u64, move job: Job) needs { std.sys.Net } {
 priv fn finished(mut w: Loop) needs { std.sys.Net } {
     // Drained before the channel is read, so that a later signal is not lost.
     std.sync.Shared.with<Port, ()>(w.port) { p => p.wake.drain() }
+    let order = std.sync.Shared.with<Port, u32>(w.port) { p => p.stop.load(.Acquire) }
+    if order != RUN { stop(mut w, order) }
     loop {
         let next = std.sync.Shared.with<Port, Option<Done>>(w.port) { p =>
             match p.done.try_recv() { .Ok(d) => .Some(d), .Err(_) => .None }

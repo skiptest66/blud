@@ -5,6 +5,7 @@
     python3 -I bench/accept PORT idle      against `app PORT 1 2`: quiet connections are closed
     python3 -I bench/accept PORT helpers   against `app PORT 1 1 4`: handlers that wait
     python3 -I bench/accept PORT rival P2  `/json` has the same bytes as the rival on port P2
+    python3 -I bench/accept PORT stop APP  starts APP itself, on the ports after PORT: how it stops
 """
 import sys
 
@@ -13,6 +14,7 @@ if len(sys.argv) < 2:
 
 import basic
 import bodies
+import stop
 import waiting
 
 match sys.argv[2:]:
@@ -26,6 +28,8 @@ match sys.argv[2:]:
         waiting.check_helpers()
         bodies.check_expect([b"/echo", b"/pass"])
         bodies.check_chunks([b"/echo", b"/pass"])
+    case ["stop", app]:
+        stop.run(app)
     case ["rival", port]:
         basic.check_rival(int(port))
     case _:

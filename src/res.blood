@@ -32,6 +32,8 @@ pub struct Res {
     priv later: bool = false
     /// The request `later` was called for, until the worker has handed it over.
     priv parked: std.bytes.Bytes
+    /// The worker is draining: every reply announces the close.
+    priv draining: bool = false
 }
 
 priv fn content_type(kind: Kind) -> str {

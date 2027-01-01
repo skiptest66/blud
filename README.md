@@ -3,8 +3,9 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: phase 5. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
-out, large replies, several workers and helper threads for handlers that wait run. Measured against
+**State: phase 5b. Routes with path parameters, handlers that can do I/O, reply headers, an idle timeout, JSON in and
+out, large replies, several workers, helper threads for handlers that wait, decoded parameters and cookies, chunked
+request bodies, `Expect: 100-continue` and a graceful stop run. Measured against
 `pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).** See [PROGRESS.md](PROGRESS.md).
 
 ## Example
@@ -55,7 +56,39 @@ of the path. Parameters are read by number, from 0. Blud answers 404 and 405 its
 A handler that blocks stops its whole worker: see the next section.
 
 `Options` has `addr` (127.0.0.1), `port` (8080), `workers` (1), `helpers` (0), `max_conns` per worker (16384),
-`max_body` (1 MiB) and `idle_secs` (60).
+`max_body` (1 MiB), `idle_secs` (60) and `stop_secs` (10).
+
+## Reading a request
+
+| API | Gives |
+|---|---|
+| `req.method()`, `req.header(name)`, `req.body()` | The method, the first header of that name, the whole body |
+| `req.path()`, `req.query()`, `req.param(i)` | Bytes of the target as they were sent, not decoded |
+| `req.param_u64(i)` | Path parameter `i` as a number |
+| `req.param_str(i)` | Path parameter `i`, percent-decoded. A decoded `*name` may hold `/` and `..` |
+| `req.query_param(name)` | The first query field of that name, percent-decoded and with `+` as a space |
+| `req.cookie(name)` | The first cookie of that name, as it was sent |
+
+`param_str` and `query_param` give an `Option<str>`, `cookie` an `Option<[u8]>`. `.None` means that there is no such
+value, or, for the decoded ones, that it has a bad escape or is not UTF-8: the handler decides what to answer. Set a
+cookie with `res.header("Set-Cookie", ..)`, once per cookie.
+
+A body may come with a `Content-Length` or `chunked`; the handler sees no difference, and `max_body` limits the decoded
+body. A chunked request arrives with a `Content-Length` header instead of `Transfer-Encoding`. Any other transfer coding
+is answered 501. A client that sends `Expect: 100-continue` is told to go on before Blud waits for the body.
+
+## Stopping
+
+`serve` and `serve_with` take over SIGTERM and SIGINT and return when the server has stopped:
+
+- At the first signal the listeners close, so new connections are refused and a new server can bind the port. Started
+  and parked requests are finished. Every reply a worker writes from then on says `Connection: close`, and a connection
+  that stays quiet for over a second is closed.
+- After `stop_secs`, or at a second signal, the workers end at once and cut off what is left.
+- A handler that blocks is only stopped when it returns. A third signal kills the process.
+
+Threads that the application started before `serve` do not block the two signals, and the default action then ends the
+process at once.
 
 ## Handlers that wait
 
@@ -123,10 +156,12 @@ There is no release tag yet, so name a commit of this repository in the applicat
 
 ```blood
 deps: [
-    Dep { name: "blud", source: .Git { url: "https://github.com/skiptest66/blud", rev: "FULL_SHA" }, caps: [.Clock, .Net, .Scheduler] }
+    Dep { name: "blud", source: .Git { url: "https://github.com/skiptest66/blud", rev: "FULL_SHA" }, caps: [.Clock, .Net, .Process, .Scheduler] }
     Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }    // only if you use it
 ]
 ```
+
+Blud needs `.Process` to take over the two signals. A package that lists its own `caps` adds it there too.
 
 Then `blood pkg lock` and `blood build`. Blud alone is fetched, not what the examples need. A private repository also
 needs `gh auth setup-git`.
@@ -192,6 +227,9 @@ python3 -I bench/accept 8080 idle         # app PORT 1 2
 python3 -I bench/accept 8080 helpers      # app PORT 1 1 4
 python3 -I bench/accept 8080 rival 8081   # app PORT 1 and rival 8081
 
+# how the server stops: starts the app itself, on the ports after 24000
+python3 -I bench/accept 24000 stop /tmp/blud/app
+
 # the server it is compared with: rival PORT [SHARDS], 1 shard by default
 bench/rival/stage.sh /tmp/blood /tmp/blud/rival
 /tmp/blud/rival 8081
@@ -219,3 +257,5 @@ blood --version        # blood 0.0.30
 
 The installer checks the archive's SHA-256. The clone is also needed later: it is the reference for `std` and
 `pkg` signatures, and `bench/rival` builds `pkg/http` from it.
+
+Licensed under the [MIT licence](LICENSE).

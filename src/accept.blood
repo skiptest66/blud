@@ -1,15 +1,37 @@
-/// Taking connections.
+/// Taking connections, and the end of that.
 namespace blud
 
+/// Queues an accept. While draining it is cancelled right away, so it only takes a connection that
+/// already waits.
 priv fn arm_accept(mut w: Loop) needs { std.sys.Net } {
-    if std.sys.Net.native_fd(w.listener) is .Some(native) {
-        let ud = user_data(OP_ACCEPT, 0, 0)
-        w.accepting = w.ring.push_accept(native, ud)
-        if !w.accepting {
-            let _ = w.ring.submit_and_wait(0)
+    if w.listener is .Some(l) {
+        if std.sys.Net.native_fd(l) is .Some(native) {
+            let ud = user_data(OP_ACCEPT, 0, 0)
             w.accepting = w.ring.push_accept(native, ud)
+            if !w.accepting {
+                let _ = w.ring.submit_and_wait(0)
+                w.accepting = w.ring.push_accept(native, ud)
+            }
         }
     }
+    if w.res.draining && w.accepting { cancel_accept(mut w.ring) }
+}
+
+priv fn cancel_accept(mut ring: std.sys.Uring) {
+    let target = user_data(OP_ACCEPT, 0, 0)
+    if !ring.push_cancel_accept(target, user_data(OP_CANCEL, 0, 0)) {
+        let _ = ring.submit_and_wait(0)
+        let _ = ring.push_cancel_accept(target, user_data(OP_CANCEL, 0, 0))
+    }
+}
+
+/// Starts to drain on `DRAIN`, ends the worker on `HALT`.
+@cold
+priv fn stop(mut w: Loop, order: u32) needs { std.sys.Net } {
+    if order == HALT { w.halt = true }
+    if w.res.draining { return }
+    w.res.draining = true
+    if w.accepting { cancel_accept(mut w.ring) } else { arm_accept(mut w) }
 }
 
 priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net } {
@@ -28,6 +50,10 @@ priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net } {
             }
             .None => ()
         }
+    } else if w.res.draining {
+        // Nobody waits any more. From here new connections are refused.
+        close_fd(std.mem.replace(mut w.listener, .None))
+        return
     } else if result == -std.os.EMFILE || result == -std.os.ENFILE || result == -std.os.ENOMEM || result == -std.os.ENOBUFS {
         // Tried again when a connection closes or the second changes.
         return
