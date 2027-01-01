@@ -3,6 +3,46 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### Phase 5b, commit 9093064
+
+`prev` is 52c595f (phase 5 after its review).
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 16 1     blud         14  6772 [6142-8429]         147622 [118618-164322]           190     1.00  103
+3 16 1     blud-again   14  6555 [6097-8669]         152524 [115329-163980]           180     1.00  103
+3 16 1     prev         14  6271 [5858-7173]         158757 [139370-170666]           178     1.00  103
+3 16 1     rival        14  8228 [7828-9422]         121068 [106113-125881]           202     1.00  103
+3 256 1    blud         14  4458 [3749-7436]         224230 [132537-266701]           2144    1.00  103
+3 256 1    blud-again   14  4024 [3353-7657]         246956 [130568-298165]           1797    1.00  103
+3 256 1    prev         14  3979 [3345-8531]         251369 [115525-298873]           2481    1.00  103
+3 256 1    rival        14  6778 [6267-9132]         146026 [107913-157750]           2750    0.99  103
+3 64 1     blud         14  4222 [3487-5064]         235817 [197426-286693]           448     1.00  103
+3 64 1     blud-again   14  4100 [3529-7316]         243856 [136664-283282]           468     1.00  103
+3 64 1     prev         14  4010 [3391-5414]         250437 [182028-294874]           510     1.00  103
+3 64 1     rival        14  7740 [7086-9418]         130574 [106153-141099]           820     1.00  103
+3 64 16    blud         14  305 [269-363]            3276987 [2752930-3657228]        535     1.00  103
+3 64 16    blud-again   14  305 [284-404]            3279142 [2512642-3515717]        570     1.00  103
+3 64 16    prev         14  324 [272-440]            3069123 [2249605-3622578]        690     1.00  103
+3 64 16    rival        14  478 [452-772]            2075440 [1313498-2213178]        972     1.00  103
+```
+
+At 16 connections `blud` was 5 to 8% above `prev`, more than its own two rows differ. So that load ran again, 20 rounds
+in another order:
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 20 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 16 1     prev         20  6482 [5608-10972]        154224 [91113-178270]            174     1.00  103
+3 16 1     blud         20  6573 [6035-8241]         152107 [121314-165662]           173     1.00  103
+3 16 1     prev-again   20  6608 [5721-8909]         149960 [112231-174748]           182     1.00  103
+3 16 1     blud-again   20  6566 [5872-8253]         152798 [121134-170264]           176     1.00  103
+```
+
+There the four rows mix: no cost of phase 5b on `/` was found. The machine was slower in this session than for the
+tables below, for every server, so compare within a table only.
+
 ### Phases 4 and 5, commit fa488bb
 
 `prev` is 97d23d9 (phase 3 after its review), `phase2` is d4be1f4, `helpers` is the same binary with helper threads.

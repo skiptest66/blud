@@ -16,7 +16,8 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 | 3 JSON and large replies | done, measured and reviewed, findings fixed. Measured before the fixes |
 | 4 Several workers | done, measured and reviewed |
 | 5 Handlers that wait | done, measured and reviewed. The review fixes below are not in the measurements |
-| 5b What applications still lack | coded, acceptance passes. Not reviewed, benchmark not run |
+| 5b What applications still lack | coded and measured, acceptance passes. Review is running |
+| 5c First tagged release, with tests | in progress |
 | 6, 7 | outlined in PLAN.md |
 
 ## Done
@@ -33,7 +34,7 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 
 ## Next
 
-1. Review phase 5b, then run its benchmark: `prev` is `/tmp/blud/app_p5f`, `blud` is `/tmp/blud/app`.
+1. Review phase 5b and fix.
 2. Phase 5c of PLAN.md: a first tagged release, with tests. The user chose the MIT licence (LICENSE).
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
