@@ -20,7 +20,8 @@ Phases 1 to 5b and 7 are written: `blood check` passes, `blood lint` has no find
 | 5c First tagged release, with tests | done and CI is green, except for the tag: see "Next" |
 | 6 The last percent | done: both parts stopped by their rules |
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
-| 8, 9 | outlined in PLAN.md |
+| 8 Running where io_uring is blocked | in progress |
+| 9 | outlined in PLAN.md |
 
 ## Done
 

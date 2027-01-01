@@ -161,7 +161,7 @@ instead of waiting for the poll. One `io_uring_enter` submits a whole turn's rep
 | Alternative | Why it loses |
 |---|---|
 | Multishot receive with provided buffers | Measured slower at 3 of 4 loads. `std` offers only `copy_buf_into`, a second copy. 128 buffers per ring fail with `ENOBUFS` under bursts. Backpressure needs cancel and re-arm. |
-| `std.sys.Poll` (`epoll`) with `send` | One more syscall per reply, slower in the table at every load. Phase 8 takes it as a fallback where io_uring is blocked. |
+| `std.sys.Poll` (`epoll`) with `send` | One more syscall per reply, slower in the table at every load. It is the fallback where io_uring is blocked, see below. |
 | Our own ring binding | It could drop the completion of each `SEND`, poll only idle sockets and use fixed files. It needs `std.Unsafe`, which Blood refuses in fetched packages, so applications could not depend on Blud normally. Phase 6 measured in C what it would bring: at most 5 to 9% at 16 connections and nothing elsewhere. |
 | `SQPOLL` | Burns a core per ring. |
 
@@ -170,6 +170,36 @@ The pattern lives in `worker.blood` alone. Parser, router and writer see only by
 **Waiting.** `submit_and_wait(1)`. No `TIMEOUT` entries: `push_timeout` completes on any other completion, so it
 would have to be queued again every turn. The exceptions are turns in which nothing else might wake the worker in time:
 it stopped accepting (no descriptors left, or a stop), put a sweep off, or has no poll on its eventfd.
+
+### Without io_uring (phase 8, a prototype so far)
+
+Containers often block io_uring, `kernel.io_uring_disabled` can, and `std.sys.Uring` needs Linux 6.0. `serve` finds that
+out once, before the workers start, and then all of them run on `std.sys.Poll`. An application can ask with
+`Worker.on_epoll`. There is no switch: `bench/noring.c` blocks the calls for tests as a container does.
+
+**One event loop.** `poll.blood` plays the ring: what the loop queues is carried out at the next wait, and its result comes
+back in the form of a completion. So every rule about busy slots, parked requests, lingering and draining exists once.
+Two things differ on purpose. A reply is sent at once instead of being queued. And a connection is registered
+**level-triggered**, so after an answer nobody has to read again to learn that nothing is there.
+
+Server CPU ns per request for `/` (screening: 8 rounds of 0.5 s, 2.30 GHz Xeon; the last two rows 6 rounds, another run):
+
+| | 16 conns | 64 conns | 256 conns | 64 conns, 16 pipelined |
+|---|---|---|---|---|
+| On the ring | 6488 | 3826 | 4950 | 307 |
+| On `epoll` | 7227 | 5100 | 4040 | 432 |
+| `pkg/http` on `epoll` | 8463 | 5938 | 6253 | 712 |
+| On `epoll`, level-triggered | 7226 | 5470 | 4286 | 452 |
+| On `epoll`, edge-triggered | 9152 | 7226 | 5842 | 558 |
+
+| Alternative | Why it loses |
+|---|---|
+| A clear error, and the three system calls to allow in the README | Helps only who controls the container. Elsewhere Blud does not start, and on kernels before 6.0 nothing helps. |
+| A second event loop that calls the same functions | Built first. Functions with two callers are no longer inlined, which cost the ring 200 to 300 instructions per `SEND` and about 5% at depth 16 (14 rounds). |
+| A second event loop with functions of its own | Every rule twice. |
+| The ring in an `Option` or an enum | 0.0.30 cannot borrow its inside for writing, so it would be moved at each call. A `Vec` with one element can be indexed, for about 15 instructions per `SEND`. |
+| A trait for both | Trait methods cannot declare `needs`. |
+| `epoll` for everybody | By the table 11% more CPU at 16 connections, 33% at 64 and 41% at depth 16. Only at 256 it was not behind, where the ranges overlap. |
 
 ## 4. Connections and buffers
 
@@ -279,6 +309,9 @@ the `needs` of the function around it, so this handler can. What was checked wit
   The helper function lists the services it uses, `std.sys.Dns`, `Poll`, `Random`, `TlsRoots`, `crypto.Crypto` and
   `tls.Tls`, in its `needs`, and `main` provides the layers. It cannot provide them itself. The workspace has to grant
   `tls.io` its `caps`. One run of a second took 17 us of CPU per request, `/` beside it 3.6.
+- **`needs` can name a group.** `pub layer blud.Io = { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Poll }` holds what a
+  worker function needs, and `needs { blud.Io }` stays true when a service is added (tried, also from a fetched package).
+  Phase 8 brings it, because each new service would otherwise break every application.
 - **Layers with state work too**, with a `provide` around `run` inside the worker function (tried with a service of our
   own). `sql.Db` is a service of this kind. Providing one in `main` is refused, because a thread cannot reach it.
 
@@ -417,7 +450,8 @@ never idle.
 - **A helper that cannot start** leaves the rest running: what needs it gets a 503. Its error comes out of
   `serve_with` only once the workers end, so the application's function should print it.
 - **No io_uring** (an old kernel, or a container: Docker's default seccomp profile blocks its three system calls,
-  according to Docker's documentation): `serve` fails at start with a clear message. Phase 8 is the fallback.
+  according to Docker's documentation): `serve` fails at start with a message until phase 8 is in, then it runs on `epoll`
+  (section 3). Tried with a seccomp filter that answers `EPERM` or `ENOSYS`.
 
 ## 11. Allocations in the steady state: none
 
@@ -454,10 +488,14 @@ with its reply. A decoded parameter is a `str` of its own, which allocates above
 | 22 | A library can provide `std.sys.Fs` to itself | Does not hold: the compiler refuses it, so a service that Blud uses is in the `needs` of its callers |
 | 23 | `sendfile` of `std` works on our non-blocking sockets and survives clients that leave | Holds: 300 clients that leave in the middle of 20 MB leave no descriptor behind (`bench/accept files`) |
 | 24 | Files cost requests without a file nothing | Holds within the noise (bench/RESULTS.md, phase 7) |
+| 25 | Without io_uring Blud fails cleanly at start | Holds with `EPERM` and with `ENOSYS`: exit 1 after 9 ms, with a message |
+| 26 | A library can provide `std.sys.Poll` to itself | Does not hold, as with `Fs`. A group in `needs` makes up for it, see section 7 |
+| 27 | `epoll` is best used edge-triggered | Does not hold, see section 3 |
+| 28 | One event loop can serve the ring and `epoll` at no cost to the ring | Holds within the noise in the prototype: at depth 16 305, 287 and 299 ns against 306, 296 and 288 (14 rounds). All accept modes pass on both |
 
 Still **UNVERIFIED**:
 
 | Assumption | How to check | If it is wrong |
 |---|---|---|
 | `pg` with a password (SCRAM) and with TLS, which need `crypto.awslc` and `tls.awslc` | When someone needs it | One connection thread behind a channel |
-| Blud runs in a container that allows the three io_uring calls, and fails cleanly in one that does not | First step of phase 8 | The fallback comes before everything else |
+| Docker's default profile blocks io_uring and allows what the fallback calls (`epoll`, `eventfd2`, `signalfd4`, `sendfile`), and a profile with the three calls gives the ring | `docker run` with `bench/app`, on a machine with a Docker daemon | The blocked call is in the message of `serve` or in `strace`; the README names it |

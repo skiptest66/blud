@@ -1,7 +1,7 @@
 # Blud plan
 
 Read ARCHITECTURE.md first: it holds the reasons. This file says what to build, in which order, and how to
-tell that it is done. Phase 7 is specified for coding. Later phases are fixed in goal and order only.
+tell that it is done. Phase 8 is specified for coding. Later phases are fixed in goal and order only.
 
 Notation: "turn" is one pass of the event loop, "slot" is one connection's index. A "screening" number has fewer than
 14 rounds: it gives a direction, and nobody quotes it as a result.
@@ -18,30 +18,26 @@ Notation: "turn" is one pass of the event loop, "slot" is one connection's index
 | 5c | First tagged release, with tests | done, except that the user has to create the tag |
 | 6 | The last percent: socket path, then parser and writer | done, both parts ended by their stop rules |
 | 7 | Files without a copy | done |
-| 8 | Running where io_uring is blocked | outline |
+| 8 | Running where io_uring is blocked | specified |
 | 9 | A cheaper hand-over to helpers | outline |
 
 ### Why this order
 
 For short replies nothing worth a phase is left: on `/` Blud is close to a C server that does not parse, and phase 6
-ended by its stop rules. What is left is in the other kinds of reply.
+ended by its stop rules. Phase 7 took the largest gain that was left, in files.
 
-- **Files** are the largest gain that a prototype showed. At 100 KB it took 32% less CPU per request than copying the
-  same bytes from memory, at 240 KB 54% less (screening, see phase 7). An application has no good way to send a file
-  today: reading it in the handler blocks the worker and copies it twice.
 - **io_uring is blocked** by Docker's default seccomp profile (its documentation says so, not tried here), and there
-  `serve` fails at start. That is worth more to some applications than any speed, but it makes nothing faster, and
-  whoever controls the container can allow three system calls. So it comes second.
+  `serve` fails at start. That makes nothing faster, but an application that does not start gains nothing from speed.
 - **The hand-over** is about 6 us of CPU in every request that waits. With PostgreSQL in the helpers a request took about
   17 us in all (one run of 1 s).
 
 ---
 
-## Phases 1 to 6: done
+## Phases 1 to 7: done
 
 Acceptance output is in PROGRESS.md, numbers in bench/RESULTS.md, the reasons in ARCHITECTURE.md, the original text in
 git (phase 1 at `7486cef:PLAN.md`, phases 2 and 3 at `26e7ac7:PLAN.md`, phases 4 and 5 at `2f29aba:PLAN.md`, phases 5b to
-6 at `c74b442:PLAN.md`). What still explains the code:
+6 at `c74b442:PLAN.md`, phase 7 at `145f634:PLAN.md`). What still explains the code:
 
 - **Handler.** `handle` goes down the whole call chain as a parameter, because a closure may not be stored in a field.
   `serve` gives the application's function itself to `std.sys.Thread.spawn`: a thread entry captures nothing, callbacks
@@ -121,233 +117,199 @@ From phases 5c and 6:
   of phase 6: 132 to 118 ns per request with browser headers. What was tried and dropped is in bench/RESULTS.md.
 - **No ring of our own:** no socket pattern in `bench/probe.c` was 10% below ours at two loads.
 
+From phase 7 (the design is in ARCHITECTURE.md, section 8, the limits are in README.md):
+
+- **A large file is a close to `answer_all`:** `Res.file` sets `part`, keeps `close` in `ends` and sets `close`, so the loop
+  over the requests has no new check. `settle` tests `part` only when it has something to send.
+- **The head goes out with `send_from`, the file right behind it.** What the socket does not take goes through the ring as a
+  piece of 16 KB, and its completion calls `send_part`, which first looks whether anything is left.
+- **`pump` loops over `pump_once`,** because no completion follows a direct send and the poll does not repeat an event. It
+  ends after about 1 MiB of files, so that the other connections get their turn.
+- **Variants** (`.br`, `.gz`) are linked to their plain file once, after the sort. Each has header lines of its own, with the
+  type of the plain file.
+- **`bench/run.sh` takes `NAME@PATH=COMMAND`,** for contenders that differ only in the path.
+
 ---
 
-## Phase 7: files without a copy
+## Phase 8: running where io_uring is blocked
 
-**Goal.** `res.file(req, name)` sends a file of a directory with less CPU than anything an application can write itself,
-and a request that sends no file pays nothing for it.
+**Goal.** Where the ring cannot be opened, Blud runs on `epoll` with the same behaviour, and with less CPU than `pkg/http`
+takes there. Where it can, nothing gets slower.
 
-A prototype ran: `/tmp/blud/owner7/files.patch` applies to `c74b442` with `patch -p1`, while that machine lives (the
-sources are in `/tmp/blud/owner7/files-proto`). It has the large and the small files, without helpers, compressed
-variants or tests. Take the code from it; where it differs from this text, the text wins. It answered pipelined files and
-small replies in order, survived 300 clients that left in the middle of 100 MB, and 50 that never read. While one client
-fetched 100 MB, another got `/` in 1.2 ms at worst.
+**Today** (reproduced with a seccomp filter; there is no Docker daemon here): with `EPERM`, which containers give, and
+with `ENOSYS`, `serve` ends after 9 ms with exit 1 and `io_uring is unavailable: Function not implemented`. `pkg/http`
+falls back to `epoll` and serves.
 
-Screening, CPU ns per request, 64 connections, 6 rounds of 0.5 s, Intel Xeon 2.30 GHz, 4 CPUs, Linux 6.18.44, server on
-CPU 0. "Copy" is `res.text` of the same bytes in memory, measured twice:
+**Why not two lines of README and a clear error.** It would be enough for whoever controls the container. Who runs on a
+platform that sets the profile cannot change it, and there Blud does not start at all. `std.sys.Uring` also needs Linux
+6.0, so older distributions are shut out too. The fallback turned out to be one file of 166 lines and 85 more
+elsewhere, and the ring does not pay for it.
 
-| Size | Copy | File |
-|---|---|---|
-| 16 KB | 7284 / 7407 | 6732 |
-| 32 KB | 10674 / 9259 | 10886 |
-| 64 KB | 15588 / 15998 | 13094 |
-| 100 KB | 22384 / 23204 | 15370 |
-| 240 KB | 53250 / 52664 | 24508 |
+A prototype ran: `/tmp/blud/owner8/epoll.patch` applies to `145f634` with `patch -p1`, while that machine lives (sources
+in `/tmp/blud/owner8/proto5`). It has everything below except the README, the CHANGELOG, the version and the notice in
+`examples/hello`. `blood check`, `blood lint` and its own `bench/check.sh` pass. Take the code from it; where it differs
+from this text, the text wins.
 
-**Stop rule.** If at 100 KB the file is not 20% below the copy in 14 rounds, commit 2 is dropped and every file is kept in
-memory.
+Screening, CPU ns per request for `/`, 8 rounds of 0.5 s, Intel Xeon 2.30 GHz, 4 CPUs, Linux 6.18.44, server on CPU 0:
+
+| | 16 conns | 64 conns | 256 conns | 64 conns, 16 pipelined |
+|---|---|---|---|---|
+| `prev` (`145f634`) | 6522 | 3960 | 5715 | 292 |
+| prototype on the ring | 6488 | 3826 | 4950 | 307 |
+| prototype on `epoll` | 7227 | 5100 | 4040 | 432 |
+| `pkg/http` on `epoll` | 8463 | 5938 | 6253 | 712 |
+
+At depth 16 in 14 rounds, each binary three times: `prev` 306, 296 and 288, the prototype 305, 287 and 299.
 
 ### API
 
 ```blood
-/// Lets `Res.file` send the files below `dir`, as they are when the server starts: a file added later
-/// is not found. Names that begin with a dot and links to directories are left out. `serve` fails if
-/// the directory cannot be read.
-pub fn Routes.files(mut r: Routes, dir: str)
-/// Replies with the file called `name`, a path below the directory of `Routes.files` without a leading
-/// slash. 404 if there is none, 304 if `req` says that the client has it. Headers such as
-/// `Cache-Control` are added before, with `header`.
-pub fn Res.file(mut r: Res, req: Req, name: [u8])
+/// The services a worker function needs. One that Blud starts to use is added here, so that
+/// `needs { blud.Io }` stays true.
+pub layer Io = { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Poll }
+/// Whether io_uring is blocked here, so that the worker runs on `epoll` and takes more CPU per request.
+pub fn Worker.on_epoll(w: Worker) -> bool
+pub fn Worker.run(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError> needs { Io }
+pub fn Worker.close(move w: Worker) needs { std.sys.Net, std.sys.Poll }
+// serve and serve_with: needs { Io, std.sys.Threads, std.sys.Signals }
 ```
 
-In an application: `routes.files("public")`, `routes.get("/static/*path", STATIC)` and
-`STATIC => res.file(req, req.param(0))`. `name` is compared as it is, so for names with escapes the application passes
-`req.param_str(0) ?? ""`.
+- **`std.sys.Poll` breaks every application once more.** Blud cannot provide it to itself (tried, as with `Fs`).
+  `needs` takes a group of services, so this is the last break of this kind: a worker function says
+  `needs { blud.Io }`, and what Blud needs later is added to the group. It also works from a fetched package (tried with a
+  local Git repository). The `caps` stay as they are: `.Net` covers `Poll`.
+- **No option and no environment variable.** `bench/noring.c` forces the fallback, in the same way a container does. An
+  environment variable would put `std.sys.Env` into the `needs` of everybody.
+- **The operator** sees it through `on_epoll`, because Blud itself may not print: that would take `std.sys.Stdio`.
+  `bench/app` and `examples/hello` print one line to stderr from worker 0:
+  `app: io_uring is blocked here, so it runs on epoll and takes more CPU`. Their worker functions get
+  `needs { blud.Io, std.sys.Stdio }`.
 
-**What changes for every application.** A library cannot provide a system layer itself (the compiler refuses it, tried), so
-`std.sys.Fs` joins the `needs` of `Worker.run`, `serve` and `serve_with`, and `.Fs` joins the `caps` of Blud and of
-every `Dep` for it, also where no file is sent. A second entry point would spare those applications one word and cost two
-paths through the event loop. Few applications exist yet, so the break is cheapest now.
+### Selection
 
-### The table
+`start_workers` asks once, before the first worker: `ring_works(listeners[0])` opens a ring and closes it. All workers
+then do the same. Without a ring, `wake_new` opens the `Poller` of each worker and takes its `Waker`, both on the calling
+thread, because `serve` and the helpers need the waker; the poller travels in `Worker.poller`. A ring that fails in a
+worker after that is an error, as today. The start took 1.98 ms to the first reply instead of 1.95 (40 starts).
 
-`serve_with` reads the directory before it binds. Each worker and helper gets its own copy of the table, as with the
-routes, and the descriptors are shared by all: `sendfile` takes an offset, so nothing in them changes.
+### One loop
 
 ```blood
-/// Up to this size a file is kept in memory and copied into the reply.
-priv const SMALL_FILE: u64 = 49_152
-priv struct File {
-    name: str
-    etag: str
-    /// The header lines from `Content-Type` to `Content-Length` and `ETag`, each with its line end.
-    lines: std.bytes.Bytes
-    len: u64
-    /// The whole file if it is small, else empty.
-    body: std.bytes.Bytes
-    /// The place of the descriptor in `Opened`, `NO_FILE` for a small file.
-    fd: u32
+priv linear struct Loop {
+    /// The ring, or else `epoll`: one of the two has one element, the other none.
+    ring: Vec<std.sys.Uring>
+    epoll: Vec<Epoll>
+    // the rest as it is
 }
-/// The open files, shared by all workers.
-priv struct Opened { fds: Vec<std.os.Fd> }
-/// What is still to be sent of a file, behind the reply bytes before it.
-@derive(Copy)
-priv struct Part { fd: u32 = NO_FILE, at: u64 = 0, end: u64 = 0 }
-```
-
-- **Scan:** `std.sys.Fs.list`, recursively into real directories. `std.sys.Fs.stat_follow_os` decides what a link is, so a
-  link to a file counts. Anything but a regular file is skipped. Then `sort_by` with `std.bytes.cmp` on the name.
-- **Lookup:** binary search by name. A request path never reaches the file system, so `..`, links and devices need no
-  check.
-- **Content type:** `std.mime.from_path`, otherwise `application/octet-stream`. `text/*` gets `; charset=utf-8`.
-- **ETag:** the length and the modification time in ns, `"1234-1798804920936717571"`, in quotes.
-- **Limits, for the README:** a file that is not in the page cache is read from the disk by the worker, up to 1 MiB at a
-  time, and its other connections wait for that. Each file over 48 KiB holds a descriptor. The small ones are in memory once per worker and
-  helper. A file must be replaced by renaming, and the server restarted to see it. Writing into one that is being sent
-  changes what the client gets, and truncating it ends the connection. There are no ranges: a `Range` header is
-  ignored, which HTTP allows, but a browser cannot seek in a video.
-
-### The reply
-
-`Res` gains `files: Vec<File>`, `part: Part` and `ends: bool`. In order:
-
-1. Nothing if `done`. No such file: `extra.clear()`, then 404.
-2. If `If-None-Match` is `*` or contains the ETag with its quotes: 304 with the `ETag` line. That also covers lists and
-   `W/`, which a proxy adds when it compresses.
-3. `HTTP/1.1 200 OK`, `Date`, `lines`, `Connection: close` if `close`, the handler's own lines, the blank line. For a
-   small file the body follows and nothing else is special, also when pipelined. `HEAD` stops at the blank line.
-4. A large file sets `part`, keeps `close` in `ends` and then sets `close`. That is the branch in `answer_all` that
-   `later` already uses, so the loop has no new check. There it returns `(next, res.ends, next < to)`.
-
-No step allocates.
-
-### Sending
-
-`Conn` gains `part: Part`, which `close_slot` resets. `settle` tests `res.part` only when it has something to send, and
-calls:
-
-```blood
-/// Sends `out` and the file behind it, as far as the socket takes them now. True when both are out and
-/// the connection goes on. What is left goes through the ring, and its completion calls `send_part`.
-priv fn send_with_file(mut w: Loop, slot: u64, move out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Fs }
-/// Moves the next piece of the file of `slot` into the socket. True when the file is out. Otherwise a
-/// `SEND` is queued that comes back here, or the slot is closing.
-priv fn send_part(mut w: Loop, slot: u64) -> bool needs { std.sys.Net, std.sys.Fs }
-// what they call:
-fn std.sys.Net.send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError }
-fn std.sys.Net.try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError }
-fn std.sys.Fs.native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> from { fd }
-fn std.sys.Fs.read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError }
-```
-
-- **The head does not wait for the ring.** `send_with_file` sends it with `send_from` and the file right behind it. Queued
-  in the ring, with the file sent at its completion, it cost 17928 ns at 100 KB instead of 15370, and at 32 KB more
-  than the copy.
-- **Not all of `out` fits:** `Conn.sent = n` and `push_reply(out, n)`. `sent` then calls `send_part` when the reply is
-  out and `part` is set, before it looks at `last`.
-- **One `sendfile` per call, 1 MiB at most.** If something is left, the next 16 KiB are read into a pool buffer and queued
-  as a `SEND`. The ring waits for room in the socket, which `std.sys.Uring` cannot poll for, and the other connections
-  get their turn meanwhile. Its completion continues with `sendfile`.
-- 0 bytes moved, or an error other than `.WouldBlock`, closes the connection, because its `Content-Length` can no longer
-  be kept.
-- **Reading on.** After a direct send no completion follows that would read the next request, and the multishot poll does
-  not repeat an event. So `pump` becomes a loop of at most `READS_MAX` rounds over what it does today (`pump_once`),
-  which goes on while `settle` returns true, and ends in `resume_later`.
-
-`worker.blood` would pass 400 lines: move `start_close` and `finish_close` to `conn.blood` first.
-
-### Helpers
-
-`Helper` gets the table, so `file` works there too, for a download that needs a database lookup first. `Done` gains
-`part: Part`, and `job_finish` takes it. `finished` stores it in the connection and queues the reply with `push_reply`
-as today, so `sent` continues with the file. That is the slower way through the ring, which a helper's reply takes
-anyway.
-
-### Compressed variants
-
-If `app.js.br` or `app.js.gz` lies beside `app.js`, a client that accepts it gets that one: fewer bytes are cheaper than
-any way of sending them. After the sort each plain row is linked to its variants, which stay files of their own:
-
-```blood
-/// The file that replaces a plain one for a client that accepts its coding.
-priv struct Variant {
-    /// Its row in the table, or `NO_FILE`.
-    row: u32
-    /// As in `File`, but with the type of the plain file, and with `Content-Encoding` and `Vary`.
-    lines: std.bytes.Bytes
+priv struct Epoll {
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent>        // capacity 512, what one wait returns at most
+    event: u64 = 0                        // the next one of `events`
+    due: Vec<u64> = []                    // what the next turn starts with, as `user_data`
+    now: Vec<u64> = []                    // what this turn started with
+    at: u64 = 0                           // the next one of `now`
+    held: Vec<std.bytes.Bytes> = []       // replies that were not sent whole, by slot
+    taken: Option<std.os.Fd> = .None      // the connection of the last accept
 }
-// File gains `br: Variant` and `gz: Variant`.
 ```
 
-- `br` is taken before `gzip`, and either only if `Accept-Encoding` has it as a whole token, in any case, without a `q` of
-  zero. `*` counts for neither.
-- The reply is the `lines` of the variant and the length, ETag and body of its row.
-- Every reply for a name that has a variant carries `Vary: Accept-Encoding`, also the plain one, whose own `lines` get it
-  when they are linked, and the 304.
-- `app.js.gz` asked for by that name is sent as the gzip file it is.
+`poll.blood` plays the ring: `poll_wait` stands for `submit_and_wait`, and `poll_next` returns a `std.sys.UringCqe` as
+`pop_cqe` does. `run`, `polled`, `sent`, `resumed`, `accepted`, `pump` and `settle` stay the only copies. The places that
+touch the ring ask `w.ring.is_empty()` first. In the prototype those are 17.
+
+- **A `Vec` with one element,** because 0.0.30 cannot borrow the inside of an `Option` or an enum for writing, so the ring
+  would be moved at each call. The index costs about 15 instructions per `SEND`.
+- **Not two loops over the same functions.** That was the first prototype. With a second caller the compiler no longer
+  inlines `polled`, `sent` and `settle`: 200 to 300 more instructions per `SEND`, and at depth 16 299, 300 and 304 ns
+  against 289, 288 and 281 for `prev` (14 rounds).
+- **Every function of `poll.blood` that the shared code calls is `@cold`.** Without it `push_send` is no longer inlined
+  into `push_reply`.
+
+| On the ring | On `epoll` |
+|---|---|
+| Multishot `POLL` | One registration per connection, **level-triggered**, `.Readable` (`await_bytes`). `armed` says that it is in force |
+| `recv` until `WouldBlock` | After an answer `pump` returns unless `ready`: what is not read yet is an event of the next turn |
+| `SEND` of a reply | `settle` always takes `send_with_file`: `send_from` at once, and no completion |
+| The rest of a `SEND` | `hold` keeps the buffer, `busy` is set, and `await_room` turns the registration into `.Writable` with `.Edge`. That event makes `poll_next` send the rest and report it as `OP_SEND`. `sent` arms `.Readable` again, because `armed` is false |
+| A reply from a helper, a 503, 16 KB of a file | The same `hold`; not tried yet, so it is `due` in the next turn |
+| Data for a `busy` slot | Level-triggered it would come again in each turn, so the first such event calls `await_room`. In the usual case there is none, and no system call |
+| `resume_later` | `OP_RESUME` in `due` |
+| `TIMEOUT` of 500 ms | The limit of the wait, under the same condition. 0 while something is due |
+| `ACCEPT` | The listener is set to non-blocking and registered with `.Edge`. `arm_accept` puts `OP_ACCEPT` in `due`, `poll_next` takes one connection per turn until `WouldBlock`, and reports `EMFILE` and the like as the ring does |
+| Cancelled accept of a stop | `WouldBlock` while draining is reported, and closes the listener. `arm_accept` must do nothing without a listener: otherwise `accepting` stays true, no limit is set, and quiet connections are never closed (`accept stop` found that) |
+| `UringWake` and its poll | `Waker`, with the token `user_data(OP_WAKE, 0, 0)`. `Poll.wait` drains it, so `waking` is always true. `Port.wake` holds one of the two (`Wake`) |
+| Cancel the poll, then close | `start_close` closes at once, and closing takes the descriptor out of `epoll`. `finish_close` gives the held buffer back |
+| `shutdown` of an expired busy slot | `start_close`. A slot at a helper never expires |
+| `sendfile` | As it is. When the socket is full, a piece of 16 KB goes through `hold`, which waits for room. Waiting for it directly would save that copy per full socket and cost a second way through `sent` |
+| `max_conns`, linger, idle sweep, 8 times `idle_secs` for files | Unchanged |
+
+`hold` with nothing left to send closes the connection: a job that no helper took comes back with an empty reply.
+Events of a slot that was closed in the same turn are dropped by the generation, as on the ring (`slot_of`).
+
+**Why level-triggered.** The outline said edge-triggered. That was built first: it has to read again after each reply, and
+took 9152 / 7226 / 5842 / 558 ns where level-triggered took 7226 / 5470 / 4286 / 452 (6 rounds, the four loads above).
+Leaving out that second read gained little: 8677 against 9435 at 16 connections, and nothing at the other loads.
+
+`worker.blood` would have 422 lines: `expired` and `sweep` move to `conn.blood`, which leaves 387.
+
+### The harness
+
+`bench/noring.c`, next to the other C files: `noring [-n] COMMAND [ARGUMENTS...]` installs a seccomp filter that answers
+the three io_uring calls with `EPERM`, or with `ENOSYS` after `-n`, and then becomes `COMMAND`. The process id stays, so
+signals and `/proc` work as before. It needs no privileges, and `pkg/http` runs under it too.
+
+`bench/check.sh` builds it and runs every mode twice at the same time: on the ring from port 24600, on `epoll` from 24700.
+Each log says which (`plain-ring.log`), and `mode` fails if the line that `bench/app` prints is missing or does not
+belong there, so a filter that does not work shows. `Server` in `bench/accept/stop.py` splits `APP` at blanks, so
+`"$out/noring $out/app"` is an `APP`. The prototype took 41 s, against 37 before.
 
 ### Commits
 
 | # | Commit | Files |
 |---|---|---|
-| 1 | Small and large files from memory, 304, `HEAD`, `.Fs` everywhere, the mode `files` of `bench/accept` | `files.blood` (new), `files_tests.blood` (new), `routes.blood`, `res.blood`, `app.blood`, `worker.blood`, `conn.blood`, every `package.blood`, `bench/` |
-| 2 | Large files with `sendfile` | `files.blood`, `answer.blood`, `worker.blood`, `linger.blood`, `conn.blood` |
-| 3 | Files from helpers | `helper.blood`, `app.blood` |
-| 4 | Compressed variants | `files.blood` |
-| 5 | README, CHANGELOG | |
+| 1 | `blud.Io` with the three services of today, used everywhere, and `expired` and `sweep` in `conn.blood`. Nothing else changes | `app.blood`, `conn.blood`, `worker.blood`, `examples/`, `bench/app`, the example in section 7 of ARCHITECTURE.md |
+| 2 | The fallback and its checks. `Io` gets `std.sys.Poll`, and no worker function changes for it | `poll.blood` (new), `worker.blood`, `accept.blood`, `conn.blood`, `linger.blood`, `helper.blood`, `app.blood`, `bench/noring.c` (new), `bench/check.sh`, `bench/accept/stop.py`, `bench/app`, `examples/hello` |
+| 3 | v0.2.0 | README, CHANGELOG, `package.blood`, `bench/RESULTS.md` |
+| 4 | After the push of 3: its hash in the install line of the README | README |
 
-README: a section "Files" with the example and the limits above, the new `caps` and `needs`, and two facts that users
-need and it does not have yet. In a container with Docker's default seccomp profile io_uring is blocked, and `io_uring_setup`,
-`io_uring_enter` and `io_uring_register` have to be allowed. And `pg` works in a helper: see ARCHITECTURE.md, section 7,
-for what the helper function needs.
+**v0.2.0 carries both breaks,** `.Fs` and `Poll`. Nobody has a release with only the first. An application changes two
+lines: `caps: [.Clock, .Fs, .Net, .Process, .Scheduler]` in its `Dep`, and `needs { blud.Io }` on its worker function.
+"Unreleased" in the CHANGELOG becomes "v0.2.0" with these two lines first. The user creates the tag, as for v0.1.0.
+
+README: "Running in a container" becomes "Without io_uring": when it happens (a container, `kernel.io_uring_disabled`, a
+kernel before 6.0), that nothing has to be set, what it costs (the table of the benchmark), how an application reports it
+with `on_epoll`, and the three calls to allow for the ring. The examples get `needs { blud.Io }`. "Toolchain" no longer
+demands io_uring. What `idle_secs` means for a slow reader of a file was measured on the ring only: say so.
 
 ### Acceptance
 
-`bench/accept/www.py DIR` writes the files: 0, 1, 49152 and 49153 bytes, 100 KB, 20 MB, `sub/dir/app.js` with both
-variants, `with space.txt`, `.secret`, a link to a file and one to a directory. `bench/app` gains a fifth argument `DIR`,
-and with it `GET /file/*name`, the same from a helper as `/file-later/*name`, and `GET /copy/{kb}`, which answers that
-many KB from one buffer in memory. `bench/check.sh` runs the mode `files` too.
+1. `bench/check.sh` passes with all twelve runs, in under 50 s here. `/allocs` rises by 0 on `epoll` too.
+2. New in `stop`, so for both: a server with `prlimit --nofile=64` gets 150 connections. About 57 are answered, it uses at
+   most 2 ticks of CPU in an idle second, and when those leave the next 40 are answered.
+3. `noring -n app`: the same as `noring app` for one run of `plain`.
+4. A helper function that calls `h.close()` after 1.5 s while a request waits: the connection is closed within about a
+   second after that, on both. Once by hand, no new mode.
+5. An application in another directory fetches v0.2.0 by its commit and runs under `noring`.
 
-1. Every file by its name: the same bytes, length and type, and the same head for `HEAD`. `/file-later` the same.
-2. 404, and the connection stays: `.secret`, `../package.blood`, `%2e%2e/package.blood`, `sub`, `sub/`, an empty name, a
-   file behind the linked directory. `with%20space.txt` through `param_str`.
-3. 304 for the ETag alone, in a list, with `W/` and for `*`, with `ETag` and `Cache-Control`. 200 for another one.
-4. `/`, 100 KB, `/`, 20 MB, a small file, a 404 and 100 KB with `Connection: close`, written at once: whole, in order,
-   then the end. Also with `/file-later` among them.
-5. 300 clients that leave in the middle of 20 MB, half with a reset: the server answers, and `/proc/PID/fd` has as many
-   entries as before.
-6. 20 MB arrive whole while another connection asks for `/` without pause and never waits over 50 ms. 50 clients that
-   ask for 20 MB and do not read: `/` is answered, and with an idle timeout of 2 s they are closed within 5 s.
-7. SIGTERM during a download of 20 MB that takes a few seconds: it ends whole, and the exit code is 0.
-8. A file truncated while it is sent ends that connection only. A missing `DIR`: exit 1, and the message names it.
-9. `/allocs` rises by 0 over 2000 files of each kind.
-10. Variants: `br`, `gzip`, both, `gzip;q=0`, `x-gzip`, none.
+**Benchmark,** `bench/run.sh`, 14 rounds of 0.7 s, one worker:
 
-`files_tests.blood`: the lookup in tables of 0 to 20 names, the ETag and `Accept-Encoding` matches.
-
-**Benchmark,** 14 rounds, `bench/run.sh`, one worker:
-
-- Give `bench/run.sh` contenders with a path of their own, `NAME@PATH=COMMAND`, because these differ only in the path.
-- `3 64 1` at 16, 40, 56, 100 and 240 KB (`load.c` takes replies up to 256 KB): `/copy/N` twice, `/file/..` and the
-  rival. Move `SMALL_FILE` if 40 or 56 KB contradicts it.
-- The rival serves `/file/*name` with `http.serve_file(std.path.OsPath.from_str(dir), name, req)`, which `pkg/http` offers
-  for this. It reads the file for each request, so say that in RESULTS.md.
-- **The direct path:** `/` at `3 64 1` and `3 64 16`, `prev` against `blud` twice, and `bench/micro`, where more than 1 ns
-  is a finding. The prototype leaves this open: in 8 rounds its medians at `3 64 1` were 2 to 9% higher, within the ranges
-  (4048 and 3849, before 3768 and 3722), and level at `3 64 16` (308 and 284, before 298 and 301). If the gap stays,
-  the suspect is the loop in `pump`: let only `send_with_file` come back to it.
+- **The ring:** `"3 16 1;3 64 1;3 256 1;3 64 16"` on `/` with `prev=/tmp/blud/app_p7`, `blud`, `prev-again` and
+  `blud-again` in this order, so that neither has the better place in a round. `bench/micro` does not see the event loop,
+  so it only has to stay the same (117.8 ns for both in the prototype).
+- **Stop rule.** `run.sh` cannot show 3%, instructions can: `valgrind --tool=callgrind` runs the server with its ring,
+  and `callgrind_control -z` and `-d` enclose a fixed number of requests. At depth 16 `prev` took 985 to 1003 per request,
+  the prototype 1003 to 1009, the two loops 1010 to 1028. Commit 2 does not go in as it is if the median of three runs of
+  `blud` is over 1010, or if both its medians at `3 64 1` or at `3 64 16` are more than 5% above both of `prev`.
+  `/tmp/blud/owner8/cmpfn.sh` shows the difference by function between two builds with `--symbols`.
+- **The fallback:** `epoll=/tmp/blud/noring /tmp/blud/app %P 1` against `blud`, `rival` and the rival under `noring`, at the
+  same loads. Then `/pass` with 4 helpers, `/copy/100` and a file of 100 KB at `3 64 1`. `pkg/http` has to be compared on
+  both: here it took less CPU on `epoll` than on its ring at 64 connections (5526 against 7696, 6 rounds). If `epoll`
+  takes more than the rival under `noring` at `3 64 1`, that goes to the owner; it is no reason to drop the fallback.
+- Check once that under `noring` both servers hold an `anon_inode:[eventpoll]` and no `[io_uring]`.
 
 ---
 
-## After phase 7
-
-**Phase 8: running where io_uring is blocked.** When `std.sys.Uring.open` gives nothing, the worker runs on
-`std.sys.Poll` instead: edge-triggered, `send_from` where the ring would queue a `SEND`, and a `Waker` in place of the
-eventfd. Only `worker.blood` and its neighbours know the ring, so this is a second event loop beside them, or the same
-one over an enum of both, whichever leaves the numbers of the ring alone: that is the stop rule. In the C probe `epoll`
-cost 10 to 36% more CPU per request than our pattern at depth 1. `std.sys.Poll` joins the `needs` like `Fs` did. First
-step: try Blud in a container with the default profile.
+## After phase 8
 
 **Phase 9: a cheaper hand-over to helpers.** About 6 us today (`/pass` against `/`). To screen first: signal the worker's
 eventfd only when nobody has since its last turn, and wake helpers once per turn for all its jobs. Stop if that does not
