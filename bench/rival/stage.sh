@@ -10,12 +10,13 @@ shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 ws=$(mktemp -d)
 trap 'rm -rf "$ws"' EXIT
-mkdir -p "$ws/pkg" "$ws/rival" "$(dirname "$out")"
+mkdir -p "$ws/pkg" "$ws/rival" "$ws/table" "$(dirname "$out")"
 for p in html schedule tls http verify; do cp -r "$checkout/pkg/$p" "$ws/pkg/$p"; done
 cp "$here/main.blood" "$here/package.blood" "$ws/rival/"
+cp "$here/../table/table.blood" "$here/../table/package.blood" "$ws/table/"
 cat > "$ws/workspace.blood" <<'W'
 Workspace {
-    members: ["pkg/html", "pkg/schedule", "pkg/tls", "pkg/tls/io", "pkg/http", "pkg/verify", "rival"]
+    members: ["pkg/html", "pkg/schedule", "pkg/tls", "pkg/tls/io", "pkg/http", "pkg/verify", "rival", "table"]
 }
 W
 cd "$ws"

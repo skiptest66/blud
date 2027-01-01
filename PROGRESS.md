@@ -4,7 +4,7 @@ Toolchain pin: Blood **v0.0.30** (source read at tag `v0.0.30`, commit `c28f090`
 the install. It was installed from the official installer on a cloud machine (Ubuntu 24.04, Clang 18.1.3), where a new
 `blood new` project checks, tests and runs. A new machine needs the steps in README.md.
 
-Phase 1 is written: `blood check` passes, `blood lint` has no findings and the release binaries build.
+Phases 1 and 2 are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
 
 ## State
 
@@ -12,7 +12,7 @@ Phase 1 is written: `blood check` passes, `blood lint` has no findings and the r
 |---|---|
 | 0 Toolchain and target number | done |
 | 1 One worker that serves HTTP | coded and reviewed, findings fixed. Acceptance 1 to 4 pass. Item 5, the benchmark, ran before the fixes |
-| 2 Routes, handlers that do I/O, lasting connections | in progress |
+| 2 Routes, handlers that do I/O, lasting connections | coded. Acceptance 1 to 4 pass. Not reviewed. Item 5, the benchmark, is still to run |
 | 3 JSON and large replies | specified |
 | 4 to 7 | outlined in PLAN.md |
 
@@ -23,22 +23,26 @@ Phase 1 is written: `blood check` passes, `blood lint` has no findings and the r
   All three build with `cc -O2` and run on this machine.
 - `bench/rival`, which answers `GET /` with the same bytes as Blud.
 - Phase 1: `src/`, `examples/hello`, `bench/app`, `bench/accept.py`, `workspace.blood`.
+- Phase 2: the entry point without the `App` trait, `src/routes.blood`, `Res.header` and `Res.send`, the idle
+  timeout and `bench/table`.
 
 ## Next
 
-1. Coder: phase 2, in the step order of PLAN.md. Then review, fixes and the benchmark against the phase 1 binary.
-2. Phase 3.
+1. Review of phase 2 and fixes.
+2. Benchmark of item 5 against the phase 1 binary and the rival. The phase 1 binary is `/tmp/blud/app_prev` and
+   answers only `/` and `/allocs`, so it cannot run in the `/users/42/posts/7` table: leave it out there.
+3. Phase 3.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
-Blood 0.0.30. Items 2 to 6 and 9 were tried in throwaway programs first, and the library now relies on them.
+Blood 0.0.30. Items 2 to 6 and 9 of phase 1 were tried in throwaway programs first, and the library now relies on them.
 
 | # | Result |
 |---|---|
-| 2 | Holds. `worker_main<A>(move a)` inside a `Thread.spawn` entry checks and runs |
+| 2 | Held in phase 1. Since phase 2 no generic function is the thread entry |
 | 3 | Holds. The listener (`std.os.Fd`) and `Options` move into the thread |
-| 4 | Holds. `App.start<A>(id)` |
-| 5 | Holds. `Req` borrows `rx` while `res` is written and `app` is mutated in one call |
+| 4 | Held in phase 1. The trait is gone |
+| 5 | Holds. `Req` borrows `rx` while `res` is written and the worker's locals are mutated in one call |
 | 6 | Holds, with a catch: `Vec<Conn>` takes `push` and `std.mem.replace`, but it is linear and must end in `drain_with`. `if x is .Some(f)` borrows, `match move x` consumes |
 | 9 | Holds. `.` is a workspace member beside nested members |
 | 10 | Holds (`strace`): `io_uring_enter` with `GETEVENTS` and no `EXT_ARG`, no `fcntl` after an empty `recv` |
@@ -46,30 +50,14 @@ Blood 0.0.30. Items 2 to 6 and 9 were tried in throwaway programs first, and the
 | 1, 7, 8 | Not checked (they need the assembly) |
 | 12 | Holds for `GET /` with one worker, weakly at 256 connections. See "Measured numbers" |
 
-## Phase 1 acceptance
+## Phase 2 acceptance
 
-Run by the coder on Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44. This is not the machine of the C probe
-numbers below, so the two cannot be compared. `curl` and item 4 ran before the review fixes, `bench/accept.py` after.
+Run by the coder on Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, on an uncommitted tree.
+Build: `blood build bench_app.main --release -o /tmp/blud/app`.
 
-Build: `blood build bench_app.main --release -o /tmp/blud/app`. Server: `/tmp/blud/app 8936 1`.
-
-Items 1, 2 and 3:
+Item 1, `/tmp/blud/app 18321 1`, then `python3 -I bench/accept.py 18321`:
 
 ```text
-$ curl -sS -i http://127.0.0.1:8936/
-HTTP/1.1 200 OK
-Date: Fri, 01 Jan 2027 07:30:23 GMT
-Content-Type: text/plain
-Content-Length: 2
-
-ok
-$ curl -sS -I http://127.0.0.1:8936/
-HTTP/1.1 200 OK
-Date: Fri, 01 Jan 2027 07:30:23 GMT
-Content-Type: text/plain
-Content-Length: 2
-
-$ python3 -I bench/accept.py 8936
 ok  one request
 ok  two pipelined requests in one write
 ok  one request, a byte at a time
@@ -81,39 +69,66 @@ ok  Transfer-Encoding;: 400 and close
 ok  Transfer-Encoding\xa0: 400 and close
 ok  20 KB header: 431 and close
 ok  still answers /
+ok  all 40 routes give their id and parameters
+ok  10 misses give 404 and keep the connection
+ok  5 wrong methods give 405 with Allow and keep the connection
+ok  a header value with CR LF stays one line, Content-Length cannot be set
 ok  /allocs rose by 0 over 100000 requests
+ok  /allocs rose by 0 over 100000 requests with parameters, 404 and 405
 ```
 
-Item 4, `strace -f -c -p PID`. First 10,000 requests sent one at a time on one connection, then
-`load PORT PID 3 64 1 2` (`bench/load.c`, about 41,000 requests under `strace`):
+Item 2, `blood build hello.main --release -o /tmp/blud/hello`, `/tmp/blud/hello`:
 
 ```text
-one connection:   io_uring_enter 10009   recvfrom 10028 (27 errors)
-64 connections:   io_uring_enter   681   recvfrom 41049 (63 errors)
+$ curl -sS -i http://127.0.0.1:8080/host
+HTTP/1.1 200 OK
+Date: Fri, 01 Jan 2027 08:00:59 GMT
+Content-Type: text/plain
+Content-Length: 3
+
+vm
+$ hostname
+vm
 ```
 
-So 1.0 and 1.0 per request on one connection, and under load 1.0 `recvfrom` and 0.02 `io_uring_enter`.
+A copy of the tree with `routes.get("/a/*x/b", HOST)` added to `hello`:
 
-Item 5: see "Measured numbers".
+```text
+hello: /a/*x/b: Invalid argument
+exit 1
+```
 
-Also tried once by hand with throwaway scripts outside the repository, all without a crash: 200,000 pipelined
-requests read slowly; 2,000 replies of 100 KB pipelined, in order (this reaches the 256 KiB reply limit); resets
-during a send; 3,000 mutated requests; 2,000 connections at once; a 1 MiB body; `ulimit -n 24` (accepting pauses
-without spinning and resumes after closes); every `Req` and `Res` method; `GET /` compared with the rival for
-`GET`, `HEAD` and HTTP/1.0 (same bytes).
+Item 3, `taskset -c 0,1 /tmp/blud/app 18322 2`, then `python3 -I bench/accept.py 18322 workers`:
 
-Review fixes, also with throwaway scripts:
+```text
+ok  /worker shows workers 0 and 1 over 50 connections
+```
 
-- Accepting after `EMFILE`: `ulimit -n 14; app PORT 3`, 60 connections opened and closed, then 40 requests one after
-  another. Before the fix 27 or 28 were served in two of three runs. After it 40 of 40 in three runs each at
-  `ulimit -n` 14, 13 and 12, and a starved worker used 0 CPU ticks in 3 s.
-- The `shutdown` fallback of `start_close`, in a copy that fails the first cancel of every connection: 850
-  connections, no descriptor left open. In a copy where the retried cancel fails too, the connections stay open:
-  this needs a ring that is still full after it was just submitted.
-- `status(101)` is answered 500. A framing name followed by `;`, `.`, `@` or byte `0xA0` is answered 400, a longer
-  name is ignored.
+Item 4, `/tmp/blud/app 18323 1 2`, then `python3 -I bench/accept.py 18323 idle`:
 
-Not run: the "io_uring is unavailable" exit and a failing `Thread.spawn`.
+```text
+ok  idle connection closed after 2.9 s, half-sent request after 2.9 s
+```
+
+Item 5 is not run. Only checked that the driver completes: 2 rounds of 0.7 s of `blud` and `rival`, at the four
+loads, for `/` (reply 103 bytes for both) and `/users/42/posts/7` (102 for both). Two rounds are no result.
+`curl` shows the same bytes but `Date` for both paths.
+
+Also tried once with throwaway programs outside the repository:
+
+- 20 clients that send 1 MiB echo requests and never read, `idle_secs` 2: all 20 were closed within 3 s, each
+  through `shutdown` (`strace`), the server kept answering and then used no CPU.
+- `blood test` in a copy: the refused patterns, and matching with backtracking, long segments, the rest at the
+  root and 500 more routes.
+
+## Phase 1 acceptance
+
+Items 1 to 4 passed (`curl`, `bench/accept.py`, `/allocs` rose by 0 over 100,000 requests, and under load 1.0
+`recvfrom` and 0.02 `io_uring_enter` per request by `strace`). The full output is in git at `4980563:PROGRESS.md`.
+Also tried then, without a crash: pipelining up to the 256 KiB reply limit, resets during a send, 3,000 mutated
+requests, 2,000 connections at once, a 1 MiB body, running out of descriptors (`ulimit -n`, accepting resumes),
+and the `shutdown` fallback of `start_close`. Not run: the "io_uring is unavailable" exit and a failing
+`Thread.spawn`.
 
 ## Measured numbers
 
@@ -182,6 +197,12 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 - A framing header name followed by anything but `:`, a letter, a digit, `-`, `_` or the line end gets 400
   (`note_header` in `head.blood`).
 - `status` and `send` answer 500 for a 1xx code (`res.blood`).
+- A segment with a brace that is not one whole `{name}` is refused, so `{name}.json` of `pkg/http` is not
+  accepted. So is a `*` without a name. A `*name` counts among the 8 parameters (`routes.blood`).
+- `header` does nothing after the finishing call, so a late header cannot reach the next reply (`res.blood`).
+- `bench/app` takes an optional `IDLE_SECS`, and `POST /?echo` puts the body into `X-Echo` so that `accept.py` can
+  send CR LF into a header value. `accept.py` takes `workers` or `idle` for items 3 and 4.
+- `bench/run.sh` also prints the reply size, which PLAN.md asks to compare.
 
 ## Known limits
 
@@ -194,7 +215,10 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 - Each `recv` scans an unfinished request again from its first byte, as far as its head goes (at most 16 KiB).
   Measured by the reviewer: 6.2 us per 1-byte packet with a small head, 30.9 us with a 16 KB head of 4-byte lines.
 - `Expect: 100-continue` is not answered: a client that waits for it sends the body after its own timeout.
-- No idle timeout until phase 2.
+- The idle timeout also closes a connection whose request takes longer than `idle_secs` to arrive, and one whose
+  client takes that long to read one `SEND`.
+- `header` does not filter `Content-Type`, `Date` or `Connection`: setting one writes a second line, and
+  `Connection: close` set this way does not close. Use `send` for the content type and not these two.
 
 ## Open questions
 

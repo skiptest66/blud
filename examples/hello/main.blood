@@ -1,24 +1,42 @@
-/// The smallest useful Blud application: `GET /` answers `hello`, anything else 404.
+/// A small Blud application: `GET /` counts the requests of its worker, `GET /users/{id}` answers
+/// the number and `GET /host` reads a file. Listens on 127.0.0.1:8080.
 namespace hello
 
-@derive(Copy)
-pub struct Hello {}
+const HOME: u32 = 0
+const USER: u32 = 1
+const HOST: u32 = 2
 
-impl blud.App for Hello {
-    fn start(_worker: u64) -> Self { Hello {} }
-    fn handle(mut _app: Self, req: blud.Req, mut res: blud.Res) {
-        if req.method() == blud.Method.Get && std.bytes.eq(req.path(), "/") {
-            res.text("hello")
-        } else {
-            res.status(404)
+priv fn host(mut res: blud.Res) needs { std.sys.Fs } {
+    match (try std.sys.Fs.read("/etc/hostname")) {
+        .Ok(name) => res.text(name)
+        .Err(_) => res.status(500)
+    }
+}
+
+/// Runs on each worker's thread. Its locals are the worker's own state.
+priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+{
+    let hits: u64 = 0
+    w.run() { req, mut res =>
+        hits += 1
+        match req.route() {
+            HOME => res.text("hello, request $hits")
+            USER => match req.param_u64(0) { .Some(id) => res.text("user $id"), .None => res.status(400) }
+            HOST => host(mut res)
+            _ => res.status(404)
         }
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live } {
+        let routes = blud.Routes.new()
+        routes.get("/", HOME)
+        routes.get("/users/{id}", USER)
+        routes.get("/host", HOST)
         try {
-            blud.serve<Hello>(blud.Options {})?
+            blud.serve(blud.Options {}, routes, worker)?
             0
         } catch {
             std.sys.IoError { kind, path } => {

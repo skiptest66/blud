@@ -1,0 +1,279 @@
+/// The route table: a tree of path segments in flat arrays, whose literal children are found in one
+/// hash table. Built before the workers start, then only read.
+namespace blud
+
+/// The most parameters one pattern can have.
+priv const MAX_PARAMS: u64 = 8
+priv const NO_ID: u32 = 4_294_967_295
+/// The `len` of a `{name}` node, which is not in the hash table: no real segment has it.
+priv const PARAM_LEN: u32 = 4_294_967_295
+/// Ids per leaf: one per method, `HEAD` shares the one of `GET`.
+priv const METHODS: u64 = 6
+
+/// One segment of a pattern. Index 0 is the root, so 0 also means "no child".
+@derive(Copy)
+priv struct Node {
+    /// The first 8 bytes of a literal segment, zero-filled.
+    key: u64 = 0
+    parent: u32 = 0
+    len: u32 = 0
+    /// Where the whole segment is in `Routes.text`.
+    off: u32 = 0
+    /// The child for `{name}`.
+    param: u32 = 0
+    /// The leaf of a last `*name`.
+    rest: u32 = 0
+    /// The leaf of a pattern that ends here.
+    leaf: u32 = 0
+}
+
+/// The routes of an application: path patterns and the id the handler gets for each. A pattern has
+/// literal segments, `{name}` for one non-empty segment and, as its last segment, `*name` for the
+/// rest of the path. `serve` fails on the first pattern that is malformed or already taken.
+pub struct Routes {
+    priv nodes: Vec<Node>
+    /// Open addressing over `nodes`, 0 is empty. The length is a power of two.
+    priv slots: Vec<u32>
+    /// `METHODS` ids per leaf. Leaf 0 has none, for a path that matched nothing.
+    priv ids: Vec<u32>
+    priv text: std.bytes.Bytes
+    /// The first pattern that was refused.
+    priv bad: Option<str> = .None
+}
+
+/// What a path matched. `id` is `NO_ID` when `leaf` has no route for the method.
+@derive(Copy)
+priv struct Match {
+    id: u32
+    leaf: u32
+    params: u64
+}
+
+/// An empty table.
+pub fn Routes.new() -> Routes {
+    Routes {
+        nodes: [Node {}],
+        slots: Vec.filled(16, 0),
+        ids: Vec.filled(METHODS, NO_ID),
+        text: std.bytes.Bytes.new(),
+    }
+}
+
+/// Sends `method` requests whose path matches `pattern` to the handler as route `id`, which must
+/// not be `u32.MAX`. The names in `{name}` and `*name` are documentation: parameters are numbered.
+pub fn Routes.on(mut r: Routes, method: Method, pattern: str, id: u32) {
+    if r.bad is .None && !insert(mut r, method, pattern, id) { r.bad = .Some(pattern.clone()) }
+}
+
+/// `on` for `GET`, which also answers `HEAD`.
+pub fn Routes.get(mut r: Routes, pattern: str, id: u32) { r.on(.Get, pattern, id) }
+
+/// `on` for `POST`.
+pub fn Routes.post(mut r: Routes, pattern: str, id: u32) { r.on(.Post, pattern, id) }
+
+/// `on` for `PUT`.
+pub fn Routes.put(mut r: Routes, pattern: str, id: u32) { r.on(.Put, pattern, id) }
+
+/// `on` for `DELETE`.
+pub fn Routes.delete(mut r: Routes, pattern: str, id: u32) { r.on(.Delete, pattern, id) }
+
+/// `on` for `PATCH`.
+pub fn Routes.patch(mut r: Routes, pattern: str, id: u32) { r.on(.Patch, pattern, id) }
+
+@inline
+priv fn method_index(m: Method) -> u64 {
+    match m { .Get => 0, .Head => 0, .Post => 1, .Put => 2, .Delete => 3, .Patch => 4, .Options => 5 }
+}
+
+/// Only the product wraps.
+@inline
+@overflow(wrap)
+priv fn slot_hash(key: u64, parent: u32, len: u32) -> u64 {
+    let h = (key ^ (parent.to_u64() << 32) ^ len.to_u64()) * 0x9e37_79b9_7f4a_7c15u64
+    h ^ (h >> 32)
+}
+
+/// The first 8 bytes of the `len` bytes at `at`, zero-filled. 8 bytes must be readable there.
+@inline
+priv fn segment_key(buf: [u8], at: u64, len: u64) -> u64 {
+    let w = std.bytes.load_u64_le(buf, at)
+    if len >= 8 { w } else { w & ((1u64 << (len * 8)) - 1) }
+}
+
+/// The literal child of `parent` for the segment `buf[at..at + len]`, or 0.
+@inline
+priv fn child(r: Routes, parent: u32, buf: [u8], at: u64, len: u64) -> u32 {
+    let key = segment_key(buf, at, len)
+    let mask = r.slots.len() - 1
+    let i = slot_hash(key, parent, len.to_u32()) & mask
+    loop {
+        let n = r.slots[i]
+        if n == 0 { return 0 }
+        let node = r.nodes[n.to_u64()]
+        if node.key == key && node.parent == parent && node.len.to_u64() == len {
+            let off = node.off.to_u64()
+            if len <= 8 || std.bytes.eq(r.text.view_of()[off..off + len], buf[at..at + len]) { return n }
+        }
+        i = (i + 1) & mask
+    }
+}
+
+priv fn add_slot(mut r: Routes, n: u32) {
+    let node = r.nodes[n.to_u64()]
+    if node.len == PARAM_LEN { return }
+    let mask = r.slots.len() - 1
+    let i = slot_hash(node.key, node.parent, node.len) & mask
+    while r.slots[i] != 0 { i = (i + 1) & mask }
+    r.slots[i] = n
+}
+
+/// Keeps the hash table at least 4 times as long as `nodes`.
+priv fn add_node(mut r: Routes, node: Node) -> u32 {
+    let n = r.nodes.len().to_u32()
+    r.nodes.push(node)
+    if r.nodes.len() * 4 > r.slots.len() {
+        r.slots = Vec.filled(r.slots.len() * 2, 0)
+        for i in 1..r.nodes.len() { add_slot(mut r, i.to_u32()) }
+    } else {
+        add_slot(mut r, n)
+    }
+    n
+}
+
+priv fn add_leaf(mut r: Routes) -> u32 {
+    let leaf = (r.ids.len() / METHODS).to_u32()
+    for _ in 0..METHODS { r.ids.push(NO_ID) }
+    leaf
+}
+
+priv fn set_id(mut r: Routes, leaf: u32, method: Method, id: u32) -> bool {
+    let i = leaf.to_u64() * METHODS + method_index(method)
+    if r.ids[i] != NO_ID { return false }
+    r.ids[i] = id
+    true
+}
+
+/// Whether `text[at..stop]` is one whole `{name}`.
+priv fn is_param(text: [u8], at: u64, stop: u64) -> bool {
+    stop - at >= 3 && text[at] == '{' && std.bytes.find_byte(text, at + 1, stop, '{') == stop
+        && std.bytes.find_byte(text, at, stop, '}') == stop - 1
+}
+
+/// Adds one pattern. False if it is malformed or already there.
+priv fn insert(mut r: Routes, method: Method, pattern: str, id: u32) -> bool {
+    if !pattern.starts_with("/") || id == NO_ID { return false }
+    let base = r.text.len()
+    r.text.push_str(pattern)
+    // `segment_key` reads 8 bytes from the start of any segment.
+    r.text.push_u64_le(0)
+    let end = base + pattern.len()
+    let node: u32 = 0
+    let params: u64 = 0
+    let at = base + 1
+    loop {
+        let stop = std.bytes.find_byte(r.text.view_of(), at, end, '/')
+        let len = stop - at
+        if len > 0 && r.text.byte(at) == '*' {
+            if stop != end || len < 2 || params == MAX_PARAMS { return false }
+            let leaf = r.nodes[node.to_u64()].rest
+            if leaf == 0 {
+                leaf = add_leaf(mut r)
+                r.nodes[node.to_u64()].rest = leaf
+            }
+            return set_id(mut r, leaf, method, id)
+        }
+        let braced = std.bytes.find_byte(r.text.view_of(), at, stop, '{') != stop
+            || std.bytes.find_byte(r.text.view_of(), at, stop, '}') != stop
+        if braced {
+            params += 1
+            if !is_param(r.text.view_of(), at, stop) || params > MAX_PARAMS { return false }
+            let next = r.nodes[node.to_u64()].param
+            if next == 0 {
+                next = add_node(mut r, Node { parent: node, len: PARAM_LEN })
+                r.nodes[node.to_u64()].param = next
+            }
+            node = next
+        } else {
+            let next = child(r, node, r.text.view_of(), at, len)
+            node = if next != 0 {
+                next
+            } else {
+                let key = segment_key(r.text.view_of(), at, len)
+                add_node(mut r, Node { key, parent: node, len: len.to_u32(), off: at.to_u32() })
+            }
+        }
+        if stop == end { break }
+        at = stop + 1
+    }
+    let leaf = r.nodes[node.to_u64()].leaf
+    if leaf == 0 {
+        leaf = add_leaf(mut r)
+        r.nodes[node.to_u64()].leaf = leaf
+    }
+    set_id(mut r, leaf, method, id)
+}
+
+/// The end of the segment at `at`: the next `/` or `end`.
+@inline
+priv fn segment_end(buf: [u8], at: u64, end: u64) -> u64 {
+    let p = at
+    while p < end {
+        let hit = (std.simd.u8x32.load(buf, p) == 47u8).bitmask()
+        if hit != 0 { return std.num.min(p + hit.trailing_zeros().to_u64(), end) }
+        p += 32
+    }
+    end
+}
+
+/// The leaf of the path that continues at `at` below `node`, and its parameter count. Leaf 0 is none.
+/// A literal beats a parameter, which beats the rest. Each node is entered at most once.
+priv fn walk(r: Routes, buf: [u8], node: u32, at: u64, end: u64, mut params: [std.bytes.Span; 8], n: u64) -> (u32, u64) {
+    let stop = segment_end(buf, at, end)
+    let here = r.nodes[node.to_u64()]
+    let lit = child(r, node, buf, at, stop - at)
+    if lit != 0 {
+        let found = if stop == end {
+            (r.nodes[lit.to_u64()].leaf, n)
+        } else {
+            walk(r, buf, lit, stop + 1, end, mut params, n)
+        }
+        if found.0 != 0 { return found }
+    }
+    if here.param != 0 && stop > at {
+        params[n] = std.bytes.Span { off: at.to_u32(), len: (stop - at).to_u32() }
+        let found = if stop == end {
+            (r.nodes[here.param.to_u64()].leaf, n + 1)
+        } else {
+            walk(r, buf, here.param, stop + 1, end, mut params, n + 1)
+        }
+        if found.0 != 0 { return found }
+    }
+    if here.rest != 0 {
+        params[n] = std.bytes.Span { off: at.to_u32(), len: (end - at).to_u32() }
+        return (here.rest, n + 1)
+    }
+    (0, 0)
+}
+
+/// Appends the methods that `leaf` has a route for, as the value of `Allow`.
+priv fn push_allowed(r: Routes, leaf: u32, mut out: std.bytes.Bytes) {
+    let first = leaf.to_u64() * METHODS
+    let start = out.len()
+    for i in 0..METHODS {
+        if r.ids[first + i] == NO_ID { continue }
+        if out.len() > start { out.push_str(", ") }
+        out.push_str(allow_name(i))
+    }
+}
+
+/// The methods that `method_index` maps to `i`.
+priv fn allow_name(i: u64) -> str {
+    match i { 0 => "GET, HEAD", 1 => "POST", 2 => "PUT", 3 => "DELETE", 4 => "PATCH", _ => "OPTIONS" }
+}
+
+/// Matches the path `buf[at..end]`, which starts with `/` and is followed by 32 readable bytes.
+@inline
+priv fn find_route(r: Routes, method: Method, buf: [u8], at: u64, end: u64, mut params: [std.bytes.Span; 8]) -> Match {
+    let (leaf, n) = walk(r, buf, 0, at + 1, end, mut params, 0)
+    Match { id: r.ids[leaf.to_u64() * METHODS + method_index(method)], leaf, params: n }
+}

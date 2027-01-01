@@ -1,0 +1,5 @@
+/// The route table both bench servers use.
+Package {
+    name: "table"
+    version: "0.1.0"
+}

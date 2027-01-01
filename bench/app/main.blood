@@ -1,24 +1,58 @@
-/// `GET /` answers `ok` with the same bytes as `bench/rival`. `GET /allocs` answers the worker's
-/// heap allocation count.
+/// The server the benchmark measures, with the routes of `bench/table`. `GET /` answers `ok` and
+/// `/users/{id}/posts/{post}` the post, with the same bytes as `bench/rival`. `/allocs` answers the
+/// worker's heap allocation count, `/worker` its id, and every other route its id and parameters.
+/// `POST /?echo` puts the request body into the header `X-Echo`, for `bench/accept.py`.
 ///
-/// Run: `app PORT WORKERS`, listening on 127.0.0.1.
+/// Run: `app PORT WORKERS [IDLE_SECS]`, listening on 127.0.0.1.
 namespace bench_app
 
-pub struct Bench {
-    priv count: std.bytes.Bytes
+const ROOT: u32 = 0
+const POST: u32 = 1
+const ALLOCS: u32 = 2
+const WORKER: u32 = 3
+
+/// The route id and the parameters, with spaces between.
+priv fn describe(mut out: std.bytes.Bytes, req: blud.Req) {
+    out.push_u64(req.route().to_u64())
+    for i in 0..8 {
+        let p = req.param(i)
+        if p.is_empty() { break }
+        out.push_byte(' ')
+        out.push_bytes(p)
+    }
 }
 
-impl blud.App for Bench {
-    fn start(_worker: u64) -> Self { Bench { count: std.bytes.Bytes.with_capacity(20) } }
-    fn handle(mut app: Self, req: blud.Req, mut res: blud.Res) {
-        if std.bytes.eq(req.path(), "/") {
-            res.text("ok")
-        } else if std.bytes.eq(req.path(), "/allocs") {
-            app.count.clear()
-            app.count.push_u64(std.perf.heap_allocs())
-            res.text(app.count.view_of())
-        } else {
-            res.status(404)
+priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let id = w.id()
+    let out = std.bytes.Bytes.with_capacity(256)
+    w.run() { req, mut res =>
+        match req.route() {
+            ROOT => {
+                if req.method() == blud.Method.Post && std.bytes.eq(req.query(), "echo") {
+                    res.header("X-Echo", req.body())
+                    // Ignored: framing is the writer's job.
+                    res.header("Content-Length", "999")
+                }
+                res.text("ok")
+            }
+            POST => res.text(req.param(1))
+            ALLOCS => {
+                out.clear()
+                out.push_u64(std.perf.heap_allocs())
+                res.text(out.view_of())
+            }
+            WORKER => {
+                out.clear()
+                out.push_u64(id)
+                res.text(out.view_of())
+            }
+            _ => {
+                out.clear()
+                describe(mut out, req)
+                res.text(out.view_of())
+            }
         }
     }
 }
@@ -26,14 +60,20 @@ impl blud.App for Bench {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let args: Vec<str> = std.os.args()
-        let port: u16 = if args.len() == 2 { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
-        let workers: u64 = if args.len() == 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
-        if port == 0 || workers == 0 {
-            std.sys.Stdio.eprintln("usage: app PORT WORKERS")
+        let given = args.len() == 2 || args.len() == 3
+        let port: u16 = if given { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
+        let workers: u64 = if given { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+        let idle: i64 = if args.len() == 3 { std.num.parse_i64(args[2]) ?? 0 } else { 60 }
+        if port == 0 || workers == 0 || idle <= 0 {
+            std.sys.Stdio.eprintln("usage: app PORT WORKERS [IDLE_SECS]")
             return 2
         }
+        let routes = blud.Routes.new()
+        let patterns = table.patterns()
+        for i in 0..patterns.len() { routes.get(patterns[i], i.to_u32()) }
+        routes.post("/", ROOT)
         try {
-            blud.serve<Bench>(blud.Options { port, workers })?
+            blud.serve(blud.Options { port, workers, idle_secs: idle }, routes, worker)?
             0
         } catch {
             std.sys.IoError { kind, path } => {

@@ -1,11 +1,13 @@
 namespace blud
 
 /// One request, borrowed from the receive buffer. It is valid only while `handle` runs.
-@derive(Copy)
 pub struct Req {
     priv buf: [u8]
     priv head: Head
     priv body_at: u64
+    priv route: u32
+    /// Where the path parameters are in `buf`.
+    priv params: [std.bytes.Span]
 }
 
 /// The request method.
@@ -35,4 +37,25 @@ pub fn Req.header(r: Req, name: str) -> Option<[u8]> from { r } {
 /// The request body, whole.
 pub fn Req.body(r: Req) -> [u8] from { r } {
     r.buf[r.body_at..r.body_at + r.head.body_len]
+}
+
+/// The id of the route that matched.
+pub fn Req.route(r: Req) -> u32 { r.route }
+
+/// Path parameter `i` of the matched pattern, from 0, not percent-decoded. Empty past the last.
+pub fn Req.param(r: Req, i: u64) -> [u8] from { r } {
+    if i >= r.params.len() { return "" }
+    let s = r.params[i]
+    r.buf[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()]
+}
+
+/// Path parameter `i` as a decimal number, if the whole of it is one.
+pub fn Req.param_u64(r: Req, i: u64) -> Option<u64> {
+    let text = r.param(i)
+    let at: u64 = 0
+    let n = std.bytes.parse_u64(text, 10, mut at) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if at == text.len() { .Some(n) } else { .None }
 }

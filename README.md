@@ -3,8 +3,58 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: phase 1. One worker serves HTTP/1.1. There is no router and no idle timeout, and no speed comparison
-with `pkg/http` has been measured.** See [PROGRESS.md](PROGRESS.md).
+**State: phase 2. Routes with path parameters, handlers that can do I/O, reply headers and an idle timeout run.
+There is no JSON encoding yet, and the speed of phase 2 has not been measured against `pkg/http`.** See
+[PROGRESS.md](PROGRESS.md).
+
+## Example
+
+`examples/hello/main.blood`, without its `main` function's error handling:
+
+```blood
+namespace hello
+
+const HOME: u32 = 0
+const USER: u32 = 1
+const HOST: u32 = 2
+
+priv fn host(mut res: blud.Res) needs { std.sys.Fs } {
+    match (try std.sys.Fs.read("/etc/hostname")) {
+        .Ok(name) => res.text(name)
+        .Err(_) => res.status(500)
+    }
+}
+
+/// Runs on each worker's thread. Its locals are the worker's own state.
+priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+{
+    let hits: u64 = 0
+    w.run() { req, mut res =>
+        hits += 1
+        match req.route() {
+            HOME => res.text("hello, request $hits")
+            USER => match req.param_u64(0) { .Some(id) => res.text("user $id"), .None => res.status(400) }
+            HOST => host(mut res)
+            _ => res.status(404)
+        }
+    }
+}
+
+// in main, inside `provide { std.sys.Host, std.sys.Threads.Live }`:
+let routes = blud.Routes.new()
+routes.get("/", HOME)
+routes.get("/users/{id}", USER)
+routes.get("/host", HOST)
+blud.serve(blud.Options {}, routes, worker)?
+```
+
+A pattern has literal segments, `{name}` for one non-empty segment and, as its last segment, `*name` for the rest
+of the path. Parameters are read by number, from 0. Blud answers 404 and 405 itself. A handler adds headers with
+`res.header(name, value)` before it replies, and `res.send(code, content_type, body)` replies with any status and type.
+A handler that blocks stops its whole worker.
+
+## Files
 
 | File | Holds |
 |---|---|
@@ -13,8 +63,8 @@ with `pkg/http` has been measured.** See [PROGRESS.md](PROGRESS.md).
 | [PLAN.md](PLAN.md) | The phases, the public API, and the benchmark plan |
 | [PROGRESS.md](PROGRESS.md) | What is done, what is next, measured numbers |
 | `src/` | The library |
-| `examples/hello/` | The smallest application |
-| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `accept.py` checks, `load.c` client, `run.sh` driver, `probe.c` C reference server |
+| `examples/hello/` | A small application |
+| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes, `accept.py` checks, `load.c` client, `run.sh` driver, `probe.c` C reference server |
 
 ## Build and run
 
@@ -24,20 +74,25 @@ From the repository root, with the toolchain below on `PATH`:
 mkdir -p /tmp/blud
 blood check
 
-# hello: GET / on 127.0.0.1:8080 answers "hello"
+# hello: on 127.0.0.1:8080, routes /, /users/{id} and /host
 blood build hello.main --release -o /tmp/blud/hello
 /tmp/blud/hello
 
-# the benchmark app: app PORT WORKERS
+# the benchmark app: app PORT WORKERS [IDLE_SECS]
 blood build bench_app.main --release -o /tmp/blud/app
 /tmp/blud/app 8080 1
 
-# against a running bench app with one worker, from another shell
-python3 -I bench/accept.py 8080
+# from another shell, against a running bench app
+python3 -I bench/accept.py 8080           # app PORT 1
+python3 -I bench/accept.py 8080 workers   # app PORT 2
+python3 -I bench/accept.py 8080 idle      # app PORT 1 2
 
 # the server it is compared with: rival PORT
 bench/rival/stage.sh /tmp/blood /tmp/blud/rival
 /tmp/blud/rival 8081
+
+# 2 rounds of CPU per request for both; LOAD_PATH picks the path
+LOAD_PATH=/users/42/posts/7 bench/run.sh 2 0.7 "3 64 1" "blud=/tmp/blud/app %P 1" "rival=/tmp/blud/rival %P"
 ```
 
 ## Toolchain

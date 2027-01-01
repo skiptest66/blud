@@ -8,21 +8,21 @@ pub enum Method { Get, Head, Post, Put, Delete, Patch, Options }
 
 /// One parsed request head, as offsets into the receive buffer.
 @derive(Copy)
-pub struct Head {
-    pub method: Method
-    pub minor: u8
-    pub keep_alive: bool
-    pub target: std.bytes.Span
+priv struct Head {
+    method: Method
+    minor: u8
+    keep_alive: bool
+    target: std.bytes.Span
     /// Target bytes before `?`.
-    pub path_len: u32
+    path_len: u32
     /// First header line up to the blank line.
-    pub headers: std.bytes.Span
-    pub body_len: u64
+    headers: std.bytes.Span
+    body_len: u64
 }
 
 /// What `scan_head` found: a whole head ending at `end`, not enough bytes yet, or a refusal.
 @derive(Copy)
-pub enum Scan {
+priv enum Scan {
     Done { head: Head, end: u64 },
     More,
     Bad { status: u16 },
@@ -38,7 +38,7 @@ priv struct Framing {
 }
 
 /// Parses the head at `buf[at..to]`. The caller guarantees 32 zero bytes at `buf[to..to + 32]`.
-pub fn scan_head(buf: [u8], at: u64, to: u64, max_body: u64) -> Scan requires at <= to && to + 32 <= buf.len() {
+priv fn scan_head(buf: [u8], at: u64, to: u64, max_body: u64) -> Scan requires at <= to && to + 32 <= buf.len() {
     if to - at < 18 { return .More }
     let (method, skip) = match parse_method(buf, at) {
         .Some(found) => found
@@ -193,7 +193,7 @@ priv fn has_close(buf: [u8], from: u64, to: u64) -> bool {
 }
 
 /// The trimmed value of the first header called `name` in `head`, which `scan_head` returned for `buf`.
-pub fn find_header(buf: [u8], head: Head, name: str) -> Option<[u8]> from { buf } {
+priv fn find_header(buf: [u8], head: Head, name: str) -> Option<[u8]> from { buf } {
     let line = head.headers.off.to_u64()
     let end = line + head.headers.len.to_u64()
     while line < end {

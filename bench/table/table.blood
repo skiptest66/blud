@@ -1,0 +1,49 @@
+/// The 40 patterns both bench servers register as `GET` routes, in the syntax of `pkg/http` and
+/// `blud`. The index is the route id. `bench/accept.py` reads the literals below, one per line.
+namespace table
+
+/// The patterns. Ids 0 to 3 are the routes with their own replies.
+pub fn patterns() -> Vec<str> {
+    [
+        "/",
+        "/users/{id}/posts/{post}",
+        "/allocs",
+        "/worker",
+        "/health",
+        "/version",
+        "/status",
+        "/users",
+        "/users/me",
+        "/users/me/posts",
+        "/users/me/settings",
+        "/users/search",
+        "/users/{id}",
+        "/users/{id}/followers",
+        "/users/{id}/posts",
+        "/posts",
+        "/posts/latest",
+        "/posts/popular",
+        "/posts/{id}",
+        "/posts/{id}/comments",
+        "/posts/{id}/comments/{comment}",
+        "/comments",
+        "/tags",
+        "/search",
+        "/login",
+        "/logout",
+        "/signup",
+        "/settings/profile",
+        "/settings/password",
+        "/admin/users",
+        "/admin/stats",
+        "/api/v1/orders",
+        "/api/v1/orders/{id}",
+        "/api/v1/products",
+        "/api/v1/products/featured",
+        "/api/v1/products/{id}",
+        "/notifications",
+        "/reports/download-csv",
+        "/reports/download-pdf",
+        "/static/*path"
+    ]
+}

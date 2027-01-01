@@ -1,13 +1,5 @@
 namespace blud
 
-/// An application. Each worker builds its own, so its fields need no lock.
-pub trait App {
-    /// Builds this worker's own state, on the worker's thread.
-    fn start(worker: u64) -> Self from {}
-    /// Answers one request by calling one finishing method of `res`.
-    fn handle(mut app: Self, req: Req, mut res: Res)
-}
-
 /// How `serve` listens and what it accepts.
 @derive(Copy)
 pub struct Options {
@@ -18,12 +10,32 @@ pub struct Options {
     /// Per worker.
     pub max_conns: u64 = 16_384
     pub max_body: u64 = 1_048_576
+    /// A connection is closed when no reply of it was sent for longer than this.
+    pub idle_secs: i64 = 60
 }
 
-priv struct WorkerArgs {
-    id: u64
-    listener: std.os.Fd
-    options: Options
+/// What one worker thread serves with. The application's worker function gets it.
+pub linear struct Worker {
+    priv id: u64
+    priv listener: std.os.Fd
+    priv options: Options
+    priv routes: Routes
+}
+
+/// This worker's number, from 0.
+pub fn Worker.id(w: Worker) -> u64 { w.id }
+
+/// Serves on the calling thread. Returns only when the ring fails.
+pub fn Worker.run(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    worker_main(move w, handle)
+}
+
+/// For a worker function that cannot start.
+pub fn Worker.close(move w: Worker) needs { std.sys.Net } {
+    let Worker { listener, .. } = move w
+    std.sys.Net.close_quiet(move listener)
 }
 
 priv fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
@@ -46,14 +58,15 @@ priv fn bind_all(options: Options, workers: u64) -> Vec<std.os.Fd> needs { std.s
     listeners
 }
 
-/// Serves `A` on `options.workers` threads, each with its own ring, and returns only when every
-/// worker has failed.
-pub fn serve<A: App + std.Storable>(options: Options)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError }
+/// Runs `worker` on `options.workers` threads, each with its own listener and ring, and returns
+/// only when every worker has ended.
+pub fn serve(options: Options, routes: Routes, worker: (move Worker) -> Result<(), std.sys.IoError>)
+    needs { std.sys.Net, std.sys.Threads } fails { std.sys.IoError }
 {
+    if routes.bad is .Some(pattern) { fail std.sys.IoError { kind: .Invalid, path: pattern.clone() } }
     let workers = std.num.max(options.workers, 1)
     let listeners = bind_all(options, workers)?
-    let threads: Vec<std.sys.Thread<Option<std.sys.IoError>>> = []
+    let threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>> = []
     let failure: Option<std.sys.IoError> = .None
     for id in 0..workers {
         if failure is .Some(_) { break }
@@ -61,21 +74,23 @@ pub fn serve<A: App + std.Storable>(options: Options)
             .Ok(fd) => fd
             .Err(_) => break
         }
-        let args = WorkerArgs { id, listener: move listener, options }
-        match std.sys.Thread.spawn(move args, { move a => worker_main<A>(move a) }) {
+        let args = Worker { id, listener: move listener, options, routes: routes.clone() }
+        // `worker` itself is the entry: a thread entry captures nothing, callbacks included.
+        match std.sys.Thread.spawn(move args, worker) {
             .Ok(t) => threads.push(move t)
             .Err(e) => {
                 let std.sys.Thread.SpawnError { arg, error } = move e
-                let WorkerArgs { listener, .. } = move arg
-                std.sys.Net.close_quiet(move listener)
+                arg.close()
                 failure = .Some(error)
             }
         }
     }
     close_listeners(move listeners)
     threads.drain_with { move t =>
-        let result = std.sys.Thread.join(move t)
-        if failure is .None { failure = result }
+        match move std.sys.Thread.join(move t) {
+            .Err(e) => if failure is .None { failure = .Some(e) }
+            .Ok(_) => ()
+        }
     }
     if failure is .Some(e) { fail e }
 }

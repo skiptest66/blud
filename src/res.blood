@@ -2,9 +2,9 @@
 /// goes to the socket.
 namespace blud
 
-/// The `Content-Type` of a reply.
+/// The content types with a prebuilt 200 head.
 @derive(Copy, Eq)
-pub enum Kind { Text, Html, Json, Bytes }
+priv enum Kind { Text, Html, Json, Bytes }
 
 /// Where the 29 date bytes start in a template: after `HTTP/1.1 200 OK\r\nDate: `.
 priv const DATE_AT: u64 = 23
@@ -16,6 +16,8 @@ pub struct Res {
     /// One 200 head per `Kind`, up to `Content-Length: `.
     priv heads: Vec<std.bytes.Bytes>
     priv date: std.bytes.Bytes
+    /// The finished header lines the handler added to the current reply. Empty between replies.
+    priv extra: std.bytes.Bytes
     priv second: i64 = -1
     priv done: bool = false
     priv head_only: bool = false
@@ -48,7 +50,7 @@ priv fn res_new() -> Res {
     heads.push(head_template(.Bytes))
     let date = std.bytes.Bytes.with_capacity(32)
     date.push_str("Thu, 01 Jan 1970 00:00:00 GMT")
-    Res { out: std.bytes.Bytes.with_capacity(4096), heads, date }
+    Res { out: std.bytes.Bytes.with_capacity(4096), heads, date, extra: std.bytes.Bytes.with_capacity(256) }
 }
 
 priv fn head_index(kind: Kind) -> u64 {
@@ -144,7 +146,15 @@ priv fn reason(code: u16) -> str {
     }
 }
 
-/// Builds a head that has no template: any status but 200, or a reply with no body type.
+/// Appends `value` with every control byte but tab as a space, so that it stays one line.
+priv fn push_clean(mut out: std.bytes.Bytes, value: [u8]) {
+    for i in 0..value.len() {
+        let c = value[i]
+        out.push_byte(if (c < 32 && c != '\t') || c == 127 { ' ' } else { c })
+    }
+}
+
+/// Builds a head that has no template: any status but 200, or another content type.
 @cold
 priv fn write_other(mut r: Res, code: u16, kind: str, body: [u8]) {
     let status: u16 = if code >= 200 && code <= 599 { code } else { 500 }
@@ -158,7 +168,7 @@ priv fn write_other(mut r: Res, code: u16, kind: str, body: [u8]) {
     r.out.push_str("\r\n")
     if !bare && !kind.is_empty() {
         r.out.push_str("Content-Type: ")
-        r.out.push_str(kind)
+        push_clean(mut r.out, kind)
         r.out.push_str("\r\n")
     }
     if r.close { r.out.push_str("Connection: close\r\n") }
@@ -167,19 +177,29 @@ priv fn write_other(mut r: Res, code: u16, kind: str, body: [u8]) {
         r.out.push_u64(body.len())
         r.out.push_str("\r\n")
     }
+    r.out.push_bytes(r.extra.view_of())
+    r.extra.clear()
     r.out.push_str("\r\n")
     if !bare && !r.head_only { r.out.push_bytes(body) }
 }
 
-/// Replies with `code`, the `Content-Type` of `kind` and `body`. Only the first reply of a request
-/// is written.
-pub fn Res.send(mut r: Res, code: u16, kind: Kind, body: [u8]) {
-    if r.done { return }
-    r.done = true
-    if code != 200 {
-        write_other(mut r, code, content_type(kind), body)
+/// Answers a request without a route: 404 for an unknown path, 405 for a known path.
+@cold
+priv fn res_unmatched(mut r: Res, routes: Routes, leaf: u32) {
+    if leaf == 0 {
+        r.status(404)
         return
     }
+    r.extra.push_str("Allow: ")
+    push_allowed(routes, leaf, mut r.extra)
+    r.extra.push_str("\r\n")
+    r.status(405)
+}
+
+/// The 200 reply from the prebuilt head of `kind`.
+priv fn Res.templated(mut r: Res, kind: Kind, body: [u8]) {
+    if r.done { return }
+    r.done = true
     let head: [u8] = r.heads[head_index(kind)].view_of()
     if r.close {
         // `Connection` goes before `Content-Length`, as in `pkg/http`.
@@ -189,28 +209,67 @@ pub fn Res.send(mut r: Res, code: u16, kind: Kind, body: [u8]) {
         r.out.push_bytes(head)
     }
     r.out.push_u64(body.len())
-    r.out.push_str("\r\n\r\n")
+    if r.extra.is_empty() {
+        r.out.push_str("\r\n\r\n")
+    } else {
+        r.out.push_str("\r\n")
+        r.out.push_bytes(r.extra.view_of())
+        r.extra.clear()
+        r.out.push_str("\r\n")
+    }
     if !r.head_only { r.out.push_bytes(body) }
+}
+
+/// Adds the header line `name: value` to the reply; call it before the finishing call. Control bytes
+/// in `value` become spaces. Ignored: a `name` that is empty or has a byte other than a letter, a
+/// digit, `-` or `_`, and `Content-Length` and `Transfer-Encoding`, because framing is the writer's.
+pub fn Res.header(mut r: Res, name: str, value: [u8]) {
+    if r.done || name.is_empty() { return }
+    for i in 0..name.len() {
+        if !is_name_byte(name.byte(i)) { return }
+    }
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "content-length") { return }
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "transfer-encoding") { return }
+    r.extra.push_str(name)
+    r.extra.push_str(": ")
+    push_clean(mut r.extra, value)
+    r.extra.push_str("\r\n")
+}
+
+/// Replies with any status and content type. Only the first reply of a request is written.
+pub fn Res.send(mut r: Res, code: u16, content_type: str, body: [u8]) {
+    if code == 200 {
+        match content_type {
+            "text/plain" => return r.templated(.Text, body)
+            "text/html; charset=utf-8" => return r.templated(.Html, body)
+            "application/json" => return r.templated(.Json, body)
+            "application/octet-stream" => return r.templated(.Bytes, body)
+            _ => ()
+        }
+    }
+    if r.done { return }
+    r.done = true
+    write_other(mut r, code, content_type, body)
 }
 
 /// Replies 200 `text/plain`.
 pub fn Res.text(mut r: Res, body: [u8]) {
-    r.send(200, .Text, body)
+    r.templated(.Text, body)
 }
 
 /// Replies 200 `text/html`.
 pub fn Res.html(mut r: Res, body: [u8]) {
-    r.send(200, .Html, body)
+    r.templated(.Html, body)
 }
 
 /// Replies 200 `application/json` with a body that is already encoded.
 pub fn Res.json(mut r: Res, body: [u8]) {
-    r.send(200, .Json, body)
+    r.templated(.Json, body)
 }
 
 /// Replies 200 `application/octet-stream`.
 pub fn Res.bytes(mut r: Res, body: [u8]) {
-    r.send(200, .Bytes, body)
+    r.templated(.Bytes, body)
 }
 
 /// Replies `code` with an empty body.

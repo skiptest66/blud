@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Phase 1 acceptance, items 2 and 3, against a running bench app.
+"""Acceptance checks of phases 1 and 2 against a running bench app.
 
-    python3 bench/accept.py PORT
+    python3 bench/accept.py PORT           against `app PORT 1`
+    python3 bench/accept.py PORT workers   against `app PORT 2`: both workers serve
+    python3 bench/accept.py PORT idle      against `app PORT 1 2`: quiet connections are closed
 """
+import pathlib
 import re
+import select
 import socket
 import sys
+import time
 
 PORT = int(sys.argv[1])
 GET = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -56,6 +61,47 @@ def allocs(s, f):
     return int(reply(f)[1].rsplit(b"\r\n", 1)[1])
 
 
+def ask(s, f, method, target, body=b""):
+    """One request on an open connection: (status, head, body)."""
+    length = b"Content-Length: %d\r\n" % len(body) if body else b""
+    s.sendall(b"%s %s HTTP/1.1\r\nHost: x\r\n%s\r\n%s" % (method.encode(), target.encode(), length, body))
+    status, whole = reply(f)
+    head, _, text = whole.partition(b"\r\n\r\n")
+    return status, head, text
+
+
+def check_workers():
+    seen = set()
+    for _ in range(50):
+        with dial() as s, s.makefile("rb") as f:
+            seen.add(ask(s, f, "GET", "/worker")[2])
+    assert seen == {b"0", b"1"}, seen
+    print("ok  /worker shows workers 0 and 1 over 50 connections")
+
+
+def check_idle():
+    """With `idle_secs` 2: a silent connection and a half-sent request go, a busy one stays."""
+    with dial() as idle, dial() as half, dial() as busy, busy.makefile("rb") as f:
+        half.sendall(GET[:20])
+        start = time.monotonic()
+        closed = {}
+        while len(closed) < 2 and time.monotonic() - start < 4:
+            assert ask(busy, f, "GET", "/")[2] == b"ok"
+            for s in select.select([x for x in (idle, half) if x not in closed], [], [], 0.1)[0]:
+                assert s.recv(100) == b"", "bytes on a quiet connection"
+                closed[s] = time.monotonic() - start
+        assert len(closed) == 2, f"{2 - len(closed)} quiet connections still open after 4 s"
+        assert ask(busy, f, "GET", "/")[2] == b"ok"
+    print(f"ok  idle connection closed after {closed[idle]:.1f} s, half-sent request after {closed[half]:.1f} s")
+
+
+if sys.argv[2:] == ["workers"]:
+    check_workers()
+    sys.exit()
+if sys.argv[2:] == ["idle"]:
+    check_idle()
+    sys.exit()
+
 expect_ok([GET], 1)
 print("ok  one request")
 expect_ok([GET + GET], 2)
@@ -79,22 +125,78 @@ for name, request, status in [
 expect_ok([GET], 1)
 print("ok  still answers /")
 
+TABLE = pathlib.Path(__file__).parent / "table" / "table.blood"
+PATTERNS = re.findall(r'^\s*"(/[^"]*)",?$', TABLE.read_text(), re.M)
+assert len(PATTERNS) == 40, len(PATTERNS)
+MISSES = ["/nope", "/users/", "/users/42/nope", "/users/42/posts/7/x", "/health/", "/healthz",
+          "/api/v1", "/api/v1/orders/", "/static", "/reports/download-zip"]
+WRONG = [("DELETE", "/", b"GET, HEAD, POST"), ("POST", "/health", b"GET, HEAD"),
+         ("PUT", "/users/me", b"GET, HEAD"), ("PATCH", "/users/42", b"GET, HEAD"),
+         ("DELETE", "/static/a/b", b"GET, HEAD")]
+
+with dial() as s, s.makefile("rb") as f:
+    for number, pattern in enumerate(PATTERNS):
+        params = []
+
+        def fill(found):
+            params.append("a/b.c" if found[0].startswith("*") else f"p{number}x{len(params)}")
+            return params[-1]
+
+        path = re.sub(r"\{\w+\}|\*\w+", fill, pattern)
+        status, _, body = ask(s, f, "GET", path + "?q=1")
+        assert status == 200, (path, status)
+        if number == 0:
+            assert body == b"ok", body
+        elif number == 1:
+            assert body == params[1].encode(), (path, body)
+        elif number in (2, 3):
+            assert body.isdigit(), (path, body)
+        else:
+            assert body == " ".join([str(number), *params]).encode(), (path, body)
+    assert ask(s, f, "GET", "/static/")[2] == b"39"
+    print("ok  all 40 routes give their id and parameters")
+    for path in MISSES:
+        status, _, body = ask(s, f, "GET", path)
+        assert status == 404 and not body, (path, status, body)
+        assert ask(s, f, "GET", "/")[2] == b"ok"
+    print("ok  10 misses give 404 and keep the connection")
+    for method, path, allow in WRONG:
+        status, head, _ = ask(s, f, method, path)
+        assert status == 405 and b"\r\nAllow: " + allow + b"\r\n" in head + b"\r\n", (method, path, head)
+        assert ask(s, f, "GET", "/")[2] == b"ok"
+    print("ok  5 wrong methods give 405 with Allow and keep the connection")
+    status, head, body = ask(s, f, "POST", "/?echo", b"a\r\nInjected: 1\r\n\x00\x7f\tz")
+    lines = head.split(b"\r\n")
+    assert status == 200 and body == b"ok", (status, body)
+    assert b"X-Echo: a  Injected: 1    \tz" in lines, lines
+    assert len(lines) == 5 and b"Content-Length: 2" in lines, lines
+    assert b"X-Echo" not in ask(s, f, "GET", "/")[1]
+    print("ok  a header value with CR LF stays one line, Content-Length cannot be set")
+
 conns = [dial() for _ in range(8)]
 files = [s.makefile("rb") for s in conns]
 
 
-def rounds(n):
-    for _ in range(n):
+def rounds(n, requests):
+    for i in range(n):
+        method, target, want = requests[i % len(requests)]
         for s in conns:
-            s.sendall(GET)
+            s.sendall(b"%s %s HTTP/1.1\r\n\r\n" % (method, target))
         for f in files:
-            assert reply(f)[0] == 200
+            assert reply(f)[0] == want
 
 
-rounds(1000)
-allocs(conns[0], files[0])
-before = allocs(conns[0], files[0])
-rounds(12500)
-grew = allocs(conns[0], files[0]) - before
-assert grew <= 64, f"/allocs rose by {grew}"
-print(f"ok  /allocs rose by {grew} over 100000 requests")
+def grown(name, requests):
+    rounds(1000, requests)
+    allocs(conns[0], files[0])
+    before = allocs(conns[0], files[0])
+    rounds(12500, requests)
+    grew = allocs(conns[0], files[0]) - before
+    assert grew <= 64, f"/allocs rose by {grew}"
+    print(f"ok  /allocs rose by {grew} over 100000 {name}")
+
+
+grown("requests", [(b"GET", b"/", 200)])
+grown("requests with parameters, 404 and 405", [
+    (b"GET", b"/users/42/posts/7", 200), (b"GET", b"/posts/5/comments/6", 200),
+    (b"GET", b"/nope", 404), (b"DELETE", b"/", 405)])
