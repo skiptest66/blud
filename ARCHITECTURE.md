@@ -1,8 +1,8 @@
 # Blud architecture
 
-Written against Blood v0.0.30 and checked with it. Phases 1 to 5 are in the code and measured (bench/RESULTS.md).
-What belongs to phase 5b is marked so: it ran in a prototype only. What is still open is marked **UNVERIFIED** and
-listed at the end.
+Written against Blood v0.0.30 and checked with it. Phases 1 to 6 are in the code and measured (bench/RESULTS.md).
+What belongs to phase 7, files, is marked so: it ran in a prototype only. What is still open is marked **UNVERIFIED**
+and listed at the end.
 Paths without a prefix are in the Blood repository.
 
 ## 1. What we are up against
@@ -65,9 +65,12 @@ with pipelining, and `mshot` had the lowest at 256. At 256 the ranges overlap wi
 
 What this means:
 
-- **For small fixed replies the work is done.** What remains is the kernel's TCP path, and no pattern we have is clearly
-  cheaper. Phase 3 took the gains in replies that take work to make: about 30% below `pkg/http` for JSON at depth 16 and
-  14 to 21% for 100 KB bodies. Phase 5 took the one in handlers that wait (section 7).
+- **For small fixed replies the work is done.** What remains is the kernel's TCP path. Phase 6 tried ten changes to our
+  pattern in C (registered descriptors, `SEND` without a completion, `recv` through the ring, multishot accept and
+  others; the promising ones in 14 rounds, bench/RESULTS.md). None was 10% cheaper at two loads.
+- **The gains were in other replies.** Phase 3 took those in replies that take work to make: about 30% below `pkg/http`
+  for JSON at depth 16 and 14 to 21% for 100 KB bodies. Phase 5 took the one in handlers that wait (section 7). What is
+  left is in large bodies that exist already (files, section 8) and in the hand-over to helpers.
 - Multishot receive, the usual "fast io_uring" advice and the first draft of this design, lost at three of four
   loads. At 256 connections every pattern lies inside the others' ranges.
 
@@ -113,7 +116,7 @@ Limits that follow from `Thread.spawn`: `entry` captures nothing, not even a cal
 services with stateless layers. So `serve` forwards the application's own worker function as the entry, and that
 function builds the worker's state (section 7). The helper threads start the same way.
 
-**Stopping** (phase 5b). On SIGTERM or SIGINT the workers finish what has started and `serve` returns. The thread that
+**Stopping.** On SIGTERM or SIGINT the workers finish what has started and `serve` returns. The thread that
 called `serve` has nothing else to do, so it waits for the signal and passes it on through the atomic and the eventfd
 that each worker shares with the helpers. A worker that is not told anything pays one compare per turn.
 
@@ -135,7 +138,7 @@ pub fn std.sys.Uring.push_accept(mut u, listen_fd: NativeSocketFd, user_data: u6
 pub fn std.sys.Uring.push_poll_mshot(mut u, fd: NativeSocketFd, user_data: u64) -> bool needs { std.sys.Net }
 pub fn std.sys.Uring.push_send(mut u, fd: NativeSocketFd, move tx: std.bytes.Bytes, from: u64, user_data: u64) -> std.sys.UringSendPush needs { std.sys.Net }
 pub fn std.sys.Uring.push_cancel_raw(mut u, target_user_data: u64, user_data: u64) -> bool
-pub fn std.sys.Uring.push_cancel_accept(mut u, target_user_data: u64, user_data: u64) -> bool  // phase 5b
+pub fn std.sys.Uring.push_cancel_accept(mut u, target_user_data: u64, user_data: u64) -> bool
 pub fn std.sys.Uring.push_poll_wake(mut u, w: std.sys.UringWake, user_data: u64) -> bool
 pub fn std.sys.Uring.submit_and_wait(mut u, min_complete: u32) -> i32
 pub fn std.sys.Uring.pop_cqe(mut u) -> std.sys.UringCqe
@@ -159,8 +162,8 @@ instead of waiting for the poll. One `io_uring_enter` submits a whole turn's rep
 | Alternative | Why it loses |
 |---|---|
 | Multishot receive with provided buffers | Measured slower at 3 of 4 loads. `std` offers only `copy_buf_into`, a second copy. 128 buffers per ring fail with `ENOBUFS` under bursts. Backpressure needs cancel and re-arm. |
-| `std.sys.Poll` (`epoll`) with `send` | One more syscall per reply, slower in the table at every load. Planned as a fallback where io_uring is blocked. |
-| Our own ring binding | It could drop the completion of each `SEND`, poll only idle sockets and use fixed files. It needs `std.Unsafe`, which Blood refuses in fetched packages, so applications could not depend on Blud normally. Phase 6, only if the C probe shows over 10%. |
+| `std.sys.Poll` (`epoll`) with `send` | One more syscall per reply, slower in the table at every load. Phase 8 takes it as a fallback where io_uring is blocked. |
+| Our own ring binding | It could drop the completion of each `SEND`, poll only idle sockets and use fixed files. It needs `std.Unsafe`, which Blood refuses in fetched packages, so applications could not depend on Blud normally. Phase 6 measured in C what it would bring: at most 5 to 9% at 16 connections and nothing elsewhere. |
 | `SQPOLL` | Burns a core per ring. |
 
 The pattern lives in `worker.blood` alone. Parser, router and writer see only bytes, so it can be replaced.
@@ -189,14 +192,15 @@ One pass, offsets only (`std.bytes.Span`), no allocation. The idea: in a valid h
 the line ends (and rare tabs). So a single compare, `(std.simd.u8x32.load(buf, p) < 32u8).bitmask()`, finds the
 line end and refuses bare LF, NUL and every other control byte at the same time.
 
-Only headers whose first four bytes are `conn`, `cont` or `tran` are looked at. Everything else is skipped and can be
+Only headers whose first four bytes are `conn`, `cont` or `tran` are looked at, and their names are compared with 8-byte
+loads. Everything else is skipped and can be
 found later with `Req.header(name)`, which costs only the handlers that ask.
 
 Strict where it matters: two lengths, a length with `Transfer-Encoding`, a space before the colon, a folded line, a
 bare LF or a wrong version are refused and the connection closes. Loose where framing is not affected: `Host` is not
 required, other header names and values are not validated.
 
-**Chunked bodies** (phase 5b) are decoded in place. The data moves left over its framing, and the line
+**Chunked bodies** are decoded in place. The data moves left over its framing, and the line
 `Transfer-Encoding: chunked` in the buffer becomes a `Content-Length`. So a decoded request is an ordinary one, and the
 loop over the requests, the handler and the helpers need no second path. Decoding starts where a request without its
 whole body is put aside anyway, and its state in the connection makes each byte move at most once. Only `chunked` alone
@@ -208,6 +212,7 @@ refused as strictly as a bare LF in a chunk line.
 | Reuse the `pkg/http` parser | It classifies every byte with table lookups and depends on a package that brings TLS with it. |
 | Index all headers into an array | Work for every header on every request, mostly unread. |
 | 64-byte vectors | `docs/guide/perf.md` advises two `u8x32` on the default `x86-64-v3` target. |
+| One window of 32 or 64 bytes for several short header lines | Measured in phase 6: slower with 32 bytes, and with 64 a gain in the micro benchmark that the server did not show. |
 | A table-driven state machine | One branch per byte. |
 | Tell the loop over the requests where a decoded body ends | One more value and branch there cost every request 3 to 5 of its 24 ns in that loop, also when the branch is never taken. |
 | Decode chunks into a second buffer | A copy of every body, and a buffer per connection. |
@@ -223,14 +228,15 @@ once in `main`, copied to each worker and then only read. Parameters are spans i
 `match req.route() { HOME => .., USER => .. }` lets the compiler build a jump table and inline the handlers.
 
 In the prototype `GET /` in a table of 39 routes took 282 ns at depth 16, against 272 ns without a router (10 rounds,
-ranges overlap).
+ranges overlap). For `/users/42/posts/7` the walk is about a quarter of the instructions of `answer_all` (phase 6), so
+about 30 ns of the 425 that a request costs at depth 16.
 
 | Alternative | Why it loses |
 |---|---|
-| A hash table for static paths in front of the tree | Saves a few lookups on long static paths, but every parameter route first pays for a miss, and it is a second structure. Phase 6 measures it. |
+| A hash table for static paths in front of the tree | Saves a few lookups on long static paths, but every parameter route first pays for a miss, and it is a second structure. Not tried: the whole walk is about 30 ns. |
 | A table of stored `fn(Req, mut Res)` | An indirect call per request, and no inlining. Stored functions cannot capture or declare `needs`. |
 | `std.Map` | A general hash that cannot use our padding for whole-word loads. |
-| Generating the match at compile time | The best end state. It needs a deriver, so it waits for phase 7. |
+| Generating the table and the match with `@derive` | A deriver sees its target, the trait and the types they name. The handlers of a module do not appear in its schema (tried), and a function can carry no attribute of its own. An enum whose variants carry the patterns would work, for comfort only. |
 
 ## 7. Handler API
 
@@ -266,9 +272,14 @@ the `needs` of the function around it, so this handler can. What was checked wit
 
 - **It costs nothing measurable.** `GET /` at depth 16: trait 272 and 267 ns (the same binary twice), closure 269 ns (10
   rounds). The handler becomes one well-predicted indirect call. `@inline(always)` down the chain removes the call and
-  gave 271 ns, so it is not used.
+  gave 271 ns, and phase 6 found 1.5 ns in the micro benchmark, so it is not used.
 - **A real database works.** A prototype opened a SQLite file with `bsqlite` once per worker and answered
   `/items/{id}` from a query in the handler. `bsqlite.Database` is linear, and the compiler makes sure it is closed.
+- **PostgreSQL works in a helper,** with the `pg` package against a real server (version 16, loopback, no password, no TLS,
+  8 helpers with a connection each): 12,000 queries on 40 connections came back right, and the server stopped cleanly.
+  The helper function lists the services it uses, `std.sys.Dns`, `Poll`, `Random`, `TlsRoots`, `crypto.Crypto` and
+  `tls.Tls`, in its `needs`, and `main` provides the layers. It cannot provide them itself. The workspace has to grant
+  `tls.io` its `caps`. One run of a second took 17 us of CPU per request, `/` beside it 3.6.
 - **Layers with state work too**, with a `provide` around `run` inside the worker function (tried with a service of our
   own). `sql.Db` is a service of this kind. Providing one in `main` is refused, because a thread cannot reach it.
 
@@ -339,17 +350,42 @@ For the handler API itself:
 
 | Alternative | Why it loses |
 |---|---|
+| One reserved region per reply instead of several appends | Not tried: writing the reply is 7% of the instructions of `answer_all`. |
 | Vectored send of head and body | `std.sys.Net.send_vectored2` is a syscall per reply outside the ring, and the ring binding has no vectored send. For small bodies the copy is cheaper than a second segment. A body generated in place needs neither. |
 | Format the head per request | That is the cost we remove. |
 | Omit `Date` | RFC 9110 asks for it, and it costs a copy of 37 bytes. The rival sends it too. |
+
+**Files** (phase 7, prototype only). The directory is read once, before the server binds, into a table sorted by name. A
+request is only looked up there, so no path of a client reaches the file system, and nothing is opened or checked per
+request. Small files are copied from memory like any body, because up to about 48 KB the copy is as cheap as anything
+else. Larger ones go from the page cache into the socket with `sendfile`, right behind a `send` of the head. Both stay
+outside the ring: `std.sys.Uring` has no operation for it, and waiting a turn for the head costs more than the
+system calls. Only when the socket is full the ring takes a piece of 16 KB, because its `SEND` can wait for room. That
+also ends the connection's turn.
+
+Median CPU ns per request at 64 connections (screening, 6 rounds of 0.5 s, 2.30 GHz Xeon, each in Blud's own event loop):
+
+| Way | 32 KB | 100 KB | 240 KB |
+|---|---|---|---|
+| Copy from memory, twice | 10674 / 9259 | 22384 / 23204 | 53250 / 52664 |
+| `send` of the head, then `sendfile` | 10886 | 15370 | 24508 |
+| Head through the ring, `sendfile` at its completion | 14270 | 17928 | 25030 |
+
+| Alternative | Why it loses |
+|---|---|
+| Open and check the file for each request, as `http.serve_file` of `pkg/http` does | Several system calls per request, and every check of a path can be got wrong. |
+| The first 16 KB with the head through the ring | 22303 ns at 32 KB and 22850 at 100 KB, in another run of the same kind. |
+| Send head and memory by reference with `send_vectored2` | The kernel still copies. In C 7% below the copy at 100 KB and 13% at 250 KB, where `sendfile` was 37% and 48% below. |
+| Keep a `dup` of each descriptor per worker | `sendfile` takes an offset, so one descriptor serves all. |
+| Share one table between the workers | `std.sync.Shared` is linear, and `Res` would become so. The small files of a directory are few megabytes. |
 
 ## 9. Keep-alive, limits, pipelining
 
 HTTP/1.1 stays open unless the request says `Connection: close`. HTTP/1.0 always closes. All complete requests in the
 buffer are answered before the send. Once 256 KiB of replies are queued, parsing stops and resumes after the send.
 
-A client that sends `Expect: 100-continue` gets its interim reply when its head is there and its body is not (phase 5b).
-That is the same rare branch in which chunked bodies start.
+A client that sends `Expect: 100-continue` gets its interim reply when its head is there and its body is not. That is
+the same rare branch in which chunked bodies start.
 
 Limits: head 16 KiB (431), body `max_body` 1 MiB (413), `max_conns` per worker, idle timeout `idle_secs`. Idle
 connections are swept on the first turn of a new second, after its completions: a worker with no traffic sleeps and
@@ -370,14 +406,15 @@ for a helper is never idle.
   `io_uring_enter` ends the worker, and `serve` returns the error once the others end.
 - **A helper that cannot start** leaves the rest running: what needs it gets a 503. Its error comes out of
   `serve_with` only once the workers end, so the application's function should print it.
-- **No io_uring** (blocked by a container, or an old kernel): `serve` fails at start with a clear message.
+- **No io_uring** (an old kernel, or a container: Docker's default seccomp profile blocks its three system calls,
+  according to Docker's documentation): `serve` fails at start with a clear message. Phase 8 is the fallback.
 
 ## 11. Allocations in the steady state: none
 
 Receive buffer, reply pool, templates, router and slots are allocated at start or when a connection count is reached
 for the first time. `std.sys.Uring` moves our buffers and reuses its slot vectors. Checked with
 `std.perf.heap_allocs()`, which counts per thread. A parked request borrows two buffers of the pool, and both come back
-with its reply. A decoded parameter (phase 5b) is a `str` of its own, which allocates above 23 bytes.
+with its reply. A decoded parameter is a `str` of its own, which allocates above 23 bytes.
 
 ## 12. Assumptions checked with Blood 0.0.30
 
@@ -400,10 +437,17 @@ with its reply. A decoded parameter (phase 5b) is a `str` of its own, which allo
 | 15 | `SO_REUSEPORT` balances well enough | Holds, see section 2 |
 | 16 | An application in another repository can depend on Blud and on `bsqlite` | Holds: by Git revision or tag, and with `source: .Blood`. Tried with a local Git repository |
 | 17 | Helper threads cost the direct path nothing | Holds within the noise, see section 7 |
-| 18 | A signal reaches the workers, and a cancelled accept still takes the connections that wait | Holds in the prototype of phase 5b: the process ends within 20 ms under load, and no request is lost |
+| 18 | A signal reaches the workers, and a cancelled accept still takes the connections that wait | Holds: the process ends within 20 ms under load, and no request is lost |
+| 19 | `pg` works inside a helper | Holds, without a password and without TLS. `main` has to provide the layers, see section 7 |
+| 20 | A socket pattern or a ring of our own could bring another 10% | Does not hold, see section 1 |
+| 21 | A deriver can build the route table from the handlers of a module | Does not hold, see section 6 |
+| 22 | A library can provide `std.sys.Fs` to itself | Does not hold: the compiler refuses it, so a service that Blud uses is in the `needs` of its callers |
+| 23 | `sendfile` of `std` works on our non-blocking sockets and survives clients that leave | Holds in the prototype of phase 7 |
 
 Still **UNVERIFIED**:
 
 | Assumption | How to check | If it is wrong |
 |---|---|---|
-| `pg` works inside a worker or helper function. It needs `crypto` and `tls` layers, which that function would provide | When someone needs it, with a PostgreSQL server at hand | One connection thread behind a channel |
+| `pg` with a password (SCRAM) and with TLS, which need `crypto.awslc` and `tls.awslc` | When someone needs it | One connection thread behind a channel |
+| Blud runs in a container that allows the three io_uring calls, and fails cleanly in one that does not | First step of phase 8 | The fallback comes before everything else |
+| Phase 7 costs requests without a file nothing | Its benchmark. In 8 rounds of the prototype `/` took 2 to 9% more without pipelining, within the ranges, and the same with it | The reading loop of `pump` moves into the branch that sends files |

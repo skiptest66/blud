@@ -1,7 +1,7 @@
 # Blud plan
 
 Read ARCHITECTURE.md first: it holds the reasons. This file says what to build, in which order, and how to
-tell that it is done. Phase 5b is specified for coding. Later phases are fixed in goal and order only.
+tell that it is done. Phase 7 is specified for coding. Later phases are fixed in goal and order only.
 
 Notation: "turn" is one pass of the event loop, "slot" is one connection's index. A "screening" number has fewer than
 14 rounds: it gives a direction, and nobody quotes it as a result.
@@ -14,26 +14,34 @@ Notation: "turn" is one pass of the event loop, "slot" is one connection's index
 | 3 | JSON and large replies | done |
 | 4 | Several workers against several rival shards | done |
 | 5 | Handlers that wait without stalling their neighbours | done |
-| 5b | What applications still lack | next, specified, prototype ran |
-| 5c | First tagged release, with tests | outline |
-| 6 | The last percent: socket path, then parser and writer | outline |
-| 7 | Comfort that costs nothing | outline |
+| 5b | What applications still lacked | done |
+| 5c | First tagged release, with tests | done, except that the user has to create the tag |
+| 6 | The last percent: socket path, then parser and writer | done, both parts ended by their stop rules |
+| 7 | Files without a copy | next, specified, prototype ran |
+| 8 | Running where io_uring is blocked | outline |
+| 9 | A cheaper hand-over to helpers | outline |
 
 ### Why this order
 
-**The release goes before phase 6.** For `/` Blud sits within about 6% of a C server that does not parse at all, and no
-socket pattern in `bench/probe.c` beats ours by 10%, so phase 6 can win a few percent, part of it only with a ring
-of our own that applications could not fetch. Without a tag `blood pkg add` refuses Blud, and without tests the next
-speed-up could break the parser, the chunk decoder or the stop unseen. So 5b, then 5c, and phase 6 with the tests as its
-net.
+For short replies nothing worth a phase is left: on `/` Blud is close to a C server that does not parse, and phase 6
+ended by its stop rules. What is left is in the other kinds of reply.
+
+- **Files** are the largest gain that a prototype showed. At 100 KB it took 32% less CPU per request than copying the
+  same bytes from memory, at 240 KB 54% less (screening, see phase 7). An application has no good way to send a file
+  today: reading it in the handler blocks the worker and copies it twice.
+- **io_uring is blocked** by Docker's default seccomp profile (its documentation says so, not tried here), and there
+  `serve` fails at start. That is worth more to some applications than any speed, but it makes nothing faster, and
+  whoever controls the container can allow three system calls. So it comes second.
+- **The hand-over** is about 6 us of CPU in every request that waits. With PostgreSQL in the helpers a request took about
+  17 us in all (one run of 1 s).
 
 ---
 
-## Phases 1 to 5: done
+## Phases 1 to 6: done
 
 Acceptance output is in PROGRESS.md, numbers in bench/RESULTS.md, the reasons in ARCHITECTURE.md, the original text in
-git (phase 1 at `7486cef:PLAN.md`, phases 2 and 3 at `26e7ac7:PLAN.md`, phases 4 and 5 at `2f29aba:PLAN.md`). What
-still explains the code:
+git (phase 1 at `7486cef:PLAN.md`, phases 2 and 3 at `26e7ac7:PLAN.md`, phases 4 and 5 at `2f29aba:PLAN.md`, phases 5b to
+6 at `c74b442:PLAN.md`). What still explains the code:
 
 - **Handler.** `handle` goes down the whole call chain as a parameter, because a closure may not be stored in a field.
   `serve` gives the application's function itself to `std.sys.Thread.spawn`: a thread entry captures nothing, callbacks
@@ -79,308 +87,281 @@ still explains the code:
   `open_db` tries for up to a second. Being a workspace member it adds a `package.lock` at the root, and the first
   `blood check` on a machine fetches `bsqlite`.
 
+From phase 5b:
+
+- **Decoded values.** `param_str`, `query_param` and `cookie` give `.None` for bad input, and the handler decides what to
+  answer. `std.url.query_param` is not used: it fails at a bad escape in any earlier field.
+- **Unfinished bodies.** Any check for them inside `answer_all` cost every request 3 to 5 ns, so there only the third
+  value it returns says that the head is whole and the body is not. `pump` then calls `await_body` once, which sends the
+  `100 Continue` and sets `Conn.body`. A client that has sent a byte of the body gets no 100.
+- **Chunked bodies.** `scan_head` returns `CHUNKED` (2^62) as the length, so `answer_all` takes the request for an
+  unfinished one. `take_body` moves the data left over its framing, each byte at most once, and `set_length` turns the
+  line `Transfer-Encoding: chunked` into a `Content-Length` (RFC 9112, section 7.1.3). From there on it is an ordinary
+  request, also for the helpers.
+- **What is refused:** 501 for any coding but a single `chunked`. 400 for two such headers, for one beside a
+  `Content-Length` or in HTTP/1.0, and for a bare LF or CR in the framing. 413 over `max_body`. 431 for over 16 KiB of
+  trailers, or of extensions.
+- **Stopping.** The thread in `serve` waits for the signals and tells the workers through `Port.stop` and their eventfd:
+  `DRAIN` at the first signal, `HALT` at the second or after `stop_secs`. While draining, each accept is cancelled right
+  behind its submission, so connections that already wait are still taken, and only then the listener closes. Quiet
+  connections get a second, because a client's next request may be on its way. The workers are joined before the
+  helpers, because a `HALT` leaves jobs that nobody should work off.
+- **Fairness.** `pump` leaves a connection after 16 reads, and a timer without delay brings it back, because its poll
+  reports only new events. After a refusal or a last reply during a stop the server shuts its sending side and drops what
+  arrives for one to two seconds, so that closing does not cut the reply (`linger.blood`).
+- **The backlog** is 4096: with 1024 a burst lost SYNs, and those clients waited a second.
+
+From phases 5c and 6:
+
+- **Tests.** `src/*_tests.blood` cover everything but the event loop, which only `bench/accept` covers. `bench/check.sh`
+  is what CI runs.
+- **Small costs** show only in `bench/micro`, which runs `answer_all` without sockets and repeats to 0.1 ns. `bench/run.sh`
+  cannot show less than about 4% at depth 16. `bench/headers.txt` is what a browser sends.
+- **Framing names** are compared with 8-byte loads (`is_content_length` and its neighbours in `head.blood`), the one gain
+  of phase 6: 132 to 118 ns per request with browser headers. What was tried and dropped is in bench/RESULTS.md.
+- **No ring of our own:** no socket pattern in `bench/probe.c` was 10% below ours at two loads.
+
 ---
 
-## Phase 5b: what applications still lack
+## Phase 7: files without a copy
 
-**Goal.** The five gaps that keep people from using Blud, without a cost for a request that does not use them.
+**Goal.** `res.file(req, name)` sends a file of a directory with less CPU than anything an application can write itself,
+and a request that sends no file pays nothing for it.
 
-All five ran together in a prototype: apply `/tmp/blud/owner5b/p5b.patch` to `52c595f`, while that machine lives. Take
-the code from it, commit by commit. Where it differs from this text, the text wins. It answered 1257 randomly chunked
-and split requests like a reference encoder, refused the 33 malformed ones below, and a stop under load lost none of
-the requests of 40 clients. `accept.py` passed on it without a mode, with `helpers` and with `idle`.
+A prototype ran: `/tmp/blud/owner7/files.patch` applies to `c74b442` with `patch -p1`, while that machine lives (the
+sources are in `/tmp/blud/owner7/files-proto`). It has the large and the small files, without helpers, compressed
+variants or tests. Take the code from it; where it differs from this text, the text wins. It answered pipelined files and
+small replies in order, survived 300 clients that left in the middle of 100 MB, and 50 that never read. While one client
+fetched 100 MB, another got `/` in 1.2 ms at worst.
 
-One commit each, in this order:
+Screening, CPU ns per request, 64 connections, 6 rounds of 0.5 s, Intel Xeon 2.30 GHz, 4 CPUs, Linux 6.18.44, server on
+CPU 0. "Copy" is `res.text` of the same bytes in memory, measured twice:
 
-| # | Commit | Files in `src/` |
+| Size | Copy | File |
 |---|---|---|
-| 0 | Split `bench/accept.py` (see "Acceptance"). Move `arm_accept` and `accepted` to their own file, because `worker.blood` would pass 400 lines. `backlog: 4096` instead of 1024 | `accept.blood` (new), `worker.blood`, `app.blood` |
-| 1 | Decoded parameters, and cookies | `req.blood` |
-| 2 | `Expect: 100-continue` | `incoming.blood` (new), `answer.blood` (one constant), `conn.blood`, `worker.blood` |
-| 3 | Chunked request bodies | `incoming.blood`, `head.blood`, `worker.blood` |
-| 4 | Graceful stop | `app.blood`, `helper.blood`, `accept.blood`, `worker.blood`, `answer.blood`, `res.blood`, and every `package.blood` |
+| 16 KB | 7284 / 7407 | 6732 |
+| 32 KB | 10674 / 9259 | 10886 |
+| 64 KB | 15588 / 15998 | 13094 |
+| 100 KB | 22384 / 23204 | 15370 |
+| 240 KB | 53250 / 52664 | 24508 |
 
-**The backlog.** On a fresh server a burst of over 1024 connections fills the queue before the worker has accepted
-them. The kernel drops a SYN, and that client waits a second. 4000 connections in a row took 1.1 and 2.1 s with
-1024, and 0.06 s with 4096, which is also the kernel's own limit (`somaxconn`).
+**Stop rule.** If at 100 KB the file is not 20% below the copy in 14 rounds, commit 2 is dropped and every file is kept in
+memory.
 
-**The direct path.** A request that uses none of this may not get slower. `bench/run.sh` cannot show less than about
-4% at depth 16, so measure `answer_all` alone too, after each commit that touches it, `head.blood` or `res.blood`: a
-throwaway `pub fn` in `src/` that runs it 20,000 times over 16 pipelined `GET /` and keeps the best of 40 rounds (the
-prototype's is `/tmp/blud/owner5b/mk.sh`). Main takes 23.8 to 24.0 ns per request, the whole prototype 24.3 to 25.1.
-More than 1 ns above main is a finding. At the end of the phase `bench/run.sh`, 14 rounds, `prev` against `blud`
-twice, one worker, path `/`. The prototype, before its last two small changes, was inside the noise (16 rounds of 0.5
-s, Intel Xeon 2.30 GHz, 4 CPUs, Linux 6.18.44, uncommitted, CPU ns per request, each binary twice): 284 and 288
-against 274 and 288 at `3 64 16`, 3601 and 3638 against 3620 and 3678 at `3 64 1`, 5370 and 5182 against 5966 and 5742
-at `3 256 1`.
-
-### 1. Decoded parameters and cookies
+### API
 
 ```blood
-/// Path parameter `i` of the matched pattern, from 0, percent-decoded. None past the last one, and
-/// for a bad escape or bytes that are not UTF-8. A decoded `*name` may hold `/` and `..`.
-pub fn Req.param_str(r: Req, i: u64) -> Option<str>
-/// The value of the first query field called `name`, percent-decoded and with `+` as a space. Empty
-/// for a field without `=`. None if there is no such field, and for a bad escape or bytes that are
-/// not UTF-8.
-pub fn Req.query_param(r: Req, name: str) -> Option<str>
-/// The value of the first cookie called `name`, as it was sent.
-pub fn Req.cookie(r: Req, name: str) -> Option<[u8]> from { r }
+/// Lets `Res.file` send the files below `dir`, as they are when the server starts: a file added later
+/// is not found. Names that begin with a dot and links to directories are left out. `serve` fails if
+/// the directory cannot be read.
+pub fn Routes.files(mut r: Routes, dir: str)
+/// Replies with the file called `name`, a path below the directory of `Routes.files` without a leading
+/// slash. 404 if there is none, 304 if `req` says that the client has it. Headers such as
+/// `Cache-Control` are added before, with `header`.
+pub fn Res.file(mut r: Res, req: Req, name: [u8])
 ```
 
-- **Not `std.url.query_param`.** It wants a `str` and fails at a bad escape in any earlier field, so `?off=50%&page=2`
-  would lose `page`. Walk the bytes of `Req.query` instead: `&` ends a field, the first `=` its key
-  (`std.bytes.find_byte`). Compare the raw key first, and decode it only if it has `%` or `+`.
-- **Decoding:** `std.bytes.to_str(raw)`, which checks UTF-8 and allocates only above 23 bytes. Without `%` (and `+` in
-  the query) that is the result. Otherwise `std.url.decode_component(s, mut text)` for the query, and
-  `std.url.decode_segment(s, mut text)` for the path, where `+` stays.
-- **Cookies:** the first `Cookie` header, split at `;` and trimmed with `trim_ows`. Names are compared exactly. Quotes
-  stay, nothing is decoded, a part without `=` is skipped. A cookie is set with `res.header("Set-Cookie", ..)`, which
-  may be called more than once.
-- Bad input never becomes an error reply here: the handler sees `.None` and decides. `Req.param` and `Req.query` stay
-  raw.
+In an application: `routes.files("public")`, `routes.get("/static/*path", STATIC)` and
+`STATIC => res.file(req, req.param(0))`. `name` is compared as it is, so for names with escapes the application passes
+`req.param_str(0) ?? ""`.
 
-### 2. `Expect: 100-continue`
+**What changes for every application.** A library cannot provide a system layer itself (the compiler refuses it, tried), so
+`std.sys.Fs` joins the `needs` of `Worker.run`, `serve` and `serve_with`, and `.Fs` joins the `caps` of Blud and of
+every `Dep` for it, also where no file is sent. A second entry point would spare those applications one word and cost two
+paths through the event loop. Few applications exist yet, so the break is cheapest now.
 
-No public API. Every form of this check that was tried inside `answer_all` cost each request 3 to 5 ns, up to a fifth of
-its time in there, although only unfinished requests took the branch. So there only a constant changes, which costs
-nothing: `if next > to { break }` becomes `if next > to { return (at, false, true) }`. The third value then means "the
-rest may be looked at without reading more". When `answer_all` used nothing, did not close and says so, the head of the
-request in the buffer is whole and its body is not, and `pump` goes on with:
+### The table
+
+`serve_with` reads the directory before it binds. Each worker and helper gets its own copy of the table, as with the
+routes, and the descriptors are shared by all: `sendfile` takes an offset, so nothing in them changes.
 
 ```blood
-/// What comes next in an unfinished body. `None` means that `await_body` has not seen the head yet.
-priv enum Step { None, Length, Size, Data, Trailer }
-/// What an unfinished request waits for. The request begins at 0 of its buffer.
-priv struct Body {
-    step: Step = .None
-    at: u64 = 0       // in Length the end of the request, else the end of the decoded bytes
-    left: u64 = 0     // in Data the bytes missing from the chunk, in Trailer those that trailers may still take
-    room: u64 = 0     // what `max_body` still allows
+/// Up to this size a file is kept in memory and copied into the reply.
+priv const SMALL_FILE: u64 = 49_152
+priv struct File {
+    name: str
+    etag: str
+    /// The header lines from `Content-Type` to `Content-Length` and `ETag`, each with its line end.
+    lines: std.bytes.Bytes
+    len: u64
+    /// The whole file if it is small, else empty.
+    body: std.bytes.Bytes
+    /// The place of the descriptor in `Opened`, `NO_FILE` for a small file.
+    fd: u32
 }
-/// Looks once at the whole head of the unfinished request `buf[0..to]`, and asks for the body if the
-/// client waits for that.
-@cold priv fn await_body(buf: [u8], to: u64, max_body: u64, mut out: std.bytes.Bytes) -> Body
+/// The open files, shared by all workers.
+priv struct Opened { fds: Vec<std.os.Fd> }
+/// What is still to be sent of a file, behind the reply bytes before it.
+@derive(Copy)
+priv struct Part { fd: u32 = NO_FILE, at: u64 = 0, end: u64 = 0 }
 ```
 
-- `Conn` gains `body: Body`, and `close_slot` resets it.
-- It scans the head again. The result is `Length` with `at = end + body_len`, or from item 3 on `Size` with `at = end`.
-  Item 2 adds only `None` and `Length`.
-- It appends `HTTP/1.1 100 Continue\r\n\r\n` to `out` if `end == to`, `head.minor == 1` and the value of `Expect`
-  (`find_header`) is `100-continue` in any case. Once a byte of the body is there the client has stopped waiting, and
-  RFC 9110 (10.1.1) lets the server skip it. Other values are ignored.
-- `step` keeps it from happening twice. In `Length`, `pump` then only compares `rx.len()` with `at` after each read, and
-  calls `answer_all` when the request is whole. So a long body is no longer scanned from its head at each read.
+- **Scan:** `std.sys.Fs.list`, recursively into real directories. `std.sys.Fs.stat_follow_os` decides what a link is, so a
+  link to a file counts. Anything but a regular file is skipped. Then `sort_by` with `std.bytes.cmp` on the name.
+- **Lookup:** binary search by name. A request path never reaches the file system, so `..`, links and devices need no
+  check.
+- **Content type:** `std.mime.from_path`, otherwise `application/octet-stream`. `text/*` gets `; charset=utf-8`.
+- **ETag:** the length and the modification time in ns, `"1234-1798804920936717571"`, in quotes.
+- **Limits, for the README:** a file that is not in the page cache is read from the disk by the worker, up to 1 MiB at a
+  time, and its other connections wait for that. Each file over 48 KiB holds a descriptor. The small ones are in memory once per worker and
+  helper. A file must be replaced by renaming, and the server restarted to see it. Writing into one that is being sent
+  changes what the client gets, and truncating it ends the connection. There are no ranges: a `Range` header is
+  ignored, which HTTP allows, but a browser cannot seek in a video.
 
-A request refused with 413 or 431 never gets here. One without a route gets the 100, and its 404 after the body.
+### The reply
 
-**`pump`** becomes, per pass of its loop:
+`Res` gains `files: Vec<File>`, `part: Part` and `ends: bool`. In order:
 
-1. Unless `ready`, read, as today. Add the 32 zero bytes.
-2. If the slot waits (a local `waits`, true when `had` and `body.step` is not `None`), look at the body: in item 2 the
-   compare, in item 3 `take_body`. Not enough: `ready = false`, next pass. Refused: `res_reject`, clear `rx`,
-   `last = true`, leave. Whole: reset `body`, write the 32 zeros again behind the new end, and go on.
-3. `answer_all`. If it used nothing and does not close: `ready = false`, and if its third value is true `await_body`,
-   `waits = true` and `ready = step != .Length`, because there may be chunks already. Leave if that wrote a 100,
-   otherwise next pass.
-4. Otherwise consume, and leave with `ready` from the third value, as today. Because of the new `true`, what is left
-   behind the replies is looked at after the `SEND`. It may be a whole chunked request, or one that waits for its 100,
-   and no further event would report it.
+1. Nothing if `done`. No such file: `extra.clear()`, then 404.
+2. If `If-None-Match` is `*` or contains the ETag with its quotes: 304 with the `ETag` line. That also covers lists and
+   `W/`, which a proxy adds when it compresses.
+3. `HTTP/1.1 200 OK`, `Date`, `lines`, `Connection: close` if `close`, the handler's own lines, the blank line. For a
+   small file the body follows and nothing else is special, also when pipelined. `HEAD` stops at the blank line.
+4. A large file sets `part`, keeps `close` in `ends` and then sets `close`. That is the branch in `answer_all` that
+   `later` already uses, so the loop has no new check. There it returns `(next, res.ends, next < to)`.
 
-### 3. Chunked request bodies
+No step allocates.
 
-No public API: `Req.body`, `Req.json` and `later` work as with a `Content-Length`. `max_body` limits the decoded body.
+### Sending
 
-**Which heads** (`note_header` and the end of `scan_head`). `Framing` gains `foreign: bool`.
-
-| Head | Answer |
-|---|---|
-| The value is `chunked`, in any case, once, in HTTP/1.1 | decoded |
-| Any other value: `gzip, chunked`, `chunked, chunked`, `identity`, `chunked;q=1`, `xchunked`, empty | 501, close |
-| `Transfer-Encoding` twice, with a `Content-Length` in either order, or in HTTP/1.0 | 400, close |
-| A space before the colon, a folded value, a control byte in the value | 400, close, as today |
-
-**How it stays off the fast path.** `scan_head` returns `body_len = CHUNKED`, which is 2^62. `end + CHUNKED` is larger
-than any `to` and cannot overflow, so `answer_all` takes the request for an unfinished one. `pump` decodes the body in
-place, and then `set_length` turns the line `Transfer-Encoding: chunked` in the buffer into `Content-Length:`, spaces
-and the number. RFC 9112 (7.1.3) describes just that. The shortest spelling of the line, 25 bytes, leaves room for 10
-digits, so `room` starts as the smaller of `max_body` and 9,999,999,999. From there on the request is an ordinary one:
-`answer_all`, `Req`, `later` and the helpers need no change.
+`Conn` gains `part: Part`, which `close_slot` resets. `settle` tests `res.part` only when it has something to send, and
+calls:
 
 ```blood
-/// Looks at what has arrived in `buf[0..to]`, which 32 zero bytes follow. Returns 0 when more bytes are
-/// needed, 200 when the request is whole and has a length, and otherwise the status that refuses it.
-/// The second value is the new `to`.
-priv fn take_body(mut buf: std.bytes.Bytes, to: u64, mut c: Body) -> (u16, u64)
-priv fn set_length(mut buf: std.bytes.Bytes, to: u64, body_to: u64)
+/// Sends `out` and the file behind it, as far as the socket takes them now. True when both are out and
+/// the connection goes on. What is left goes through the ring, and its completion calls `send_part`.
+priv fn send_with_file(mut w: Loop, slot: u64, move out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Fs }
+/// Moves the next piece of the file of `slot` into the socket. True when the file is out. Otherwise a
+/// `SEND` is queued that comes back here, or the slot is closing.
+priv fn send_part(mut w: Loop, slot: u64) -> bool needs { std.sys.Net, std.sys.Fs }
+// what they call:
+fn std.sys.Net.send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError }
+fn std.sys.Net.try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError }
+fn std.sys.Fs.native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> from { fd }
+fn std.sys.Fs.read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError }
 ```
 
-It walks a cursor `p` from `c.at`. Data moves left over the framing, so the request ends up as head, body, and then
-whatever was pipelined behind it.
+- **The head does not wait for the ring.** `send_with_file` sends it with `send_from` and the file right behind it. Queued
+  in the ring, with the file sent at its completion, it cost 17928 ns at 100 KB instead of 15370, and at 32 KB more
+  than the copy.
+- **Not all of `out` fits:** `Conn.sent = n` and `push_reply(out, n)`. `sent` then calls `send_part` when the reply is
+  out and `part` is set, before it looks at `last`.
+- **One `sendfile` per call, 1 MiB at most.** If something is left, the next 16 KiB are read into a pool buffer and queued
+  as a `SEND`. The ring waits for room in the socket, which `std.sys.Uring` cannot poll for, and the other connections
+  get their turn meanwhile. Its completion continues with `sendfile`.
+- 0 bytes moved, or an error other than `.WouldBlock`, closes the connection, because its `Content-Length` can no longer
+  be kept.
+- **Reading on.** After a direct send no completion follows that would read the next request, and the multishot poll does
+  not repeat an event. So `pump` becomes a loop of at most `READS_MAX` rounds over what it does today (`pump_once`),
+  which goes on while `settle` returns true, and ends in `resume_later`.
 
-1. **Size.** `line_end(buf, p)` finds the first control byte. It must be `\r\n`, so a bare LF, a bare CR or a NUL,
-   also inside an extension, is 400. The line is 1 to 15 hex digits (`std.num.digit_value`, no overflow), then
-   optional blanks, then nothing or `;` and an extension, which is skipped. Anything else is 400, a size over `room`
-   413. A size of 0 leads to `Trailer` with `left = MAX_HEAD`.
-2. **Data.** `copy_within(c.at, p, n)` for the part that is here, unless `p == c.at`. After the last byte two more must
-   be `\r\n`, otherwise 400.
-3. **Trailer.** Lines as above, dropped unread, until an empty one. More than 16 KiB of them is 431.
-4. **A line without an end** waits for more bytes. Over 4096 bytes (`CHUNK_LINE_MAX`) it is 400.
-5. At the end the unparsed rest moves down to `c.at`, so the next call starts there.
+`worker.blood` would pass 400 lines: move `start_close` and `finish_close` to `conn.blood` first.
 
-**No quadratic work:** a data byte moves at most once, in the read that brought it, and not at all in the middle of a
-large chunk. What is scanned again is one unfinished framing line, and the head is scanned twice more per request, not
-per read. Measured on the prototype, CPU per 1 MB body, three times 600 requests (40 for the last): 0.12 to 0.15 ms with
-a length, 0.12 to 0.15 in chunks of 16 KB, 0.13 to 0.18 in chunks of 1000 bytes, 0.23 to 0.30 of 100, 13 of 1.
+### Helpers
 
-### 4. Graceful stop
+`Helper` gets the table, so `file` works there too, for a download that needs a database lookup first. `Done` gains
+`part: Part`, and `job_finish` takes it. `finished` stores it in the connection and queues the reply with `push_reply`
+as today, so `sent` continues with the file. That is the slower way through the ring, which a helper's reply takes
+anyway.
 
-```blood
-// Options gains:
-    /// After SIGTERM or SIGINT the requests that have started get this long to finish. 0 is not at all.
-    pub stop_secs: u64 = 10
-// serve and serve_with: `needs { std.sys.Net, std.sys.Threads, std.sys.Signals }`. Otherwise unchanged.
-```
+### Compressed variants
 
-`std.sys.Host` provides `Signals`, whose capability is `.Process`. So Blud's `package.blood` adds `.Process` to its
-`caps`, and every application adds it to the `caps` of its `Dep` for Blud, and to its own if it lists any. Without that
-`blood check` refuses, also in the workspace (tried, also with Blud as a Git dependency).
-
-**What happens.** The first signal: the listeners close, so new connections are refused and a new server can bind the
-port. Every reply from then on says `Connection: close`. A connection ends after such a reply, or when it was quiet for
-over a second. Started requests and parked ones are finished. A second signal, or `stop_secs`, ends the workers at once
-and cuts off what is left. A third one has its default action and kills the process, for a handler that never returns.
-
-**What `serve` returns.** Nothing, as a success, once all workers and helpers have ended after a signal, whether or not
-something was cut off. `Worker.run` then returns `.Ok(())`, so an application's function closes its database and ends.
-Errors are as before. New: when a thread cannot be started, the others are told to end at once, and `serve` fails then
-instead of when they end by themselves.
-
-**Delivery.** `std.sys.Signals.open([.Term, .Int])` blocks both signals in the calling thread and opens a `signalfd`.
-It comes before the first `Thread.spawn`, because threads inherit the mask. A worker cannot use `Signals` itself (the
-service is not `shareable`), so the thread in `serve` waits, and reaches the workers through what phase 5 built: an
-atomic in `Port` and the worker's `UringWake`.
+If `app.js.br` or `app.js.gz` lies beside `app.js`, a client that accepts it gets that one: fewer bytes are cheaper than
+any way of sending them. After the sort each plain row is linked to its variants, which stay files of their own:
 
 ```blood
-pub service std.sys.Signals {
-    fn open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError };
-    fn wait(w: std.sys.SignalWatcher, timeout_ns: std.Option<u64>)
-        -> std.Option<std.sys.Signal> fails { std.sys.IoError };
-    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError };   // linear: close it when binding fails, too
+/// The file that replaces a plain one for a client that accepts its coding.
+priv struct Variant {
+    /// Its row in the table, or `NO_FILE`.
+    row: u32
+    /// As in `File`, but with the type of the plain file, and with `Content-Encoding` and `Vary`.
+    lines: std.bytes.Bytes
 }
-pub fn std.sys.Uring.push_cancel_accept(mut u: std.sys.Uring, target_user_data: u64, user_data: u64) -> bool
-pub fn std.sys.Thread.is_finished<T>(t: std.sys.Thread<T>) -> bool
+// File gains `br: Variant` and `gz: Variant`.
 ```
 
-`Port` gains `stop: std.sync.Atomic<u32>` with `RUN` 0, `DRAIN` 1, `HALT` 2. `serve_with` creates the ports (an eventfd
-has no owner thread), keeps one reference each, and `Worker` carries the other, which `Worker.close` releases.
+- `br` is taken before `gzip`, and either only if `Accept-Encoding` has it as a whole token, in any case, without a `q` of
+  zero. `*` counts for neither.
+- The reply is the `lines` of the variant and the length, ETag and body of its row.
+- Every reply for a name that has a variant carries `Vary: Accept-Encoding`, also the plain one, whose own `lines` get it
+  when they are linked, and the 304.
+- `app.js.gz` asked for by that name is sent as the gzip file it is.
 
-**`serve_with` after the last spawn:**
+### Commits
 
-1. `attend` loops until every worker thread `is_finished`: `Signals.wait` for a second, or for 5 ms once a stop has
-   begun. The first signal stores `DRAIN` and signals every wake. A second one, or the deadline by `std.perf.now_ns`,
-   stores `HALT`, and `attend` returns. In each pass, if every helper thread has finished, send back the queued jobs
-   with `try_recv` and `job_finish(.., close: true, ..)`. That used to follow the join of the helpers.
-2. Close the watcher, which restores the default action. Join the workers, send back the jobs left, join the helpers,
-   `close_drain` the channel, release the ports. The workers come first now, because a `HALT` leaves jobs in the queue
-   that the helpers should not work off.
+| # | Commit | Files |
+|---|---|---|
+| 1 | Small and large files from memory, 304, `HEAD`, `.Fs` everywhere, the mode `files` of `bench/accept` | `files.blood` (new), `files_tests.blood` (new), `routes.blood`, `res.blood`, `app.blood`, `worker.blood`, `conn.blood`, every `package.blood`, `bench/` |
+| 2 | Large files with `sendfile` | `files.blood`, `answer.blood`, `worker.blood`, `linger.blood`, `conn.blood` |
+| 3 | Files from helpers | `helper.blood`, `app.blood` |
+| 4 | Compressed variants | `files.blood` |
+| 5 | README, CHANGELOG | |
 
-**In the worker**, all of it reached from `OP_WAKE` or once per turn:
-
-- `finished` loads `stop` after draining the eventfd. `stop` (`@cold`) sets `w.halt` on `HALT`, and the first time
-  `res.draining` and a cancel of the pending accept.
-- While draining, `arm_accept` queues the cancel right behind each accept. So connections that the kernel had already
-  completed are still taken, one by one, until the accept ends with an error. Then `accepted` closes the listener
-  (`Loop.listener` becomes an `Option`), instead of resetting them.
-- `answer_all` reads `res.draining` (new in `Res`) once per call and passes `!head.keep_alive || draining` to
-  `res_begin`.
-- `expired` gains a second case: draining, not busy, empty `tail`, quiet for more than one second. `sweep` does the
-  rest, and it runs on time, because a worker that does not accept has the half second `TIMEOUT`. Closing quiet
-  connections at once, as the first prototype did, cut off 34 to 40 of 40 active clients: their next request was on its
-  way.
-- `run` returns `.Ok(())` at the end of a turn when `draining && (halt || (live == 0 && listener is .None))`.
-
-| Left open | Until |
-|---|---|
-| A half-sent request, a client that reads slowly | its end, the idle timeout, or `stop_secs` |
-| A parked request | its reply, then the connection closes like a quiet one. At `HALT` the reply is dropped |
-| A handler that blocks | `HALT` is seen when it returns, so `serve` waits for it, and only a third signal ends it |
-
-Threads that the application started before `serve` do not block the signals, and the default action then ends the
-process. The README says so.
+README: a section "Files" with the example and the limits above, the new `caps` and `needs`, and two facts that users
+need and it does not have yet. In a container with Docker's default seccomp profile io_uring is blocked, and `io_uring_setup`,
+`io_uring_enter` and `io_uring_register` have to be allowed. And `pg` works in a helper: see ARCHITECTURE.md, section 7,
+for what the helper function needs.
 
 ### Acceptance
 
-**The split.** `bench/accept.py` becomes the directory `bench/accept/`, run as `python3 -I bench/accept PORT [MODE ..]`.
-Imports between its files work with `-I` (tried). The prototype's checks for the new files are `chunk.py`, `stop.py`,
-`stop2.py` and `dial.py` in `/tmp/blud/owner5b`.
+`bench/accept/www.py DIR` writes the files: 0, 1, 49152 and 49153 bytes, 100 KB, 20 MB, `sub/dir/app.js` with both
+variants, `with space.txt`, `.secret`, a link to a file and one to a directory. `bench/app` gains a fifth argument `DIR`,
+and with it `GET /file/*name`, the same from a helper as `/file-later/*name`, and `GET /copy/{kb}`, which answers that
+many KB from one buffer in memory. `bench/check.sh` runs the mode `files` too.
 
-| File | Holds |
-|---|---|
-| `__main__.py` | The usage text and the choice of the mode |
-| `client.py` | `PORT`, `GET`, `OK`, `dial`, `reply`, `ask`, `expect_ok`, `expect_refused`, `allocs`, `body_of`. `reply` returns `(100, head)` for an interim reply |
-| `basic.py` | What runs today without a mode, as functions, and `workers` and `rival` |
-| `waiting.py` | `idle` and `helpers`. Its 1300 connections each send right after they connect. Today about one run in ten fails there: the dropped SYN costs a second, and the idle timeout is one second |
-| `bodies.py` | New, items 1 to 3. Part of the run without a mode |
-| `stop.py` | New. `accept PORT stop APP` starts `APP` itself for each case |
+1. Every file by its name: the same bytes, length and type, and the same head for `HEAD`. `/file-later` the same.
+2. 404, and the connection stays: `.secret`, `../package.blood`, `%2e%2e/package.blood`, `sub`, `sub/`, an empty name, a
+   file behind the linked directory. `with%20space.txt` through `param_str`.
+3. 304 for the ETag alone, in a list, with `W/` and for `*`, with `ETag` and `Cache-Control`. 200 for another one.
+4. `/`, 100 KB, `/`, 20 MB, a small file, a 404 and 100 KB with `Connection: close`, written at once: whole, in order,
+   then the end. Also with `/file-later` among them.
+5. 300 clients that leave in the middle of 20 MB, half with a reset: the server answers, and `/proc/PID/fd` has as many
+   entries as before.
+6. 20 MB arrive whole while another connection asks for `/` without pause and never waits over 50 ms. 50 clients that
+   ask for 20 MB and do not read: `/` is answered, and with an idle timeout of 2 s they are closed within 5 s.
+7. SIGTERM during a download of 20 MB that takes a few seconds: it ends whole, and the exit code is 0.
+8. A file truncated while it is sent ends that connection only. A missing `DIR`: exit 1, and the message names it.
+9. `/allocs` rises by 0 over 2000 files of each kind.
+10. Variants: `br`, `gzip`, both, `gzip;q=0`, `x-gzip`, none.
 
-`bench/app` gains, past the table: `GET /decode/{value}`, which answers three lines for `param_str(0)`,
-`query_param("q")` and `cookie("sid")`, each `=` and the value or `-`. `POST /echo`, which answers the request body. And
-`POST /pass`, the same from a helper.
+`files_tests.blood`: the lookup in tables of 0 to 20 names, the ETag and `Accept-Encoding` matches.
 
-1. `/decode/a%20b+c?q=a%20b+c%2B` with `Cookie: a=1; sid=xyz; sid=2` gives `=a b+c`, `=a b c+`, `=xyz`.
-   `/decode/%zz?q=%` with `sid` gives three `-`. `/decode/a?x=100%&%71=%C3%A9&q=2` finds `é`. Also `%ff`, `?qq=1&q`
-   (empty), `sid=` (empty), `SID=1` (none), and raw bytes over 127.
-2. `Expect`, with a length and with chunks, on `/echo` and `/pass`, alone and behind a pipelined `/` and `/pass`: first
-   the 100, then the body a byte at a time, then one 200. No 100 if `he` of `hello` is written together with the head.
-   `curl -H 'Expect: 100-continue' -d hello` takes under 0.1 s.
-3. Chunks: 400 random connections with a fixed seed: 1 to 8 requests, chunked, with a length and `GET`, chunks of 1 to
-   20000 bytes, extensions, blanks, leading zeros, trailers, bodies up to 300 KB, written whole or in random pieces. The
-   echo is the body. Each of these gets its status, a close, and no answer to a `GET` behind it:
-   - 400: `5\n`, `5;a\nb\r\n`, `5\rhello`, `hello\n`, a size of 3 for `hello`, `0x5`, `+5`, `-5`, ` 5`, an empty size,
-     `5 5`, 16 digits, a NUL in an extension, a bare LF in a trailer, an extension of 5000 bytes, and the heads of the
-     table above.
-   - 413: `fffffffffffffff`, and `100001` (one byte over 1 MiB). 431: five trailers of 4000 bytes. 501: see the table.
-4. 4000 connections in a row to a fresh server take under 0.5 s.
-5. Stop, each with exit code 0, on ports below 32768 (above, a closed client connection may hold the port):
-   - 300 quiet connections, a half-sent request and four `/slow/500` with 4 helpers: the quiet ones close within 3 s,
-     the others get their reply, and the half-sent one's says `Connection: close`. New connections are refused
-     meanwhile.
-   - 40 clients that request as fast as they can, with 1 and 2 workers, pipelined and not: no request without a reply.
-   - A second server with one worker binds the port while the first one still answers `/slow/1000`, and right after an
-     end.
-   - A half-sent request and nothing else: the end comes after 10 s, or at once with a second signal. With a helper in
-     `/slow/3000` a third signal ends the process (exit by the signal).
+**Benchmark,** 14 rounds, `bench/run.sh`, one worker:
 
-README: the three functions, `stop_secs` and what a stop does, `.Process` in the `caps` of its example, and the new
-command of `accept`. The four "Known limits" in PROGRESS.md that end here: `Expect`, a repeated scan for bodies, the
-late error of a thread that cannot start, and the restart that fails to bind.
+- Give `bench/run.sh` contenders with a path of their own, `NAME@PATH=COMMAND`, because these differ only in the path.
+- `3 64 1` at 16, 40, 56, 100 and 240 KB (`load.c` takes replies up to 256 KB): `/copy/N` twice, `/file/..` and the
+  rival. Move `SMALL_FILE` if 40 or 56 KB contradicts it.
+- The rival serves `/file/*name` with `http.serve_file(std.path.OsPath.from_str(dir), name, req)`, which `pkg/http` offers
+  for this. It reads the file for each request, so say that in RESULTS.md.
+- **The direct path:** `/` at `3 64 1` and `3 64 16`, `prev` against `blud` twice, and `bench/micro`, where more than 1 ns
+  is a finding. The prototype leaves this open: in 8 rounds its medians at `3 64 1` were 2 to 9% higher, within the ranges
+  (4048 and 3849, before 3768 and 3722), and level at `3 64 16` (308 and 284, before 298 and 301). If the gap stays,
+  the suspect is the loop in `pump`: let only `send_with_file` come back to it.
 
 ---
 
-## After 5b
+## After phase 7
 
-Not planned at all yet: TLS, compression and static files, which a proxy in front does today, and WebSocket and SSE,
-which need a connection that outlives its request.
+**Phase 8: running where io_uring is blocked.** When `std.sys.Uring.open` gives nothing, the worker runs on
+`std.sys.Poll` instead: edge-triggered, `send_from` where the ring would queue a `SEND`, and a `Waker` in place of the
+eventfd. Only `worker.blood` and its neighbours know the ring, so this is a second event loop beside them, or the same
+one over an enum of both, whichever leaves the numbers of the ring alone: that is the stop rule. In the C probe `epoll`
+cost 10 to 36% more CPU per request than our pattern at depth 1. `std.sys.Poll` joins the `needs` like `Fs` did. First
+step: try Blud in a container with the default profile.
 
-**Phase 5c: first tagged release, with tests.** `*_tests.blood` beside `head`, `routes`, `incoming`, `req`, `res` and
-`body`: each scan split at every byte, the refusals of 5b, and `blood test --fuzz` against a slow reference for the
-chunk decoder and the router. A CI run of `blood check`, `blood lint`, `blood test` and `bench/accept`. Then
-`CHANGELOG`, the tag `v0.1.0`, and a check that `blood pkg add github:skiptest66/blud@v0.1.0` works from an empty
-directory. The licence is MIT (`LICENSE`), chosen by the user.
+**Phase 9: a cheaper hand-over to helpers.** About 6 us today (`/pass` against `/`). To screen first: signal the worker's
+eventfd only when nobody has since its last turn, and wake helpers once per turn for all its jobs. Stop if that does not
+take 20% off `/pass` at 64 connections in 14 rounds.
 
-**Phase 6: the last percent.** Two parts, each with its own stop rule.
-Socket path: add to `bench/probe.c` what `std.sys.Uring` lacks (fixed files, `SEND` without a completion on top of the
-current pattern, `RECV` through the ring instead of `recv(2)`, multishot accept) and measure at 16, 64 and 256
-connections, 14 rounds. Nothing is written in Blood unless one of them is 10% below `reread` at two loads. An own ring
-needs `ffi` and `std.Unsafe`, which Blood refuses in fetched packages, so it would stay an optional second package.
-User-space path: at depth 16 with a request of ten headers, as browsers send, and the 40-route table. Candidates: one
-32-byte window for several short header lines, one reserved region per reply instead of several appends,
-`@inline(always)` on the handler chain, `--pgo`, a static-path table in front of the tree.
+**Not planned, and what would change that:**
 
-**Phase 7: comfort that costs nothing.** `@derive` generating the route table and the `match` from annotated handlers,
-typed parameters, middleware as plain inlined functions. Must not change a single benchmark number. After it come the
-postponed items of TEAM_RULES.md, an `epoll` fallback first.
+| What | Why not | What would change it |
+|---|---|---|
+| The route table and the `match` generated by `@derive` | A deriver sees its target, the trait and the types they name, not the functions of a module (tried), and a function takes no attribute of its own. An enum whose variants carry the patterns would work, but it is comfort: walking the routes takes about 30 of the 425 ns of a request at depth 16 | Reflection over a module in Blood, or a user who mixes up route ids |
+| Middleware as a feature | A function called before the `match` is one already, and the compiler can inline it | A case that this cannot express |
+| The p99 at 256 connections on two cores | 743 and 934 against 657 us in one table, where Blud answered a quarter more requests | The same gap at an equal request rate |
+| Large bodies from memory without a copy | Sending them by reference saved 7 to 13% at 100 and 250 KB in C (6 rounds), because the kernel still copies | `SEND_ZC` in `std.sys.Uring` |
+| WebSocket and SSE, TLS, compression on the fly | A connection that outlives its request is another event loop. A proxy in front does the other two today | An application that needs it |
 
 ---
 
