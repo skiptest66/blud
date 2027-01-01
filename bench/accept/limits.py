@@ -32,7 +32,7 @@ def steady(server, chunked):
     length = b"Transfer-Encoding: chunked" if chunked else b"Content-Length: 900000"
     start = time.monotonic()
     with server.dial() as s, s.makefile("rb") as f:
-        s.sendall(b"POST / HTTP/1.1\r\n%s\r\n\r\n" % length)
+        s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\n%s\r\n\r\n" % length)
         for _ in range(45):
             s.sendall(frame)
             time.sleep(0.1)
@@ -46,7 +46,7 @@ def drip(server, head, piece):
     """A body of a few bytes at a time does not keep the connection."""
     start = time.monotonic()
     with server.dial() as s:
-        s.sendall(b"POST / HTTP/1.1\r\n%s\r\n\r\n" % head)
+        s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\n%s\r\n\r\n" % head)
         while not closed(s):
             assert time.monotonic() - start < 5, "a drip was not closed"
             try:
@@ -91,7 +91,7 @@ def check_reader(app, port):
 
         other = threading.Thread(target=ping)
         other.start()
-        s.sendall(b"POST /echo HTTP/1.1\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+        s.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
         start, got = time.monotonic(), bytearray()
         while len(got) < len(body) or not got.endswith(b"x"):
             data = s.recv(65536)
@@ -115,7 +115,7 @@ def check_abandoned(app, port):
     server = Server(app, port=port, helpers=1, env={"BENCH_QUEUE_SECS": "1"}).ready()
     for _ in range(16):
         with server.dial() as s:
-            s.sendall(b"GET /slow/500 HTTP/1.1\r\n\r\n")
+            s.sendall(b"GET /slow/500 HTTP/1.1\r\nHost: x\r\n\r\n")
     time.sleep(3)
     with server.dial() as s, s.makefile("rb") as f:
         start = time.monotonic()
@@ -131,12 +131,12 @@ def check_queue(app, port):
     server = Server(app, port=port, helpers=1, env=env).ready()
     a, b, c = (server.dial() for _ in range(3))
     with a, b, c, a.makefile("rb") as fa, b.makefile("rb") as fb, c.makefile("rb") as fc:
-        a.sendall(b"GET /slow/2500 HTTP/1.1\r\n\r\n")
+        a.sendall(b"GET /slow/2500 HTTP/1.1\r\nHost: x\r\n\r\n")
         time.sleep(0.1)
-        b.sendall(b"GET /pass HTTP/1.1\r\n\r\n")
+        b.sendall(b"GET /pass HTTP/1.1\r\nHost: x\r\n\r\n")
         time.sleep(0.1)
         start = time.monotonic()
-        c.sendall(b"GET /pass HTTP/1.1\r\n\r\n")
+        c.sendall(b"GET /pass HTTP/1.1\r\nHost: x\r\n\r\n")
         status, text = reply(fc)
         assert status == 503 and time.monotonic() - start < 0.5, ("a full queue", status)
         status, text = reply(fb)
@@ -150,7 +150,7 @@ def check_queue(app, port):
 
 def post(server, length, send):
     s = server.dial()
-    s.sendall(b"POST / HTTP/1.1\r\nContent-Length: %d\r\n\r\n%s" % (length, b"x" * send))
+    s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (length, b"x" * send))
     return s
 
 

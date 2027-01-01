@@ -53,8 +53,19 @@ blud.serve(blud.Options {}, routes, worker)?
 ```
 
 A pattern has literal segments, `{name}` for one non-empty segment and, as its last segment, `*name` for the rest
-of the path. Parameters are read by number, from 0. Blud answers 404 and 405 itself. A handler adds headers with
+of the path. Parameters are read by number, from 0. The most specific pattern that has the
+method wins. Blud answers 404 and 405 itself, and `OPTIONS *` with 204 and `Allow`. A handler adds headers with
 `res.header(name, value)` before it replies, and `res.send(code, content_type, body)` replies with any status and type.
+
+- `res.redirect(code, url)` replies with `Location: url` and an empty body.
+- `res.header`: `Content-Type` replaces the type of the reply, `Connection: close` closes after it, and `Date`,
+  `Content-Length` and `Transfer-Encoding` are ignored.
+- `text` sends `text/plain` without a charset. For UTF-8 text that a browser must render, set
+  `res.header("Content-Type", "text/plain; charset=utf-8")`.
+- `blud.answer(routes, request, handler)` returns the bytes a server would send, to test a handler without a socket.
+  Bodies need `Content-Length`, `later` does nothing, `file` finds nothing, and `Date` is 1970.
+
+
 A handler that blocks stops its whole worker: see the next section.
 
 `Options` has `addr` (127.0.0.1), `port` (8080), `workers` (1), `helpers` (0), `max_conns` per worker (16384),
@@ -197,7 +208,8 @@ Limits:
 - Replace a file by renaming another over it, and restart the server to serve the new one. Writing into a file that is
   being sent changes what the client gets, and truncating it ends the connection. A small file is served as it was at
   start.
-- There are no ranges: a `Range` header is ignored, which HTTP allows, but a browser cannot seek in a video.
+- A `GET` with one `Range` gets 206 with those bytes, or 416 when it starts past the end. Several ranges, a malformed one,
+  or an `If-Range` that is not the current ETag get the whole file. A `.br` or `.gz` variant is always sent whole.
 - While a reply is sent the idle timeout is 8 times `idle_secs`, 10 minutes by default, and a client that takes nothing
   for that long is closed. A very slow one is closed too: the server sees it take data only when a piece of the file
   goes through its ring, on loopback about every 1.2 MB. Measured there with a 20 MB file, for two minutes each: with

@@ -87,7 +87,7 @@ def check_drain(app, workers, sig):
     half.sendall(GET[:10])
     slow = [dial(server.port) for _ in range(4)]
     for s in slow:
-        s.sendall(b"GET /slow/500 HTTP/1.1\r\n\r\n")
+        s.sendall(b"GET /slow/500 HTTP/1.1\r\nHost: x\r\n\r\n")
     time.sleep(0.05)
     since = server.signal(sig)
     time.sleep(0.05)
@@ -162,7 +162,7 @@ def check_load(app, workers, depth):
 
 def pipeline(port, counts):
     """Keeps 4 `GET /big` in flight until a reply announces the close. Then the end must be clean."""
-    big = b"GET /big HTTP/1.1\r\n\r\n"
+    big = b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n"
     answered = 0
     told = False
     try:
@@ -207,7 +207,7 @@ def check_pipeline(app):
 def check_rebind(app):
     old = Server(app, helpers=1).ready()
     s = dial(old.port)
-    s.sendall(b"GET /slow/1000 HTTP/1.1\r\n\r\n")
+    s.sendall(b"GET /slow/1000 HTTP/1.1\r\nHost: x\r\n\r\n")
     time.sleep(0.05)
     since = old.signal()
     time.sleep(0.05)
@@ -250,7 +250,7 @@ def check_forced(app):
 
     server = Server(app, helpers=1).ready()
     s = dial(server.port)
-    s.sendall(b"GET /slow/3000 HTTP/1.1\r\n\r\n")
+    s.sendall(b"GET /slow/3000 HTTP/1.1\r\nHost: x\r\n\r\n")
     time.sleep(0.05)
     server.signal()
     time.sleep(0.2)

@@ -44,7 +44,7 @@ def check_idle():
         check_burst("100 connections quiet for 5 s, then all send", lambda: time.sleep(5))
     with dial() as slow:
         def block():
-            slow.sendall(b"POST /?sleep HTTP/1.1\r\n\r\n")
+            slow.sendall(b"POST /?sleep HTTP/1.1\r\nHost: x\r\n\r\n")
             time.sleep(0.5)  # the handler is blocking the worker by now
 
         check_burst("100 connections that send while a handler blocks for 5 s", block)
@@ -62,7 +62,7 @@ def check_idle():
     print(f"ok  idle connection closed after {closed[idle]:.1f} s, half-sent request after {closed[half]:.1f} s")
 
 
-SLOW = b"GET /slow/5 HTTP/1.1\r\n\r\n"
+SLOW = b"GET /slow/5 HTTP/1.1\r\nHost: x\r\n\r\n"
 
 
 def check_handed():
@@ -71,7 +71,7 @@ def check_handed():
         assert ask(s, f, "GET", "/slow/5")[2] == b"ok"
         assert ask(s, f, "GET", "/")[2] == b"ok"
     with dial() as a, a.makefile("rb") as fa, dial() as b, b.makefile("rb") as fb:
-        a.sendall(b"GET /slow/200 HTTP/1.1\r\n\r\n")
+        a.sendall(b"GET /slow/200 HTTP/1.1\r\nHost: x\r\n\r\n")
         time.sleep(0.01)
         start = time.monotonic()
         assert ask(b, fb, "GET", "/")[2] == b"ok"
@@ -83,14 +83,14 @@ def check_handed():
 
     with dial() as s, s.makefile("rb") as f:
         targets = [b"/", b"/slow/5", b"/users/1/posts/7", b"/slow/5", b"/"]
-        s.sendall(b"".join(b"GET %s HTTP/1.1\r\n\r\n" % target for target in targets))
+        s.sendall(b"".join(b"GET %s HTTP/1.1\r\nHost: x\r\n\r\n" % target for target in targets))
         bodies = [reply(f)[1].partition(b"\r\n\r\n")[2] for _ in targets]
         assert bodies == [b"ok", b"ok", b"7", b"ok", b"ok"], bodies
     print("ok  /, /slow/5, a parameter route, /slow/5 and / written at once come back in order")
 
     with dial() as s, s.makefile("rb") as f:
-        big = b"GET /big HTTP/1.1\r\n\r\n"
-        body = b"GET /slow/5 HTTP/1.1\r\nContent-Length: 102400\r\n\r\n" + b"x" * 102400
+        big = b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n"
+        body = b"GET /slow/5 HTTP/1.1\r\nHost: x\r\nContent-Length: 102400\r\n\r\n" + b"x" * 102400
         s.sendall(big + big + SLOW + big + big + big + body + GET)
         sizes = [len(reply(f)[1].partition(b"\r\n\r\n")[2]) for _ in range(8)]
         assert sizes == [102400, 102400, 2, 102400, 102400, 102400, 2, 2], sizes
@@ -100,11 +100,11 @@ def check_handed():
 def check_parked():
     """One handed request: its headers, its bytes and the idle timeout."""
     with dial() as s, s.makefile("rb") as f:
-        s.sendall(b"GET /slow/5 HTTP/1.1\r\nConnection: close\r\n\r\n")
+        s.sendall(b"GET /slow/5 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         status, whole = reply(f)
         assert status == 200 and b"Connection: close" in whole and f.read() == b"", whole
     with dial() as s, s.makefile("rb") as f:
-        s.sendall(b"HEAD /slow/5 HTTP/1.1\r\n\r\n")
+        s.sendall(b"HEAD /slow/5 HTTP/1.1\r\nHost: x\r\n\r\n")
         status, head = reply(f, head_only=True)
         assert status == 200 and b"Content-Length: 2\r\n" in head, head
         assert OK.fullmatch((s.sendall(GET), reply(f)[1])[1])
@@ -120,7 +120,7 @@ def check_parked():
 
     with dial() as s, s.makefile("rb") as f, dial() as busy, busy.makefile("rb") as g:
         start = time.monotonic()
-        s.sendall(b"GET /slow/3000 HTTP/1.1\r\n\r\n")
+        s.sendall(b"GET /slow/3000 HTTP/1.1\r\nHost: x\r\n\r\n")
         while not select.select([s], [], [], 0.1)[0]:
             assert time.monotonic() - start < 5
             assert ask(busy, g, "GET", "/")[2] == b"ok"
@@ -161,7 +161,7 @@ def check_crowd():
     def passes(n):
         for _ in range(n):
             for s in conns:
-                s.sendall(b"GET /pass HTTP/1.1\r\n\r\n")
+                s.sendall(b"GET /pass HTTP/1.1\r\nHost: x\r\n\r\n")
             for f in files:
                 assert reply(f)[0] == 200
 

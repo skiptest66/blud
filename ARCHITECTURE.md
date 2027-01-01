@@ -239,8 +239,9 @@ loads. Everything else is skipped and can be
 found later with `Req.header(name)`, which costs only the handlers that ask.
 
 Strict where it matters: two lengths, a length with `Transfer-Encoding`, a space before the colon, a folded line, a
-bare LF or a wrong version are refused and the connection closes. Loose where framing is not affected: `Host` is not
-required, other header names and values are not validated.
+bare LF, a wrong version, and HTTP/1.1 without exactly one `Host` are refused and the connection closes. Loose where
+framing is not affected: the value of `Host` and other names and values are not validated. A colon check on every line
+cost 17% more instructions with browser headers (phase 10).
 
 **Chunked bodies** are decoded in place. The data moves left over its framing, and the line
 `Transfer-Encoding: chunked` in the buffer becomes a `Content-Length`. So a decoded request is an ordinary one, and the
@@ -279,6 +280,9 @@ about 30 ns of the 425 that a request costs at depth 16.
 | A table of stored `fn(Req, mut Res)` | An indirect call per request, and no inlining. Stored functions cannot capture or declare `needs`. |
 | `std.Map` | A general hash that cannot use our padding for whole-word loads. |
 | Generating the table and the match with `@derive` | A deriver sees its target, the trait and the types they name. The handlers of a module do not appear in its schema (tried), and a function can carry no attribute of its own. An enum whose variants carry the patterns would work, for comfort only. |
+
+When the best pattern has no route for the method, a second walk in that rare branch takes only patterns that have one, so
+`OPTIONS /*rest` answers every preflight. Matched requests pay nothing.
 
 ## 7. Handler API
 

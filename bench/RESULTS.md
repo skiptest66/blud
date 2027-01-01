@@ -3,6 +3,39 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### Phase 10: what the robustness changes cost
+
+`prev` is `71e00cf`, `blud` the merge of 10a and 10b. Two workers on CPUs 0-1, client on 2-3, 14 rounds of 0.5 s, quiet
+machine. Instructions per request by callgrind (`epoll`, depth 16) fell from 867 to 827 for `/` and from 2035 to 1674 with
+browser headers. **Time did not follow:** at depth 16 with browser headers it takes about 3% more, the rest is noise.
+
+```text
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+# /
+2 64 1     prev         14  3872 [3332-5266]         515990 [383463-605915]           259     2.00  103
+2 64 1     blud         14  4066 [3543-5231]         491758 [378376-561987]           264     1.99  103
+2 64 1     prev-again   14  4192 [2990-5019]         465414 [398280-660513]           266     2.00  103
+2 64 1     blud-again   14  4022 [3209-4799]         489930 [408301-622902]           256     2.00  103
+2 64 16    prev         14  350 [296-375]            5671694 [5284283-6625616]        280     1.98  103
+2 64 16    blud         14  364 [307-419]            5431308 [4724699-6520435]        290     2.00  103
+2 64 16    prev-again   14  344 [311-400]            5833004 [4953219-6369500]        316     2.00  103
+2 64 16    blud-again   14  356 [304-426]            5631284 [4689064-6520813]        313     1.99  103
+# / with bench/headers.txt
+2 64 1     prev         14  4147 [3374-5103]         465440 [386962-586611]           244     1.98  103
+2 64 1     blud         14  3836 [3244-5767]         514106 [346673-616251]           242     2.00  103
+2 64 1     prev-again   14  3740 [3348-4714]         531838 [415678-597244]           254     1.99  103
+2 64 1     blud-again   14  4089 [3300-4654]         474505 [399744-605834]           250     2.00  103
+2 64 16    prev         14  464 [399-613]            4287638 [3260511-5007995]        348     2.00  103
+2 64 16    blud         14  477 [423-562]            4145832 [3554483-4729058]        369     2.00  103
+2 64 16    prev-again   14  468 [408-547]            4272861 [3651653-4850760]        366     1.98  103
+2 64 16    blud-again   14  485 [441-523]            4139812 [3787458-4489584]        360     2.00  103
+# /pass, 4 helpers
+2 64 1     prev         14  6752 [6309-7233]         278648 [259745-304234]           497     1.88  103
+2 64 1     blud         14  7012 [6470-7437]         269418 [236588-293580]           502     1.88  103
+2 64 1     prev-again   14  6814 [6581-7174]         273083 [260261-285851]           522     1.88  103
+2 64 1     blud-again   14  6908 [6754-8160]         269542 [225406-278692]           528     1.85  103
+```
+
 ### Phase 9: fewer wake-ups for the helpers
 
 The tree of phase 9 (`blud`) against `82afe92` (`prev`, `/tmp/blud/app_v2`, byte for byte what that tree builds to).

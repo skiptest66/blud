@@ -5,6 +5,12 @@
 - Requests handed over with `Res.later` cost less CPU on a busy server: 22% less with 4 helpers and 37% less with 16, for
   a handler that returns at once, at 64 connections. Nothing changes in an application. A request that waits on an
   otherwise idle server costs a helper 6 to 7 us more.
+- HTTP/1.1 without `Host`, or with two, gets 400.
+- A request whose best pattern lacks the method goes to the next pattern that has it. `Allow` lists the methods of all.
+- `res.header`: `Connection: close` closes, `Content-Type` replaces the type instead of adding a line, `Date` is ignored.
+- `Res.file` answers one `Range` with 206 or 416, and knows `If-Range`.
+- New: `Res.redirect`, and `blud.answer` to test a handler without a socket.
+- Accepted now: an empty line before a request, absolute-form targets, `OPTIONS *`.
 - A steady upload is no longer cut after `idle_secs`, and a slow reader of a large reply from memory gets 8 times that.
 - `idle_secs` is 75 by default (was 60, as in many load balancers), and idle time no longer follows the wall clock.
 - New options `queue_max`, `queue_secs` and `max_buffered`.

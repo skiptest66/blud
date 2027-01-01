@@ -22,7 +22,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
 | 9 A cheaper hand-over to helpers | done, measured and reviewed, findings fixed |
-| 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | 10a done and checked, not reviewed; 10b being written |
+| 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | 10a and 10b merged and checked, not reviewed; 10c open |
 | 11 Many connections | specified; drafts in `bench/draft/`, to be removed when done |
 | 12 to 17 | outlined in PLAN.md |
 
@@ -45,8 +45,8 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. Phase 10 of PLAN.md, made from an audit of the whole tree. 10b is written in a worktree, so a session that ends before
-   the merge loses it: start it again from PLAN.md. Then the review of both, and 10c.
+2. Phase 10: why the new header loop (17.7% fewer instructions with browser headers) takes about 3% more time at depth 16,
+   the review of 10a and 10b, and then 10c.
 3. Phase 11. New connections wait 17 to 61 ms beside 256 busy ones on the ring (short probes), which may also explain the
    p99 at 256 connections.
 
@@ -668,8 +668,13 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - `json_of` and `write` pad `Content-Length` with up to 9 spaces. `write` trusts its closure to only append: it
   notices a buffer that came back shorter, without its first reply or without the end of the head, and no other
   overwrite of earlier bytes.
-- `header` does not filter `Content-Type`, `Date` or `Connection`: setting one writes a second line, and
-  `Connection: close` set this way does not close. Use `send` for the content type and not these two.
+- Header lines without a colon, or with a space before it, are accepted, except for `Host`, `Content-Length`,
+  `Transfer-Encoding` and `Connection`. The value of `Host` is not validated.
+- With an absolute-form target `req.header("host")` gives the header, not the authority of the target. `http://host`
+  without a path gets 400.
+- Two CR LF before a request give 501. One that arrives after its POST was answered counts as an unfinished request, so a
+  stop waits `stop_secs` for that connection.
+- `Connection: close` set in a helper closes without the linger.
 
 - A file not in the page cache is read by the worker, and its other connections wait.
 - `Res.file` answers 304 for any method whose `If-None-Match` names the file; RFC 9110 asks for 412 beyond `GET` and
