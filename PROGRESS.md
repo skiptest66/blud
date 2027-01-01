@@ -45,8 +45,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. Phase 10: why the new header loop (17.7% fewer instructions with browser headers) takes about 3% more time at depth 16,
-   the review of 10a and 10b, and then 10c.
+2. Phase 10: the review of 10a and 10b, and 10c. The header loop is settled (bench/RESULTS.md, phase 10).
 3. Phase 11. New connections wait 17 to 61 ms beside 256 busy ones on the ring (short probes), which may also explain the
    p99 at 256 connections.
 

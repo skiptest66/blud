@@ -7,7 +7,11 @@ machine over loopback, so it compares servers with each other and says nothing a
 
 `prev` is `71e00cf`, `blud` the merge of 10a and 10b. Two workers on CPUs 0-1, client on 2-3, 14 rounds of 0.5 s, quiet
 machine. Instructions per request by callgrind (`epoll`, depth 16) fell from 867 to 827 for `/` and from 2035 to 1674 with
-browser headers. **Time did not follow:** at depth 16 with browser headers it takes about 3% more, the rest is noise.
+browser headers. **Time did not follow** (tables). A longer comparison, ratios per round to the merged tree with a 90%
+bootstrap interval over 102 rounds at depth 16: `71e00cf` takes 2.6% less on `/` [0.7 to 3.6] and the same with browser
+headers [-1.9 to +1.9]. So the phase costs `/` about 9 ns per pipelined request; where is not known, and the header loop
+is probably not it. The old header loop with the `Host` rule, forced inline, won `bench/micro` by 5 to 30 ns per request but
+tied here (+0.6% and +0.8%), and not inlined it lost 5.9% with browser headers, so the new loop stays.
 
 ```text
 load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
