@@ -21,7 +21,8 @@
 **Limits of files**
 
 - The directory is read once, at start. There are no ranges, and nothing is compressed on the fly. A file that is not
-  in the page cache makes its worker wait. More under "Files" in [README.md](README.md).
+  in the page cache makes its worker wait. While a file is sent the idle timeout is 8 times `idle_secs`, and a very
+  slow reader is cut by it. More under "Files" in [README.md](README.md).
 
 ## v0.1.0
 

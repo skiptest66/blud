@@ -11,7 +11,7 @@ pub struct Options {
     pub max_conns: u64 = 16_384
     pub max_body: u64 = 1_048_576
     /// A connection is closed when it had no traffic for longer than this. One request must arrive
-    /// whole within it. 0 or less means no timeout.
+    /// whole within it. While a file is sent it is 8 times this. 0 or less means no timeout.
     pub idle_secs: i64 = 60
     /// Threads that answer what handlers pass on with `Res.later`, for all workers together.
     pub helpers: u64 = 0

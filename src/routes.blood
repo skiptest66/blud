@@ -63,8 +63,9 @@ pub fn Routes.new() -> Routes {
 }
 
 /// Lets `Res.file` send the files below `dir`, as they are when the server starts: a file added later
-/// is not found. Names that begin with a dot and links to directories are left out. `serve` fails if
-/// the directory cannot be read.
+/// is not found. Left out, without a word, are names that begin with a dot or are not UTF-8, and links
+/// to directories. A link to a file is served wherever its target lies. A second call replaces the
+/// directory. Each file over 36 KiB stays open, and `serve` fails if the directory cannot be read.
 pub fn Routes.files(mut r: Routes, dir: str) { r.dir = .Some(dir.clone()) }
 
 /// Sends `method` requests whose path matches `pattern` to the handler as route `id`, which must

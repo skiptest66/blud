@@ -258,8 +258,8 @@ def check_neighbour(server, root):
 
 
 def check_silent(app, root):
-    """With `idle_secs` 2: clients that ask and never read."""
-    server = Server(app, idle=2, directory=(str(root),)).ready()
+    """With `idle_secs` 1: clients that ask and never read have 8 times that while a file is sent."""
+    server = Server(app, idle=1, directory=(str(root),)).ready()
     s, f = connect(server)
     with s, f:
         assert get(s, f, b"/")[2] == b"ok"
@@ -271,12 +271,34 @@ def check_silent(app, root):
         def ask_root():
             assert get(s, f, b"/")[2] == b"ok"
 
-        ask_root()
-        took = settles(server, before, 5, ask_root)
+        ask_root()  # Idle connections are looked for when the worker has something to do.
+        took = settles(server, before, 12, ask_root)
+        assert took > 7.5, f"closed after {took:.1f} s"
     for c in clients:
         c.close()
     server.end(server.signal())
     print(f"ok  50 clients that ask for 20 MB and do not read: / is answered, and they are closed after {took:.1f} s")
+
+
+def check_steady(app, root):
+    """With `idle_secs` 2: a download read at 200 KB/s. The pieces that go through the ring, which alone
+    count as traffic, are some 6 s apart."""
+    server = Server(app, idle=2, directory=(str(root),)).ready()
+    want = (root / "big.bin").read_bytes()
+    (s, f), (other, g) = connect(server), connect(server)
+    with s, f, other, g:
+        s.sendall(GET_BIG)
+        head_of(f)
+        got, start = bytearray(), time.monotonic()
+        while time.monotonic() - start < 12:
+            got += f.read(20_000)
+            assert get(other, g, b"/")[2] == b"ok"
+            time.sleep(max(0.0, start + len(got) / 200_000 - time.monotonic()))
+        got += f.read(len(want) - len(got))
+        assert got == want, f"cut after {len(got)} of {len(want)} bytes"
+        assert get(s, f, b"/")[2] == b"ok"
+    server.end(server.signal())
+    print("ok  with an idle timeout of 2 s a download read at 200 KB/s for 12 s arrives whole")
 
 
 def slow_read(s, f, length, every=lambda got: None):
@@ -366,6 +388,7 @@ def run(app):
         try:
             check_serving(app, root)
             check_silent(app, root)
+            check_steady(app, root)
             check_drain(app, root)
             check_cut(app, root)
             check_missing(app)

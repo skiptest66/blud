@@ -3,6 +3,39 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### Phase 7: after the review
+
+The committed phase 7 (`before`, 8eddb79) against the same with the fixes: about 1 MiB of files per turn of a
+connection, and the longer idle timeout while a file is sent.
+
+**Latency beside pipelined files.** One worker on CPU 0; 8 client processes on CPUs 1-2, each with 32 requests for one
+file in flight on one connection; another connection on CPU 3 asks for `/` every 2 ms for 6 s. Three runs each:
+
+| File | `/` p50, before | `/` p50, after | max, before | max, after |
+|---|---|---|---|---|
+| 1 MiB | 31 to 48 ms | 2.6 to 3.4 ms | 113 to 123 ms | 6 to 8 ms |
+| 900 KB | 17 to 37 ms | 9.3 to 9.6 ms | 100 to 142 ms | 14 to 17 ms |
+| 100 KB | 5.7 to 6.0 ms | 3.6 to 3.7 ms | 11 to 14 ms | 7 to 22 ms |
+
+**A file asked for alone costs the same.** Server CPU per request: 100 KB, 64 connections, median of 14 rounds, 14078
+ns before and 14092 after; pipelined 16 times 24742 and 25006. 1 MiB, one connection, 14 runs of 1000 requests: medians
+385 and 338 us with ranges of 99 to 553, so no difference shows.
+
+**Requests without a file.** `prev` is ddda3f5, before phase 7:
+
+```text
+$ LOAD_PATH=/ bench/run.sh 14 0.7 "3 64 1;3 64 16" "blud=/tmp/blud/app_p7r %P 1" "blud-again=/tmp/blud/app_p7r %P 1" \
+      "prev=/tmp/blud/app_p6 %P 1"
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 1     blud         14  3719 [3331-6311]         268832 [160681-300140]           343     1.00  103
+3 64 1     blud-again   14  3786 [3217-5349]         262178 [186881-306363]           395     1.00  103
+3 64 1     prev         14  4010 [3531-8467]         251132 [118085-287195]           466     1.00  103
+3 64 16    blud         14  286 [266-442]            3491170 [2260393-3755320]        458     1.00  103
+3 64 16    blud-again   14  290 [267-626]            3424526 [1618966-3744547]        504     1.00  103
+3 64 16    prev         14  284 [264-414]            3521748 [2417677-3791928]        489     1.00  103
+```
+
 ### Phase 7: files
 
 The tree of phase 7 on ddda3f5; `prev` is ddda3f5 itself. Server CPU ns per request, median [min-max] of 14 rounds of

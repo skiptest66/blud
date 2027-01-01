@@ -170,12 +170,17 @@ priv fn arm_poll(mut w: Loop, slot: u64) needs { std.sys.Net } {
 
 /// Whether `slot` holds an open connection that has been quiet for too long. While draining, one
 /// without a request may be quiet for a second: its client may be about to send the next one, and
-/// learns from that reply that the connection ends. A lingering one has one to two seconds in all.
+/// learns from that reply that the connection ends. A lingering one has one to two seconds in all, and
+/// one that a file is being sent to 8 times `idle_secs`.
 priv fn expired(w: Loop, slot: u64) -> bool {
     if w.conns[slot].fd is .None || w.conns[slot].closing { return false }
     let quiet = w.res.second - w.conns[slot].seen
     if w.conns[slot].lingering { return quiet > 1 }
-    (w.options.idle_secs > 0 && quiet > w.options.idle_secs)
+    let idle = w.options.idle_secs
+    // While a file is sent, `seen` moves only when a piece has gone through the ring, and on a fast link
+    // `sendfile` moves about 1.2 MB between two pieces. A slow reader takes long for that.
+    let sending = w.conns[slot].busy && w.conns[slot].part.fd != NO_FILE
+    (idle > 0 && quiet > if sending { std.num.min(idle, 1_000_000_000) * 8 } else { idle })
         || (w.res.draining && quiet > 1 && !w.conns[slot].busy && w.conns[slot].tail.is_empty())
 }
 
@@ -283,20 +288,24 @@ priv fn read_some(conns: Vec<Conn>, slot: u64, mut rx: std.bytes.Bytes) -> i32 n
 }
 
 /// Reads and answers what `slot` has. Never called while busy or closing. A reply that went out at
-/// once, with its file, leaves the slot free, and then what came behind its request is answered too.
+/// once, with its file, leaves the slot free, and then what came behind its request is answered too,
+/// up to `FILE_STEP` bytes of files: then the other connections get their turn.
 priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { std.sys.Net, std.sys.Fs } {
+    let sent: u64 = 0
     for _ in 0..READS_MAX {
-        if !pump_once(mut w, slot, handle) { return }
+        let .Some(file) = pump_once(mut w, slot, handle) else { return }
+        sent += file
+        if sent >= FILE_STEP { break }
     }
     if !resume_later(mut w, slot) { start_close(mut w, slot) }
 }
 
-/// Reads and answers what `slot` has, with one send at most. True if that send is done and the slot
-/// may be read on.
-priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> bool needs { std.sys.Net, std.sys.Fs } {
+/// Reads and answers what `slot` has, with one send at most. If that send is done and the slot may be
+/// read on, the length of the file that went with it.
+priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Option<u64> needs { std.sys.Net, std.sys.Fs } {
     if w.conns[slot].lingering {
         discard(mut w, slot)
-        return false
+        return .None
     }
     let had = !w.conns[slot].tail.is_empty()
     if had { std.mem.swap(mut w.conns[slot].tail, mut w.rx) } else { w.rx.clear() }
@@ -355,9 +364,9 @@ priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> bool 
 }
 
 /// Ends a `pump`: keeps the unfinished bytes of `rx` with the slot and sends what was answered.
-/// `had` says that `rx` was the slot's own buffer, `started` that a request began to arrive. True as
+/// `had` says that `rx` was the slot's own buffer, `started` that a request began to arrive. Returns as
 /// `pump_once`.
-priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof: bool) -> bool
+priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof: bool) -> Option<u64>
     needs { std.sys.Net, std.sys.Fs }
 {
     // A request that starts or is answered counts as traffic; more bytes of an unfinished one do not.
@@ -383,5 +392,5 @@ priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof
     } else if eof || last {
         start_close(mut w, slot)
     }
-    false
+    .None
 }

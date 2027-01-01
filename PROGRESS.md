@@ -19,7 +19,7 @@ Phases 1 to 5b and 7 are written: `blood check` passes, `blood lint` has no find
 | 5b What applications still lack | done, measured and reviewed |
 | 5c First tagged release, with tests | done and CI is green, except for the tag: see "Next" |
 | 6 The last percent | done: both parts stopped by their rules |
-| 7 Files without a copy | coded and measured, not reviewed |
+| 7 Files without a copy | done, measured and reviewed, findings fixed |
 | 8, 9 | outlined in PLAN.md |
 
 ## Done
@@ -40,18 +40,19 @@ Phases 1 to 5b and 7 are written: `blood check` passes, `blood lint` has no find
 1. The tag `v0.1.0` on commit `0e0406fb00fe`. This session may push branches but not tags (403), so the user creates it on
    GitHub. Then check `blood pkg add github:skiptest66/blud@v0.1.0` from an empty directory and name the tag in README.md.
    The same check with a commit in place of the tag passed: it fetched, built and answered.
-2. Review phase 7. It adds `std.sys.Fs` to the `needs` of `serve` and breaks v0.1.0 applications, so the tag goes on its
-   commit above, not on `main`.
-3. Phase 8, running where io_uring is blocked.
+2. Phase 8, running where io_uring is blocked.
+
+Phase 7 adds `std.sys.Fs` to the `needs` of `serve` and breaks v0.1.0 applications, so the tag goes on its commit above,
+not on `main`.
 
 ## Phase 7 acceptance
 
-Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, uncommitted tree on `ddda3f5`.
-`bench/check.sh` passes in 35 to 38 s with cached test results: check, lint with no findings, 51 tests, 7 of them also
+Intel Xeon 2.30 GHz, 4 virtual CPUs, Linux 6.18.44, with the review fixes on `8eddb79`.
+`bench/check.sh` passes in 37 s with cached test results: check, lint with no findings, 51 tests, 7 of them also
 with `--fuzz 100`, and six accept modes at the same time. The new one:
 
 ```text
-$ accept PORT files /tmp/blud/app           exit 0, about 10 s; it starts the app itself
+$ accept PORT files /tmp/blud/app           exit 0, about 30 s; it starts the app itself
 ok  14 files by /file/: the same bytes, length, type and ETag, and the same head for HEAD
 ok  14 files by /file-later/: the same bytes, length, type and ETag, and the same head for HEAD
 ok  14 requests by /file/ get the variant their Accept-Encoding asks for, with Vary
@@ -63,16 +64,17 @@ ok  9 names that are not served give 404 and keep the connection
 ok  304 with ETag and Cache-Control for the ETag alone, in a list, with W/ and for *, else 200
 ok  /allocs rose by 0 over 2000 requests of each of 10 kinds and 20 of 20 MB
 ok  300 clients that leave in the middle of 20 MB, half with a reset: answers, no descriptor is left
-ok  20 MB arrive while another connection asks for / without pause: 1.5 ms at worst
-ok  50 clients that ask for 20 MB and do not read: / is answered, and they are closed after 2.6 s
+ok  20 MB arrive while another connection asks for / without pause: 1.8 ms at worst
+ok  50 clients that ask for 20 MB and do not read: / is answered, and they are closed after 8.5 s
+ok  with an idle timeout of 2 s a download read at 200 KB/s for 12 s arrives whole
 ok  SIGTERM during a download of 20 MB: it ends whole, exit 0 after 3.4 s
-ok  a file cut short while it is sent ends that connection only, after 2129920 of 20971520 bytes
+ok  a file cut short while it is sent ends that connection only, after 1064960 of 20971520 bytes
 ok  a missing directory: exit 1, and the message names it
 ```
 
-Benchmark (bench/RESULTS.md, top): `/` and `answer_all` cost what they did before (3892 / 3953 against 3980 ns at 64
-connections, 300 / 302 against 301 ns at depth 16). At 100 KB a file takes 12779 ns against 23280 / 23552 for the copy,
-45% less, so the stop rule keeps `sendfile`.
+Benchmark (bench/RESULTS.md, top): `/` and `answer_all` cost what they did before (with the review fixes 3719 / 3786
+against 4010 ns at 64 connections, 286 / 290 against 284 ns at depth 16). At 100 KB a file takes 12779 ns against
+23280 / 23552 for the copy, 45% less, so the stop rule keeps `sendfile`.
 
 Deviations:
 
@@ -92,6 +94,18 @@ Deviations:
   Beyond PLAN.md it checks 40 files asked at once, the variant of a large file, and `step.bin`. Its client takes a 304
   as a reply without a body.
 - After commit 1 of the plan alone, `blood lint` advises that `Worker.run` does not use `std.sys.Fs`; commit 2 does.
+
+## Phase 7 review
+
+No path of a client got out of the table, no framing error and no leaked descriptor was found. Fixed:
+
+- A healthy slow download was cut by `idle_secs`: a connection's time moves only when a `SEND` of the ring completes,
+  about every 1.2 MB. While a file is sent the timeout is now 8 times `idle_secs`. `accept files` reads 20 MB at
+  200 KB/s with `idle_secs` 2; the binary before the fix cut that after 4 MB. The bound that is left is in README.md.
+- One client that pipelined files took up to 16 MiB in one turn. `pump` now stops after about 1 MiB of files
+  (bench/RESULTS.md: `/` beside 8 such clients went from 31 to 48 ms at the median to 3 ms).
+- README.md and the doc of `Routes.files` now say what a link may reach, which names are left out, that a second call
+  replaces the first and what `ulimit -n` needs. ARCHITECTURE.md describes what was built.
 
 ## Phase 6, user-space path
 
@@ -460,7 +474,7 @@ Intel Xeon 2.30 GHz, 4 virtual CPUs, loopback, in ns. The two Blud numbers are t
 | 1.1 KB JSON request, 1 core, 64 connections, 16 pipelined | 1554 / 1587 | 4057 | 657565c |
 | 100 KB reply, 1 core, 64 connections | 22500 / 22480 | 26271 | 97d23d9 |
 
-| 100 KB file, 1 core, 64 connections | 12779 | 30848 (`serve_file`) | phase 7 |
+| 100 KB file, 1 core, 64 connections | 12779 | 30848 (`serve_file`) | 76d90c3 |
 
 Weak spots: at 256 connections on one core the ranges overlap, and on two cores the rival has the lower p99 there.
 
@@ -554,7 +568,8 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
   keep it open until `stop_secs`. Not reproduced.
 - A parked request's reply does not say `Connection: close` during a stop; the connection closes when quiet.
 - The idle timeout also closes a connection whose request takes longer than `idle_secs` to arrive, and one whose
-  client takes that long to read one `SEND`.
+  client takes that long to read one `SEND`. While a file is sent it is 8 times `idle_secs`: a client that reads
+  nothing holds its connection that long, and one slower than about 1.2 MB in that time is cut.
 - Idle time is wall-clock time: a forward step of the clock closes quiet connections, a backward step delays the
   timeout.
 - A quiet server closes expired connections about a second after its next event, not on time.
@@ -567,8 +582,8 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - A file not in the page cache is read by the worker, and its other connections wait.
 - `Res.file` answers 304 for any method whose `If-None-Match` names the file; RFC 9110 asks for 412 beyond `GET` and
   `HEAD`. Only the first `Accept-Encoding` and `If-None-Match` lines are read.
-- Large files asked for in one write are answered one per pass of `pump`, so a connection gets at most 16 per turn.
-  Their CPU cost with pipelining was not measured.
+- A connection that pipelines files gets about 1 MiB of them, or 16 replies, per turn. A turn with one file of 1 MiB
+  or more that went out at once queues a timer for the next one.
 - A failing `sendfile` or a file that became shorter closes the connection without a word in any log.
 - The helper's handler runs after the worker's: what the first one did before `later`, apart from headers, stays done.
 - A helper that hangs holds its connection for good, and a client that leaves does not cancel the helper's work.

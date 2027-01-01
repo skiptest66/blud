@@ -154,10 +154,12 @@ STATIC => res.file(req, req.param(0))
 ```
 
 `routes.files(dir)` reads the directory when `serve` starts, before it binds, and `serve` fails if it cannot. Files
-added later are not found. Names that begin with a dot and links to directories are left out, a link to a file counts.
-`res.file(req, name)` sends the file of that name, a path below `dir` without a leading slash. The name is only looked up
-in the list made at start, so `..` and links in a request reach nothing. It is compared as it is: for names with
-escapes pass `req.param_str(0) ?? ""`.
+added later are not found, and a second `files` call replaces the directory of the first. Names that begin with a dot,
+names that are not UTF-8 and links to directories are left out without a word. A link to a file is served, also when
+its target lies outside `dir` or is hidden, so put no link there to what must stay private. `res.file(req, name)` sends
+the file of that name, a path below `dir` without a leading slash. The name is only looked up in the list made at start,
+so no `..` in a request reaches anything else. It is compared as it is: for names with escapes pass
+`req.param_str(0) ?? ""`.
 
 - The content type comes from the extension, with `charset=utf-8` for `text/*`, and is `application/octet-stream`
   otherwise. An unknown name is 404.
@@ -171,15 +173,18 @@ escapes pass `req.param_str(0) ?? ""`.
 Limits:
 
 - Files up to 36 KiB are read at start and kept in memory, once per worker and helper. Larger ones are sent from the
-  page cache with `sendfile`, and each holds a descriptor.
+  page cache with `sendfile`, and each holds a descriptor: raise `ulimit -n` by the number of files over 36 KiB.
 - A file that is not in the page cache is read from the disk by the worker, up to 1 MiB at a time, and its other
   connections wait for that.
 - Replace a file by renaming another over it, and restart the server to serve the new one. Writing into a file that is
   being sent changes what the client gets, and truncating it ends the connection. A small file is served as it was at
   start.
 - There are no ranges: a `Range` header is ignored, which HTTP allows, but a browser cannot seek in a video.
-- The idle timeout also applies while a file is sent: a client that takes no data for that long is closed. A very slow
-  one may be closed too, because the next piece waits until much of the socket's buffer is free (expected, not tried).
+- While a file is sent the idle timeout is 8 times `idle_secs`, 8 minutes by default, and a client that takes nothing
+  for that long is closed. A very slow one is closed too: the server sees it take data only when a piece of the file
+  goes through its ring, on loopback about every 1.2 MB. Measured there with a 20 MB file, for two minutes each: with
+  `idle_secs` 2 a reader of 100 KB/s went on and one of 75 KB/s was cut, with 3 one of 75 went on and 50 was cut, with
+  10 one of 25 went on and 10 was cut. By that, the default of 60 cuts below about 3 KB/s (computed, not tried).
 
 At 100 KB a file took 45% less CPU per request than the same bytes from memory ([bench/RESULTS.md](bench/RESULTS.md)).
 

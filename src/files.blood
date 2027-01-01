@@ -4,7 +4,8 @@ namespace blud
 
 /// Up to this size a file is kept in memory and copied into the reply.
 priv const SMALL_FILE: u64 = 36_864
-/// The most one `sendfile` may move, so that the other connections get their turn.
+/// The most one `sendfile` may move, and the bytes of files after which `pump` stops, so that the other
+/// connections get their turn.
 priv const FILE_STEP: u64 = 1_048_576
 /// What goes through the ring when the socket is full: its `SEND` waits for room.
 priv const FILE_PIECE: u64 = 16_384
@@ -262,22 +263,24 @@ pub fn Res.file(mut r: Res, req: Req, name: [u8]) {
     r.close = true
 }
 
-/// Sends `out` and the file behind it, as far as the socket takes them now. True when both are out and
-/// the connection goes on. What is left goes through the ring, and its completion calls `send_part`.
-priv fn send_with_file(mut w: Loop, slot: u64, move out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Fs } {
+/// Sends `out` and the file behind it, as far as the socket takes them now. The file's length when both
+/// are out and the connection goes on. What is left goes through the ring, and its completion calls
+/// `send_part`.
+priv fn send_with_file(mut w: Loop, slot: u64, move out: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net, std.sys.Fs } {
     w.conns[slot].part = std.mem.replace(mut w.res.part, Part {})
+    let len = w.conns[slot].part.end
     // The head does not wait for a turn of the ring.
     let n: u64 = if w.conns[slot].fd is .Some(fd) { std.sys.Net.send_from(fd, out, 0) ?? 0 } else { 0 }
     if n < out.len() {
         w.conns[slot].sent = n
         push_reply(mut w, slot, move out, n)
-        return false
+        return .None
     }
     pool_put(mut w.pool, move out)
-    if !send_part(mut w, slot) { return false }
-    if !w.conns[slot].last { return true }
+    if !send_part(mut w, slot) { return .None }
+    if !w.conns[slot].last { return .Some(len) }
     end_last(mut w, slot)
-    false
+    .None
 }
 
 /// Moves the next piece of the file of `slot` into the socket. True when the file is out. Otherwise a

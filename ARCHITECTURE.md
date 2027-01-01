@@ -1,8 +1,7 @@
 # Blud architecture
 
-Written against Blood v0.0.30 and checked with it. Phases 1 to 6 are in the code and measured (bench/RESULTS.md).
-What belongs to phase 7, files, is marked so: it ran in a prototype only. What is still open is marked **UNVERIFIED**
-and listed at the end.
+Written against Blood v0.0.30 and checked with it. Phases 1 to 7 are in the code and measured (bench/RESULTS.md).
+What is still open is marked **UNVERIFIED** and listed at the end.
 Paths without a prefix are in the Blood repository.
 
 ## 1. What we are up against
@@ -355,15 +354,23 @@ For the handler API itself:
 | Format the head per request | That is the cost we remove. |
 | Omit `Date` | RFC 9110 asks for it, and it costs a copy of 37 bytes. The rival sends it too. |
 
-**Files** (phase 7, prototype only). The directory is read once, before the server binds, into a table sorted by name. A
-request is only looked up there, so no path of a client reaches the file system, and nothing is opened or checked per
-request. Small files are copied from memory like any body, because up to about 48 KB the copy is as cheap as anything
-else. Larger ones go from the page cache into the socket with `sendfile`, right behind a `send` of the head. Both stay
-outside the ring: `std.sys.Uring` has no operation for it, and waiting a turn for the head costs more than the
-system calls. Only when the socket is full the ring takes a piece of 16 KB, because its `SEND` can wait for room. That
-also ends the connection's turn.
+**Files.** The directory is read once, before the server binds, into a table sorted by name. A request is only looked up
+there, so no path of a client reaches the file system, and nothing is opened or checked per request. Files up to 36 KiB
+are copied from memory like any body: around that size the copy and `sendfile` cost about the same. Larger ones go from
+the page cache into the socket with `sendfile`, right behind a `send` of the head. Both stay outside the ring:
+`std.sys.Uring` has no operation for it, and waiting a turn for the head costs more than the system calls. Only when the
+socket is full the ring takes a piece of 16 KB, because its `SEND` can wait for room. That also ends the connection's
+turn. So does about 1 MiB of files sent at once on one connection: without that bound, 8 clients that pipeline files of
+1 MiB kept `/` waiting 31 to 48 ms at the median, with it 3 ms.
 
-Median CPU ns per request at 64 connections (screening, 6 rounds of 0.5 s, 2.30 GHz Xeon, each in Blud's own event loop):
+Median server CPU ns per request as built, 64 connections (14 rounds, bench/RESULTS.md):
+
+| File | 16 KB | 40 KB | 56 KB | 100 KB | 240 KB |
+|---|---|---|---|---|---|
+| Copy from memory, twice | 6844 / 6561 | 11750 / 10758 | 14064 / 14600 | 23280 / 23552 | 55728 / 52456 |
+| `res.file` | 7152 | 10566 | 10630 | 12779 | 18409 |
+
+The way was chosen in a prototype, each in Blud's own event loop (screening, 6 rounds of 0.5 s, 2.30 GHz Xeon):
 
 | Way | 32 KB | 100 KB | 240 KB |
 |---|---|---|---|
@@ -387,12 +394,15 @@ buffer are answered before the send. Once 256 KiB of replies are queued, parsing
 A client that sends `Expect: 100-continue` gets its interim reply when its head is there and its body is not. That is
 the same rare branch in which chunked bodies start.
 
-Limits: head 16 KiB (431), body `max_body` 1 MiB (413), `max_conns` per worker, idle timeout `idle_secs`. Idle
-connections are swept on the first turn of a new second, after its completions: a worker with no traffic sleeps and
-sweeps at its next event, and sweeping first would reset the client whose request woke it. After a silence of
-more than a second the sweep waits for the next tick, woken by a half second `TIMEOUT`, because the requests that end
-the silence are still arriving. An expired connection is read once more before it is closed. A connection that waits
-for a helper is never idle.
+Limits: head 16 KiB (431), body `max_body` 1 MiB (413), `max_conns` per worker, idle timeout `idle_secs`. While a
+file is sent the timeout is 8 times that: a connection's time moves when a `SEND` of the ring completes, and on loopback
+`sendfile` moves about 1.2 MB between two of them.
+
+Idle connections are swept on the first turn of a new second, after its completions: a worker with no traffic sleeps and
+sweeps at its next event, and sweeping first would reset the client whose request woke it. After a silence of more than
+a second the sweep waits for the next tick, woken by a half second `TIMEOUT`, because the requests that end the silence
+are still arriving. An expired connection is read once more before it is closed. A connection that waits for a helper is
+never idle.
 
 ## 10. Failures
 
@@ -442,7 +452,8 @@ with its reply. A decoded parameter is a `str` of its own, which allocates above
 | 20 | A socket pattern or a ring of our own could bring another 10% | Does not hold, see section 1 |
 | 21 | A deriver can build the route table from the handlers of a module | Does not hold, see section 6 |
 | 22 | A library can provide `std.sys.Fs` to itself | Does not hold: the compiler refuses it, so a service that Blud uses is in the `needs` of its callers |
-| 23 | `sendfile` of `std` works on our non-blocking sockets and survives clients that leave | Holds in the prototype of phase 7 |
+| 23 | `sendfile` of `std` works on our non-blocking sockets and survives clients that leave | Holds: 300 clients that leave in the middle of 20 MB leave no descriptor behind (`bench/accept files`) |
+| 24 | Files cost requests without a file nothing | Holds within the noise (bench/RESULTS.md, phase 7) |
 
 Still **UNVERIFIED**:
 
@@ -450,4 +461,3 @@ Still **UNVERIFIED**:
 |---|---|---|
 | `pg` with a password (SCRAM) and with TLS, which need `crypto.awslc` and `tls.awslc` | When someone needs it | One connection thread behind a channel |
 | Blud runs in a container that allows the three io_uring calls, and fails cleanly in one that does not | First step of phase 8 | The fallback comes before everything else |
-| Phase 7 costs requests without a file nothing | Its benchmark. In 8 rounds of the prototype `/` took 2 to 9% more without pipelining, within the ranges, and the same with it | The reading loop of `pump` moves into the branch that sends files |

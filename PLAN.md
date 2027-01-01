@@ -17,7 +17,7 @@ Notation: "turn" is one pass of the event loop, "slot" is one connection's index
 | 5b | What applications still lacked | done |
 | 5c | First tagged release, with tests | done, except that the user has to create the tag |
 | 6 | The last percent: socket path, then parser and writer | done, both parts ended by their stop rules |
-| 7 | Files without a copy | next, specified, prototype ran |
+| 7 | Files without a copy | done |
 | 8 | Running where io_uring is blocked | outline |
 | 9 | A cheaper hand-over to helpers | outline |
 
