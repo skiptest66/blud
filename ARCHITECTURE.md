@@ -1,8 +1,8 @@
 # Blud architecture
 
-Written against Blood v0.0.30 source. No Blood code has been compiled yet. Everything that depends on the
-compiler is marked **UNVERIFIED** and listed at the end with the way to check it. Paths without a prefix are in
-the Blood repository.
+Written against Blood v0.0.30 and checked with it. Phase 1 runs and is measured (PROGRESS.md). Sections 6 and 7
+describe phase 2, which ran as a throwaway prototype. What is still open is marked **UNVERIFIED** and listed at the end.
+Paths without a prefix are in the Blood repository.
 
 ## 1. What we are up against
 
@@ -48,15 +48,26 @@ request, median [min-max] of 12 rounds. Uncommitted tree, `cc -O2`.
 An earlier run of 14 rounds agreed: `poll` and `reread` had the two lowest medians at 16 and 64 connections and
 with pipelining, and `mshot` had the lowest at 256. At 256 the ranges overlap widely, and `poll` has the lowest minimum.
 
+**Phase 1 against it** (another machine: 2.30 GHz Xeon, commit `dda2bfb`, 14 rounds, table in PROGRESS.md). For `GET /`
+Blud takes about half the CPU of `pkg/http` at 64 connections, with and without pipelining, 17% less at 16 and 11% less
+at 256, where the ranges overlap. It is within about 6% of the C floor at 16 and 64 connections.
+
+**Other patterns, screened on that machine** (8 rounds of 0.5 s, so a direction only, CPU ns per request):
+
+| Pattern | 64 conns | 256 conns |
+|---|---|---|
+| `reread` (ours) | 3408 [3125-3742] | 4571 [2928-10098] |
+| `reread-off`: one-shot poll only while idle | 3301 [2828-7426] | 5777 [2745-10082] |
+| `ep-batch`: edge-triggered `epoll` in phases | 3976 [3345-5812] | 4672 [3152-11131] |
+| `mshot-skip`: `mshot` without send completions | 5077 [4820-5459] | 4228 [3938-6381] |
+| `poll-sys`: poll, `recv`, `send` | 5520 [5284-5808] | 4404 [4148-6732] |
+
 What this means:
 
-- **Without pipelining the kernel takes about 5 to 10 microseconds per request.** With this socket pattern no
-  framework goes below that, so the gain to win there is the user-space part of `pkg/http`, which is unmeasured.
-  Expect a modest ratio.
-- **With 16 pipelined requests the kernel takes under 0.5 microseconds per request.** There our own code is most
-  of the cost, and a large ratio over `pkg/http` is possible.
+- **For small fixed replies the work is done.** What remains is the kernel's TCP path, and no pattern we have is clearly
+  cheaper. The remaining gains are where the reply takes work to make: JSON, large bodies, several cores.
 - Multishot receive, the usual "fast io_uring" advice and the first draft of this design, lost at three of four
-  loads. It may be the better choice for many connections, so phase 4 tries it again in the real server.
+  loads. At 256 connections every pattern lies inside the others' ranges.
 
 ## 2. Threads: one shared-nothing worker per core
 
@@ -75,13 +86,14 @@ is no atomic on the request path.
 | Alternative | Why it loses |
 |---|---|
 | `fork` on `std.tasks.PoolTasks` (what `pkg/grpc` and sharded `pkg/http` do) | Inside a live task scope every ring wait is sliced, with two more clock reads, and an empty `recv` costs an extra `fcntl`. Dedicated threads take the short path in both functions. |
-| One acceptor handing sockets to workers | A cross-thread hand-over per connection and a shared queue. It balances better with few connections. Phase 6 looks at that. |
+| One acceptor handing sockets to workers | A cross-thread hand-over per connection and a shared queue. It balances better with few connections. Phase 4 looks at that. |
 | One reactor plus a worker pool | Two thread hops per request. |
 
 The ring must be opened on the thread that uses it: `std.sys.Uring.open` sets `IORING_SETUP_SINGLE_ISSUER`.
 
-Limits that follow from `Thread.spawn`: `entry` captures nothing and may only use shareable, stateless services.
-So the application is a type parameter and builds its own state on the worker.
+Limits that follow from `Thread.spawn`: `entry` captures nothing, not even a callback, and may only use shareable
+services with stateless layers. So `serve` forwards the application's own worker function as the entry, and that function
+builds the worker's state (section 7).
 
 ## 3. Event loop and I/O pattern
 
@@ -117,13 +129,14 @@ instead of waiting for the poll. One `io_uring_enter` submits a whole turn's rep
 |---|---|
 | Multishot receive with provided buffers | Measured slower at 3 of 4 loads. `std` offers only `copy_buf_into`, a second copy. 128 buffers per ring fail with `ENOBUFS` under bursts. Backpressure needs cancel and re-arm. |
 | `std.sys.Poll` (`epoll`) with `send` | One more syscall per reply, slower in the table at every load. Planned as a fallback where io_uring is blocked. |
-| Our own ring binding | It could drop the completion of each `SEND`, poll only idle sockets and use fixed files. It needs `std.Unsafe`, which Blood refuses in fetched packages, so applications could not depend on Blud normally. Phase 4, only if the C probe shows over 10%. |
+| Our own ring binding | It could drop the completion of each `SEND`, poll only idle sockets and use fixed files. It needs `std.Unsafe`, which Blood refuses in fetched packages, so applications could not depend on Blud normally. Phase 6, only if the C probe shows over 10%. |
 | `SQPOLL` | Burns a core per ring. |
 
 The pattern lives in `worker.blood` alone. Parser, router and writer see only bytes, so it can be replaced.
 
 **Waiting.** `submit_and_wait(1)`. No `TIMEOUT` entries: `push_timeout` completes on any other completion, so it
-would have to be queued again every turn.
+would have to be queued again every turn. The one exception is a worker that ran out of descriptors: nothing else might
+wake it to accept again.
 
 ## 4. Connections and buffers
 
@@ -161,66 +174,69 @@ required, other header names and values are not validated.
 
 ## 6. Router (phase 2)
 
-Patterns without parameters go into an open-addressing hash table keyed by the path, hashed 8 bytes at a time.
-Patterns with parameters go into a segment tree in flat arrays. The static table is asked first. A match ends in a
-leaf with one route id per method, so 405 costs nothing extra. Everything is built once per worker at start and
-parameters are spans in a fixed array.
+One tree of path segments in flat arrays. The literal children of all nodes share one open-addressing hash table, keyed
+by parent and by the first 8 bytes of the segment, so the number of siblings does not matter. Segment ends come from a
+32-byte compare. A match ends in a leaf with one route id per method, so 405 costs nothing extra. The table is built
+once in `main`, copied to each worker and then only read. Parameters are spans in a fixed array.
 
-`match req.route() { HOME => .., USER => .. }` then lets the compiler build a jump table and inline the handlers.
+`match req.route() { HOME => .., USER => .. }` lets the compiler build a jump table and inline the handlers.
+
+In the prototype `GET /` in a table of 39 routes took 282 ns at depth 16, against 272 ns without a router (10 rounds,
+ranges overlap).
 
 | Alternative | Why it loses |
 |---|---|
+| A hash table for static paths in front of the tree | Saves a few lookups on long static paths, but every parameter route first pays for a miss, and it is a second structure. Phase 6 measures it. |
 | A table of stored `fn(Req, mut Res)` | An indirect call per request, and no inlining. Stored functions cannot capture or declare `needs`. |
-| A tree for everything | A 3-segment static path costs three searches instead of one hash and one compare. |
-| `std.Map` | A general hash that cannot use our padding for whole-word loads. It is simpler, so it replaces our table if the measured gain is noise. |
+| `std.Map` | A general hash that cannot use our padding for whole-word loads. |
 | Generating the match at compile time | The best end state. It needs a deriver, so it waits for phase 7. |
 
 ## 7. Handler API
 
 ```blood
-namespace hello
-
-const HOME: u32 = 0
-const USER: u32 = 1
-
-pub struct Hello {}
-
-impl blud.App for Hello {
-    fn routes(mut r: blud.Routes) {
-        r.get("/", HOME)
-        r.get("/users/{id}", USER)
-    }
-    fn start(_worker: u64) -> Self { Hello {} }
-    fn handle(mut _app: Self, req: blud.Req, mut res: blud.Res) {
+/// Runs on each worker's thread. Its locals are the worker's own state.
+priv fn worker(move w: blud.Worker) -> Result<(), std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+{
+    let hits: u64 = 0
+    w.run() { req, mut res =>
+        hits += 1
         match req.route() {
-            HOME => res.text("hello")
+            HOME => res.text("hello, request $hits")
             USER => res.text(req.param(0))
+            HOST => host(mut res)              // reads a file: `needs { std.sys.Fs }`
             _ => res.status(404)
         }
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live } {
-        try { blud.serve<Hello>(blud.Options { port: 8080, workers: 4 })?; 0 } catch {
-            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("blud: $path: ${kind.message()}"); 1 }
-        }
-    }
-}
+// in main: routes, then
+blud.serve(blud.Options { workers: 4 }, routes, worker)?
 ```
 
-The application is a type parameter on a trait, as `grpc.FastUnaryHandler` is (`pkg/grpc/reactor_server.blood`). The
-handler gets a borrowed request and writes the reply into the buffer that goes to the socket. `mut app` is the
-worker's private state, so counters, caches and scratch buffers need no lock.
+The application has one function per worker thread. It opens what the worker needs (a database connection, a cache, a
+scratch buffer), calls `run` with the handler, and closes it afterwards. The handler is a closure over those locals, gets
+a borrowed request and writes the reply into the buffer that goes to the socket. No lock, no type parameter, no trait.
 
-**Known cost:** Blood traits are pure. A method of an `impl` cannot declare `needs` (`docs/guide/effects.md`), so a
-handler cannot open a file, query a database or call `std.sys.Clock`. It can use its own state,
-`std.perf.now_ns()` and anything pure. For the first phases this is enough and keeps the hot path direct. Real
-applications need I/O, so phase 7 adds a second entry point over a `shareable service`.
+**Why this and not the trait of phase 1.** Trait methods in Blood are pure: a method of an `impl` cannot declare `needs`
+(`docs/guide/effects.md`), so a handler could not read a file or query a database. A callback literal inherits the `needs`
+of the function around it, so this handler can. What was checked with 0.0.30:
+
+- **It costs nothing measurable.** `GET /` at depth 16: trait 272 and 267 ns (the same binary twice), closure 269 ns (10
+  rounds). The handler becomes one well-predicted indirect call. `@inline(always)` down the chain removes the call and
+  gave 271 ns, so it is not used.
+- **A real database works.** A prototype opened a SQLite file with `bsqlite` once per worker and answered
+  `/items/{id}` from a query in the handler. `bsqlite.Database` is linear, and the compiler makes sure it is closed.
+- **Layers with state work too**, with a `provide` around `run` inside the worker function (tried with a service of our
+  own). `sql.Db` is a service of this kind. Providing one in `main` is refused, because a thread cannot reach it.
+
+**Known cost: a handler that blocks stops its worker.** All other connections of that worker wait for the query. Until
+phase 5 the answer is more workers than cores.
 
 | Alternative | Why it loses |
 |---|---|
-| `service App` with a layer, like `http.App` | It allows `needs`. But only stateless layers can enter a dedicated thread, so per-worker state would have no home, and whether the call is direct is UNVERIFIED. |
+| `trait App` with the application as a type parameter (phase 1) | No I/O in handlers, and two entry points once I/O is added. Same speed. |
+| `service App` with a layer, like `http.App` | It allows `needs`, but only stateless layers can enter a dedicated thread, so per-worker state would have no home. |
 | Return a `Response` value | Builds owned strings and then copies them into the wire buffer. |
 | Closures per route | Stored closures cannot capture, and each is an indirect call. |
 
@@ -232,10 +248,15 @@ applications need I/O, so phase 7 adds a second entry point over a `shareable se
 - **One buffer, one `SEND` per turn and connection**, also for pipelined requests.
 - **Framing is the writer's job.** The application passes a body and cannot set `Content-Length`. Each request gets
   exactly one reply: a second call is ignored, a missing one becomes a 500.
+- **Own headers** (phase 2) are collected as finished lines in one reused buffer. Control bytes in a value become spaces,
+  so a value cannot start a new header.
+- **Generated bodies** (phase 3) are written straight behind the head, and the length is filled in afterwards. JSON goes
+  through `std.Json.to_json` into the reply buffer, which the spike found 30% cheaper at depth 16 than `std.json.encode`
+  and a copy.
 
 | Alternative | Why it loses |
 |---|---|
-| Vectored send of head and body | `std.sys.Net.send_vectored2` is a syscall per reply outside the ring, and the ring binding has no vectored send. For small bodies the copy is cheaper than a second segment. Above 64 KiB it may win: phase 5. |
+| Vectored send of head and body | `std.sys.Net.send_vectored2` is a syscall per reply outside the ring, and the ring binding has no vectored send. For small bodies the copy is cheaper than a second segment. A body generated in place needs neither. |
 | Format the head per request | That is the cost we remove. |
 | Omit `Date` | RFC 9110 asks for it, and it costs a copy of 37 bytes. The rival sends it too. |
 
@@ -266,19 +287,27 @@ Receive buffer, reply pool, templates, router and slots are allocated at start o
 reached for the first time. `std.sys.Uring` moves our buffers and reuses its slot vectors. Checked with
 `std.perf.heap_allocs()`, which counts per thread.
 
-## 12. UNVERIFIED until a compiler is present
+## 12. Assumptions checked with Blood 0.0.30
 
-| # | Assumption | How to check | If it is wrong |
-|---|---|---|---|
-| 1 | `app.handle(..)` on a type parameter is a direct, inlinable call | `blood profile bench_app.main --fn answer_all --asm`: no call through a register | Move dispatch into the application's own loop, or use a service |
-| 2 | A generic function can be called inside a `Thread.spawn` entry as `worker_main<A>(move args)` | `blood check`. Precedent: `serve_unary_shards<H>` in `pkg/grpc` calls a generic worker inside `fork`, not inside `Thread.spawn` | Spawn from the application's `main` with a concrete closure |
-| 3 | `std.os.Fd` and the option struct are `std.Portable`, so a listener can move into a thread | `blood check`. `Channel<std.os.Fd>`, which needs the same bound, is used in `bench/io-uring` | Open the listeners on the workers and report errors through the join |
-| 4 | Trait functions without `self` are called as `App.start<A>(id)` | `blood check`. Precedent: `std.Default.default<T>()` in `std/num_tests.blood` | Pass a `make` function pointer to `serve` |
-| 5 | `req` may borrow `rx` while `res` is written and `app` is mutated in one call | `blood check`. They are separate locals, not fields of one borrowed struct | Pass offsets and the slice separately |
-| 6 | `Conn` with an `Option<std.os.Fd>` works in a `Vec` with `push` and replace | `blood check`. Precedent: `UnarySlot` in `pkg/grpc` | Keep the fds in their own `Vec` |
-| 7 | `requires to + 32 <= buf.len()` removes the bounds checks of the SIMD loads | `blood profile --static` and `--prove` | Accept one compare per load |
-| 8 | `@overflow(wrap)` and `@inline` have the expected effect across files of one package | `--asm` on `scan_head` | Put the helpers into one file |
-| 9 | `.` can be a workspace member beside nested members | `blood check` at the root | Move the library into `blud/` |
-| 10 | With dedicated threads and no pool, `submit_and_wait` and `recv_upto` take their short paths | `strace -f`: no `EXT_ARG` waits, no `fcntl` after an empty `recv` | Measure what it costs. Nothing else to do without our own ring |
-| 11 | No allocation per request inside `std.sys.Uring` and `recv_upto`, including the `WouldBlock` failure | `/allocs` in the benchmark app | Report it, and look at our own ring earlier |
-| 12 | Blud beats `pkg/http` at all | The benchmark plan in PLAN.md | Profile, then reorder the phases |
+| # | Assumption | Result |
+|---|---|---|
+| 1 | The handler call of phase 1 is direct | Holds: no call through a register after the parser in the disassembly. The closure of phase 2 is one indirect call, without a measurable cost |
+| 2 | A generic function can be called inside a `Thread.spawn` entry | Holds. No longer needed |
+| 3 | `std.os.Fd`, options and routes can move into a thread | Holds |
+| 4 | Trait functions without `self` are called as `App.start<A>(id)` | Holds. No longer needed |
+| 5 | `req` may borrow `rx` while `res` is written and worker state is mutated in one call | Holds |
+| 6 | `Conn` with an `Option<std.os.Fd>` works in a `Vec` | Holds. The `Vec` is linear and ends in `drain_with` |
+| 7 | `requires to + 32 <= buf.len()` removes the bounds checks of the SIMD loads | Partly: in each scan one compare before the first load and one per further 32 bytes remain |
+| 8 | Inlining works across files of one package | Holds: `scan_head` is inlined into its only caller |
+| 9 | `.` can be a workspace member beside nested members | Holds |
+| 10 | On dedicated threads `submit_and_wait` and `recv_upto` take their short paths | Holds (`strace`) |
+| 11 | No allocation per request | Holds: 0 over 100,000 requests |
+| 12 | Blud beats `pkg/http` | Holds for `GET /` with one worker, weakly at 256 connections |
+
+Still **UNVERIFIED**:
+
+| Assumption | How to check | If it is wrong |
+|---|---|---|
+| More workers than cores is good enough for handlers that block | Phase 5: a route that sleeps 5 ms beside a cheap one | Park the connection and run the slow part on other threads |
+| `pg` works inside a worker function. It needs `crypto` and `tls` layers, which the worker function would provide | Write the phase 5 example | One connection thread behind a channel |
+| `SO_REUSEPORT` balances well enough, and the lead over `pkg/http` holds with several workers | Phase 4 | One acceptor that hands sockets out |

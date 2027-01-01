@@ -12,8 +12,9 @@ Phase 1 is written: `blood check` passes, `blood lint` has no findings and the r
 |---|---|
 | 0 Toolchain and target number | done |
 | 1 One worker that serves HTTP | coded and reviewed, findings fixed. Acceptance 1 to 4 pass. Item 5, the benchmark, ran before the fixes |
-| 2 Routes, workers, lasting connections | specified |
-| 3 to 7 | outlined in PLAN.md |
+| 2 Routes, handlers that do I/O, lasting connections | in progress |
+| 3 JSON and large replies | specified |
+| 4 to 7 | outlined in PLAN.md |
 
 ## Done
 
@@ -25,8 +26,8 @@ Phase 1 is written: `blood check` passes, `blood lint` has no findings and the r
 
 ## Next
 
-1. Reviewer: check the `must` fix of phase 1.
-2. Owner: detail phase 2 from those numbers.
+1. Coder: phase 2, in the step order of PLAN.md. Then review, fixes and the benchmark against the phase 1 binary.
+2. Phase 3.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
@@ -197,6 +198,5 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 
 ## Open questions
 
-- Handlers cannot do I/O, because Blood trait methods cannot declare `needs`. Phase 7 plans a second entry point.
-  Should it come earlier?
+- A handler that blocks stalls its whole worker until phase 5. Does `pg` work inside a worker?
 - The items marked UNVERIFIED in ARCHITECTURE.md section 12.
