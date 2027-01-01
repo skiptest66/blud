@@ -156,19 +156,14 @@ curl -i http://127.0.0.1:8080/items/1                                # 200
 
 ## Using Blud from another project
 
-There is no release tag yet, so name a commit of this repository in the application's `package.blood`:
-
-```blood
-deps: [
-    Dep { name: "blud", source: .Git { url: "https://github.com/skiptest66/blud", rev: "FULL_SHA" }, caps: [.Clock, .Net, .Process, .Scheduler] }
-    Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }    // only if you use it
-]
+```sh
+blood pkg add github:skiptest66/blud@v0.1.0 --caps Clock,Net,Process,Scheduler
 ```
 
 Blud needs `.Process` to take over the two signals. A package that lists its own `caps` adds it there too.
 
-Then `blood pkg lock` and `blood build`. Blud alone is fetched, not what the examples need. A private repository also
-needs `gh auth setup-git`.
+Blud alone is fetched, not what the examples need. A commit works in place of the tag. While this repository is private,
+`gh auth setup-git` is needed too.
 
 ## JSON and large replies
 

@@ -3,6 +3,47 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### v0.1.0: after the phase 5b review fixes, commit afb2dad
+
+`prev` is 9093064, phase 5b before its review.
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 16 1     blud         14  6174 [5071-7700]         161923 [129841-197183]           164     1.00  103
+3 16 1     blud-again   14  6150 [5329-6844]         161750 [146075-187626]           167     1.00  103
+3 16 1     prev         14  6240 [4982-6801]         159740 [147014-200670]           181     1.00  103
+3 16 1     rival        14  7827 [6926-10618]        127729 [94157-144343]            192     1.00  103
+3 256 1    blud         14  3874 [3171-6166]         256328 [162125-310818]           1498    1.00  103
+3 256 1    blud-again   14  4822 [3353-8237]         204364 [121382-298134]           2007    0.99  103
+3 256 1    prev         14  3898 [3097-10740]        254680 [90423-322784]            1666    0.99  103
+3 256 1    rival        14  6083 [5658-7159]         162240 [137655-176677]           2358    0.99  103
+3 64 1     blud         14  3738 [3442-4655]         267138 [214768-290502]           388     1.00  103
+3 64 1     blud-again   14  3574 [3324-4399]         278122 [224007-300795]           358     1.00  103
+3 64 1     prev         14  3802 [3334-9834]         261168 [101660-299882]           438     1.00  103
+3 64 1     rival        14  6977 [6679-9258]         142478 [107992-147555]           772     1.00  103
+3 64 16    blud         14  303 [273-422]            3276957 [2370594-3661757]        491     1.00  103
+3 64 16    blud-again   14  306 [263-389]            3249240 [2568959-3804708]        539     1.00  103
+3 64 16    prev         14  286 [255-636]            3520320 [1572006-3925571]        457     1.00  103
+3 64 16    rival        14  537 [461-724]            1835659 [1381508-2170541]        916     1.00  103
+```
+
+At depth 16 `blud` was about 6% above `prev`, so that load ran again in another order:
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 16 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes
+3 64 16    prev         16  306 [266-510]            3274756 [1932895-3758017]        560     1.00  103
+3 64 16    blud         16  314 [277-422]            3188470 [2371595-3610986]        513     1.00  103
+3 64 16    prev-again   16  312 [272-584]            3178692 [1737597-3678710]        590     1.00  103
+3 64 16    blud-again   16  348 [270-509]            2898848 [1936135-3699422]        618     1.00  103
+```
+
+The fastest rounds of both are within 2%, but the medians of `blud` are again the higher ones. So a cost of a few percent
+at depth 16 is possible and not settled. The fixes stay: they bound what one client can take from the others. Against
+`pkg/http` the distance holds: about 46 to 49% less at 64 connections, about 44% less at depth 16 and 21% less at 16
+connections.
+
 ### Phase 5b, commit 9093064
 
 `prev` is 52c595f (phase 5 after its review).
