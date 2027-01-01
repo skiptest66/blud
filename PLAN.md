@@ -367,7 +367,7 @@ which need a connection that outlives its request.
 `body`: each scan split at every byte, the refusals of 5b, and `blood test --fuzz` against a slow reference for the
 chunk decoder and the router. A CI run of `blood check`, `blood lint`, `blood test` and `bench/accept`. Then
 `CHANGELOG`, the tag `v0.1.0`, and a check that `blood pkg add github:skiptest66/blud@v0.1.0` works from an empty
-directory. The licence is the one thing the user has to choose.
+directory. The licence is MIT (`LICENSE`), chosen by the user.
 
 **Phase 6: the last percent.** Two parts, each with its own stop rule.
 Socket path: add to `bench/probe.c` what `std.sys.Uring` lacks (fixed files, `SEND` without a completion on top of the
