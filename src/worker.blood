@@ -42,8 +42,8 @@ priv linear struct Loop {
     port: std.sync.Shared<Port>
     /// The poll for finished jobs is queued.
     waking: bool = false
-    /// The sweep of the last tick was put off.
-    late: bool = false
+    /// The ticks until the sweep that a silence put off, 0 if none did.
+    late: u64 = 0
     /// End at once, whatever is open.
     halt: bool = false
     /// Slots that are `lingering`.
@@ -125,7 +125,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
     loop {
         if !w.waking { w.waking = w.ring.is_empty() || arm_wake(mut w.ring[0], w.port) }
         // These wait for a later turn, and nothing else may wake the worker.
-        let tick = w.accepting < accepts || !w.waking || w.late || w.lingering > 0
+        let tick = w.accepting < accepts || !w.waking || w.late > 0 || w.lingering > 0
         if w.ring.is_empty() {
             match poll_wait(mut w, if tick { .Some(500_000_000u64) } else { .None }) { .Ok(_) => (), .Err(e) => return .Err(e) }
         } else {
@@ -173,10 +173,10 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
         w.handled = handled
         if !w.ring.is_empty() { w.ring[0].commit_cq() }
         if ticked {
-            // After a silence the requests that end it are still arriving: sweep a second later.
-            // Only once, because a handler may block for that long every time.
-            w.late = !w.late && w.now - before > 1
-            if !w.late { sweep(mut w, handle) }
+            // After a silence the requests that end it are still arriving: sweep at the second tick, as the next may
+            // be at once. Another silence does not put it off again: a handler may block for that long every time.
+            w.late = if w.late > 0 { w.late - 1 } else if w.now - before > 1 { 2 } else { 0 }
+            if w.late == 0 { sweep(mut w, handle) }
         }
         if w.helpers.due { call_due(mut w.helpers) }
         if w.res.draining && (w.halt || (w.live == 0 && w.listener is .None)) { return .Ok(()) }
