@@ -38,7 +38,8 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 1. The tag `v0.1.0` on commit `0e0406fb00fe`. This session may push branches but not tags (403), so the user creates it on
    GitHub. Then check `blood pkg add github:skiptest66/blud@v0.1.0` from an empty directory and name the tag in README.md.
    The same check with a commit in place of the tag passed: it fetched, built and answered.
-2. Phase 6, first the C probe of other socket patterns.
+2. Phase 6, user-space path: requests with ten headers, as browsers send. The socket path is closed: no pattern in the C
+   probe beat ours by the 10% of the stop rule (bench/RESULTS.md).
 
 ## Phase 5c
 

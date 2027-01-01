@@ -3,6 +3,31 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### Phase 6, socket patterns in the C probe
+
+`bench/probe.c reread+A+B`, on top of `reread`, which is Blud's pattern. Median CPU ns per request, 14 rounds of 0.7 s,
+Intel Xeon 2.30 GHz, 4 CPUs, Linux 6.18.44, server on CPU 0, client on 1-3. Two runs, each with `reread` twice:
+`bench/run.sh 14 0.7 "3 16 1;3 64 1;3 256 1;3 64 16" "reread=/tmp/blud/probe6 reread %P" "fixed=/tmp/blud/probe6 reread+fixed %P"` and so on.
+
+| Pattern | 16 | 64 | 256 | 64, 16 pipelined |
+|---|---|---|---|---|
+| `reread`, twice | 6782 / 6383 | 3956 / 3714 | 5250 / 4378 | 280 / 273 |
+| `fixed`: registered descriptors | 6374 | 3923 | 5138 | 282 |
+| `maccept`: multishot accept | 6862 | 3718 | 4129 | 280 |
+| `regring`: registered ring | 6443 | 4400 | 4792 | 289 |
+| `reread`, twice, second run | 6586 / 6304 | 3736 / 3612 | 3638 / 4166 | 286 / 318 |
+| `park`: one waiting ring `RECV`, no poll | 5968 | 4080 | 4050 | 316 |
+| `park+fixed+regring` | 6146 | 3868 | 4796 | 291 |
+| `fixed+regring+maccept` | 6194 | 3688 | 3670 | 294 |
+
+In screening (8 rounds of 0.5 s) `skip` (`SEND` without a completion), `recv` and `direct` (ring `RECV`), and `link`
+(`RECV` linked behind the `SEND`) were mostly slower, by up to 56% at 64 connections.
+
+- **No pattern is 10% below `reread` at two loads, so the stop rule holds: no ring of our own.** The best, `park`, is 5
+  to 9% lower at 16 connections and not at the others.
+- The read right after a `SEND` nearly always finds the next request (37 of 1037 reads per 1000 requests were empty).
+  `skip` gives that up, which fits its result.
+
 ### v0.1.0: after the phase 5b review fixes, commit afb2dad
 
 `prev` is 9093064, phase 5b before its review.

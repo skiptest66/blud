@@ -13,6 +13,18 @@
 //   reread    : `poll` without the TIMEOUT SQE and the clock reads
 //   reread-off: `reread`, but a socket is only polled while its re-read came back empty (one-shot POLL_ADD)
 //   ep-batch  : epoll-et in phases: recv all ready, send all, recv those again, wait only when all are empty
+//   reread+A+B: `reread` with the changes named, in any combination:
+//     skip    : SEND without a completion on success. There is no re-read after it: the multishot poll reports the
+//               next bytes. A report with POLLRDHUP is read to the end, as a close that arrived with the last bytes
+//               reports only once. A failed or short SEND still completes (MSG_WAITALL) and ends the connection
+//     recv    : a RECV SQE with MSG_DONTWAIT instead of recv(2), into a buffer per connection
+//     link    : recv, with the RECV linked after the SEND, so that its completion is the re-read
+//     park    : no poll; one RECV per connection waits for the bytes, queued when the SEND completes (with `link`:
+//               linked after it). `skip+park` needs `link`, or nothing would queue the next RECV
+//     fixed   : accepted descriptors are registered (one register call each), SEND and POLL use them
+//     direct  : recv, and accept into a direct descriptor, closed through the ring
+//     maccept : multishot accept
+//     regring : registered ring descriptor
 // Build: cc -O2 -o probe probe.c     Run: ./probe MODE PORT
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -37,14 +49,19 @@
 #define BUFSZ 16384u
 #define MAXFD 65536
 #define SLAB 65536
-enum { ACCEPT = 1, RECV, SEND, POLLIN_, TMO };
+#define NFILES 4096u
+enum { ACCEPT = 1, RECV, SEND, POLLIN_, TMO, READ_, CANCEL };
+enum { O_SKIP = 1, O_RECV = 2, O_LINK = 4, O_PARK = 8, O_FIXED = 16, O_DIRECT = 32, O_MACCEPT = 64, O_REGRING = 128 };
+static unsigned opt; // the O_ bits of a `reread+...` mode, 0 in every other mode
 
 static const char REPLY[] =
     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: Fri, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 2\r\n\r\nok";
 #define RLEN (sizeof REPLY - 1)
 
-static char *tx[MAXFD];
-static unsigned char busy[MAXFD];
+static char *tx[MAXFD], *rx[MAXFD];
+// busy: a SEND or RECV is in flight. again: the poll reported during it. gone: it reported that the client closed.
+// closing: its poll is being cancelled.
+static unsigned char busy[MAXFD], again[MAXFD], gone[MAXFD], closing[MAXFD];
 static char scratch[BUFSZ];
 
 static unsigned long enters, recvs, empties, sends_, reqs; // printed on SIGTERM
@@ -79,7 +96,8 @@ static int fill(int fd, unsigned k) {
     return k * RLEN;
 }
 
-static int rfd;
+static int rfd, efd; // efd: what io_uring_enter takes, the descriptor or its registered index
+static unsigned eflags = IORING_ENTER_GETEVENTS;
 static unsigned *sqh, *sqt, *cqh, *cqt, sqm, cqm, tail, pend;
 static struct io_uring_sqe *sqes;
 static struct io_uring_cqe *cqes;
@@ -102,6 +120,21 @@ static void ring_open(void) {
     pool = mmap(0, NBUF * BUFSZ, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     struct io_uring_buf_reg r = {.ring_addr = (unsigned long)br, .ring_entries = NBUF};
     if (syscall(SYS_io_uring_register, rfd, IORING_REGISTER_PBUF_RING, &r, 1)) die("pbuf ring");
+    efd = rfd;
+    if (opt & O_REGRING) {
+        struct io_uring_rsrc_update u = {.offset = -1u, .data = rfd};
+        if (syscall(SYS_io_uring_register, rfd, IORING_REGISTER_RING_FDS, &u, 1) != 1) die("ring fd");
+        efd = u.offset; eflags |= IORING_ENTER_REGISTERED_RING;
+    }
+    if (opt & (O_FIXED | O_DIRECT)) {
+        static int none[NFILES];
+        memset(none, -1, sizeof none);
+        if (syscall(SYS_io_uring_register, rfd, IORING_REGISTER_FILES, none, NFILES)) die("files");
+    }
+}
+static void set_file(unsigned slot, int fd) {
+    struct io_uring_files_update u = {.offset = slot, .fds = (unsigned long)&fd};
+    if (syscall(SYS_io_uring_register, rfd, IORING_REGISTER_FILES_UPDATE, &u, 1) != 1) die("files update");
 }
 static void give(unsigned short bid) {
     struct io_uring_buf *b = &br->bufs[brt & (NBUF - 1)];
@@ -111,7 +144,7 @@ static void enter(unsigned min) {
     enters++;
     __atomic_store_n(&br->tail, brt, __ATOMIC_RELEASE);
     __atomic_store_n(sqt, tail, __ATOMIC_RELEASE);
-    int rc = syscall(SYS_io_uring_enter, rfd, pend, min, IORING_ENTER_GETEVENTS, 0, 0);
+    int rc = syscall(SYS_io_uring_enter, efd, pend, min, eflags, 0, 0);
     if (rc < 0 && errno != EINTR) die("enter");
     pend = tail - __atomic_load_n(sqh, __ATOMIC_ACQUIRE);
 }
@@ -122,10 +155,27 @@ static struct io_uring_sqe *sqe(int op, int fd, unsigned long tag) {
     s->opcode = op; s->fd = fd; s->user_data = tag << 32 | (unsigned)fd; pend++;
     return s;
 }
-static void arm_accept(int l) { sqe(IORING_OP_ACCEPT, l, ACCEPT)->accept_flags = SOCK_NONBLOCK; }
+// An operation on a connection. With `fixed` or `direct`, `fd` is a slot of the registered table.
+static struct io_uring_sqe *conn_sqe(int op, int fd, unsigned long tag) {
+    struct io_uring_sqe *s = sqe(op, fd, tag);
+    if (opt & (O_FIXED | O_DIRECT)) s->flags = IOSQE_FIXED_FILE;
+    return s;
+}
+static void arm_accept(int l) {
+    struct io_uring_sqe *s = sqe(IORING_OP_ACCEPT, l, ACCEPT);
+    s->accept_flags = SOCK_NONBLOCK;
+    if (opt & O_MACCEPT) s->ioprio = IORING_ACCEPT_MULTISHOT;
+    if (opt & O_DIRECT) s->file_index = IORING_FILE_INDEX_ALLOC;
+}
 static void arm_recv(int fd) { struct io_uring_sqe *s = sqe(IORING_OP_RECV, fd, RECV); s->flags = IOSQE_BUFFER_SELECT; s->ioprio = IORING_RECV_MULTISHOT; }
-static void arm_poll(int fd) { struct io_uring_sqe *s = sqe(IORING_OP_POLL_ADD, fd, POLLIN_); s->len = IORING_POLL_ADD_MULTI; s->poll32_events = POLLIN | POLLRDHUP; }
-static void arm_send(int fd, int n) { struct io_uring_sqe *s = sqe(IORING_OP_SEND, fd, SEND); s->addr = (unsigned long)tx[fd]; s->len = n; s->msg_flags = MSG_NOSIGNAL; }
+static void arm_poll(int fd) { struct io_uring_sqe *s = conn_sqe(IORING_OP_POLL_ADD, fd, POLLIN_); s->len = IORING_POLL_ADD_MULTI; s->poll32_events = POLLIN | POLLRDHUP; }
+static struct io_uring_sqe *arm_send(int fd, int n) { struct io_uring_sqe *s = conn_sqe(IORING_OP_SEND, fd, SEND); s->addr = (unsigned long)tx[fd]; s->len = n; s->msg_flags = MSG_NOSIGNAL; return s; }
+static void arm_read(int fd) { // one RECV into the connection's own buffer
+    if (!rx[fd]) rx[fd] = malloc(BUFSZ);
+    struct io_uring_sqe *s = conn_sqe(IORING_OP_RECV, fd, READ_);
+    s->addr = (unsigned long)rx[fd]; s->len = BUFSZ; s->msg_flags = opt & O_PARK ? 0 : MSG_DONTWAIT;
+    busy[fd] = 1; again[fd] = 0;
+}
 
 static int rd(int fd) {
     int n = recv(fd, scratch, sizeof scratch, 0);
@@ -134,12 +184,31 @@ static int rd(int fd) {
 }
 static int oneshot;
 static void arm_poll1(int fd) { arm_poll(fd); sqes[(tail - 1) & sqm].len = 0; }
-static int drain(int fd) { // the `poll` mode read: returns 0 when the socket ended
+static void drop(int fd) { // nothing of the connection is pending any more
+    closing[fd] = busy[fd] = gone[fd] = 0;
+    if (opt & O_DIRECT) { struct io_uring_sqe *s = sqe(IORING_OP_CLOSE, 0, CANCEL); s->file_index = fd + 1; return; }
+    if (opt & O_FIXED) set_file(fd, -1);
+    close(fd);
+}
+static void hang_up(int fd) { // `shutdown` does not end a multishot poll: cancel it, and close when it has ended
+    if (closing[fd]) return;
+    if (oneshot || opt & O_PARK) { drop(fd); return; }
+    closing[fd] = 1;
+    sqe(IORING_OP_ASYNC_CANCEL, -1, CANCEL)->addr = (unsigned long)POLLIN_ << 32 | (unsigned)fd;
+}
+static void answer(int fd, const char *b, int n) { // queue the reply, and with `link` the read behind it
+    if (pend > SQN - 2) enter(0); // a link must be submitted whole
+    struct io_uring_sqe *s = arm_send(fd, fill(fd, heads(b, n)));
+    // Without a completion, a SEND must not wait in the kernel unless the next read waits behind it.
+    if (opt & O_SKIP) { s->flags |= IOSQE_CQE_SKIP_SUCCESS; s->msg_flags |= opt & O_LINK ? MSG_WAITALL : MSG_WAITALL | MSG_DONTWAIT; }
+    if (opt & O_LINK) { s->flags |= IOSQE_IO_LINK; s->msg_flags |= MSG_WAITALL; arm_read(fd); }
+    else busy[fd] = !(opt & O_SKIP);
+}
+static void drain(int fd) { // the `poll` mode read
     int n = rd(fd);
     if (oneshot && n < 0 && errno == EAGAIN) arm_poll1(fd);
-    if (n == 0 || (n < 0 && errno != EAGAIN)) return 0;
-    if (n > 0) { arm_send(fd, fill(fd, heads(scratch, n))); busy[fd] = 1; }
-    return 1;
+    if (n == 0 || (n < 0 && errno != EAGAIN)) hang_up(fd);
+    else if (n > 0) answer(fd, scratch, n);
 }
 
 enum { M_SEND, M_COUNT, M_SKIP, M_SYS, M_SPIN, M_BARE, M_OFF };
@@ -173,8 +242,11 @@ static void run_ring(int l, int polling, int how) {
             int op = c->user_data >> 32, fd = (int)c->user_data, res = c->res;
             if (op == TMO) tmo = 0;
             else if (op == ACCEPT) {
-                if (res >= 0) { if (oneshot) arm_poll1(res); else if (polling) arm_poll(res); else arm_recv(res); }
-                arm_accept(l);
+                if (res >= 0) {
+                    if (opt & O_FIXED) set_file(res, res);
+                    if (opt & O_PARK) arm_read(res); else if (oneshot) arm_poll1(res); else if (polling) arm_poll(res); else arm_recv(res);
+                }
+                if (!(c->flags & IORING_CQE_F_MORE)) arm_accept(l);
             } else if (op == RECV) {
                 if (res > 0) {
                     unsigned short bid = c->flags >> IORING_CQE_BUFFER_SHIFT;
@@ -185,13 +257,27 @@ static void run_ring(int l, int polling, int how) {
                 } else if (res != -ENOBUFS) { close(fd); continue; }
                 if (!(c->flags & IORING_CQE_F_MORE)) arm_recv(fd);
             } else if (op == POLLIN_) {
-                if (!oneshot && !(c->flags & IORING_CQE_F_MORE)) { close(fd); continue; }
+                if (!oneshot && !(c->flags & IORING_CQE_F_MORE)) { drop(fd); continue; }
+                if (closing[fd]) continue;
+                if (res > 0 && res & POLLRDHUP) gone[fd] = 1;
                 if (how == M_SYS) {
                     int n = rd(fd);
                     if (n > 0) reply(fd, fill(fd, heads(scratch, n)), M_SYS);
-                    else if (n == 0) shutdown(fd, SHUT_RDWR);
-                } else if (!busy[fd] && !drain(fd)) shutdown(fd, SHUT_RDWR);
-            } else if (op == SEND && polling) { busy[fd] = 0; drain(fd); }
+                    else if (n == 0) hang_up(fd);
+                } else if (opt & O_RECV) { if (busy[fd]) again[fd] = 1; else arm_read(fd); }
+                else if (!busy[fd]) do drain(fd); while (gone[fd] && !busy[fd] && !closing[fd]);
+            } else if (op == READ_) {
+                busy[fd] = 0;
+                if (closing[fd]) continue;
+                if (res > 0) { answer(fd, rx[fd], res); if (gone[fd] && !busy[fd]) arm_read(fd); }
+                else if (res != -EAGAIN) hang_up(fd);
+                else if (again[fd]) arm_read(fd);
+            } else if (op == SEND && polling) {
+                // With `skip` only a failure completes, and it silences a linked RECV. With `link` alone the
+                // linked RECV reports, cancelled if the SEND failed.
+                if (opt & O_SKIP) hang_up(fd);
+                else if (!(opt & O_LINK)) { busy[fd] = 0; if (opt & O_RECV) arm_read(fd); else drain(fd); }
+            }
         }
         __atomic_store_n(cqh, h, __ATOMIC_RELEASE);
     }
@@ -245,11 +331,25 @@ static void run_phases(int l) {
     }
 }
 
+static void set_options(char *names) {
+    static const char *const known[] = {"skip", "recv", "link", "park", "fixed", "direct", "maccept", "regring"};
+    for (char *w = strtok(names, "+"); w; w = strtok(0, "+")) {
+        unsigned i = 0;
+        while (i < 8 && strcmp(w, known[i])) i++;
+        if (i == 8) { fprintf(stderr, "unknown option %s\n", w); exit(2); }
+        opt |= 1u << i;
+    }
+    if (opt & (O_LINK | O_PARK | O_DIRECT)) opt |= O_RECV;
+    if (opt & O_DIRECT) opt &= ~O_FIXED;
+    if ((opt & (O_SKIP | O_PARK | O_LINK)) == (O_SKIP | O_PARK)) { fprintf(stderr, "skip+park needs link\n"); exit(2); }
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return fprintf(stderr, "usage: probe MODE PORT\n"), 2;
     int l = listener(atoi(argv[2]));
     signal(SIGTERM, bye);
     const char *m = argv[1];
+    if (!strncmp(m, "reread+", 7)) { set_options(argv[1] + 7); run_ring(l, 1, M_BARE); }
     if (!strcmp(m, "epoll")) run_epoll(l, 0);
     if (!strcmp(m, "epoll-et")) run_epoll(l, EPOLLET);
     if (!strcmp(m, "ep-batch")) run_phases(l);
