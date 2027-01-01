@@ -2,9 +2,6 @@
 
 ## Unreleased
 
-- A server with little to do makes fewer system calls on the ring: a request on a lasting connection takes one
-  `io_uring_enter` and one `recv` instead of two of each, and a connection with one request one wait instead of four.
-  Counted with `strace`; what this saves in CPU time is not settled yet.
 - New and quiet connections no longer wait behind busy ones on the ring: beside 256 busy ones a new one waits a median
   4 ms instead of 21.
 - A worker on the ring takes up to 32 new connections per turn instead of one: beside 256 busy ones 5000 new connections

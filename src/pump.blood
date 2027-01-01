@@ -23,14 +23,16 @@ priv fn pump(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { Io } 
     let sent: u64 = 0
     for _ in 0..READS_MAX {
         let .Some(file) = pump_once(mut w, slot, handle) else { return }
+        // What was not read yet is an event of the next turn.
+        if w.ring.is_empty() && !w.conns[slot].ready { return }
         sent += file
         if sent >= FILE_STEP { break }
     }
     if !resume_later(mut w, slot) { start_close(mut w, slot) }
 }
 
-/// Reads and answers what `slot` has, with one send at most. If that send is done and there may be more
-/// to read or answer, the length of the file that went with it.
+/// Reads and answers what `slot` has, with one send at most. If that send is done and the slot may be
+/// read on, the length of the file that went with it.
 priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Option<u64> needs { Io } {
     if w.conns[slot].lingering {
         discard(mut w, slot)
@@ -45,8 +47,6 @@ priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Optio
     }
     let ready = w.conns[slot].ready
     let reads: u64 = 0
-    // The last read took all there was, so what comes later is a new event.
-    let drained = false
     let eof = false
     let last = false
     let waits = had && w.conns[slot].body.step != .None
@@ -54,14 +54,12 @@ priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Optio
         if !ready {
             if reads >= READS_MAX && resume_later(mut w, slot) { break }
             // A multishot poll reports a new event, not remaining data, so read until none is left.
-            let from = w.rx.len()
             let got = read_some(w.conns, slot, mut w.rx)
             if got <= 0 {
                 eof = got < 0
                 break
             }
             reads += 1
-            drained = w.rx.len() - from < RECV_MAX
         }
         if waits {
             let status = more_body(mut w, slot)
@@ -98,10 +96,7 @@ priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Optio
         break
     }
     w.conns[slot].ready = ready
-    let file = settle(mut w, slot, had, reads > 0 && !had, last, eof)
-    // `epoll` is level-triggered. On the ring a short read took all there was, except for an end that came along.
-    if !ready && (w.ring.is_empty() || (drained && !w.conns[slot].hup)) { return .None }
-    file
+    settle(mut w, slot, had, reads > 0 && !had, last, eof)
 }
 
 /// Ends a `pump`: keeps the unfinished bytes of `rx` with the slot and sends what was answered.
@@ -131,7 +126,7 @@ priv fn settle(mut w: Loop, slot: u64, had: bool, started: bool, last: bool, eof
         w.conns[slot].gentle = std.mem.replace(mut w.res.rejected, false) || w.res.draining
         let fresh = pool_take(mut w.pool)
         let out = std.mem.replace(mut w.res.out, move fresh)
-        if w.ring.is_empty() || w.handled <= QUIET || w.res.part.fd != NO_FILE { return send_with_file(mut w, slot, move out) }
+        if w.ring.is_empty() || w.res.part.fd != NO_FILE { return send_with_file(mut w, slot, move out) }
         push_reply(mut w, slot, move out, 0)
     } else if eof || last {
         start_close(mut w, slot)

@@ -25,7 +25,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | merged and checked; all reviewed |
 | 11 Many connections | done, measured and reviewed, 11b too |
 | 12 A second machine, and arm64 | done, one run read |
-| 13 Quiet servers and short connections | written, `check.sh` passes on each commit. The stop rules wait for the runners |
+| 13 Quiet servers and short connections | measured on the runners: both changes missed their rules and are out |
 | 14 to 17 | outlined in PLAN.md |
 
 ## Done
@@ -47,46 +47,15 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. Phase 13 is coded. Its stop rules are still to be applied, on the runners. Then 14, 16, 17 and 15 of PLAN.md; the owner
-   details each first.
+2. What comes next is in PLAN.md: the owner plans it again from the numbers of the runners.
 
 Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
 
 ## Phase 13: quiet servers and short connections
 
-Three commits, each of which can be dropped from the top: the move to `src/pump.blood` with the `close` word of
-`bench/run.sh` and the check `check_end_with_request`, then the direct send after a quiet turn (`one`), then the read of a
-new connection before its poll (`two`). The stop rules of PLAN.md are not applied yet: this machine repeats to 20%, the
-GitHub runners to about 1%, so the loads run there. bench/RESULTS.md, "Phase 13", has what was counted and timed here.
-
-**Acceptance.** On each of the three commits:
-
-```text
-$ flock /tmp/blud/check.lock env OUT=/tmp/blud/chk_13 bench/check.sh
-...
-ok listed=0 picked=62 executed=62 passed=62 failed=0 skipped=0 refused=0
-ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=55 refused=0
-...
-ok  a request with the client's end in one segment: reply and close, on 20 new and 20 used connections
-...
-all passed  (49s to 56s)
-```
-
-1. `src/worker.blood` has 268, 274 and 274 lines after the three commits.
-2. The system calls match the plan's column on the ring, within 0.005. On `epoll` a closing request gave 0.26 and 0.57
-   `epoll_wait` and 1.23 and 1.36 `accept4`: both counts depend on how far the client is ahead of `strace`.
-3. Instructions per request at depth 16: commit 1 as before, `one` 72 fewer, `two` as `one`.
-4. Q and S ran once, table A not at all.
-
-A build of `one` without the `hup` condition fails `check_end_with_request` with a timeout.
-
-**Deviations.**
-- `worker.blood` had 401 lines after the fixes of phase 12, not 399, so the move leaves 268, not 266.
-- `bench/run.sh` refuses a load whose fourth or fifth word is wrong before it starts anything.
-- The module comment of `worker.blood` says "until the socket is empty" and "one send", as "until `WouldBlock`" and `SEND`
-  no longer hold.
-- While draining, a connection that `greet` closes at once reaches `arm_accept` from `finish_close`, and `accepted` then
-  calls `last_accept` too: one accept and cancel more than needed, by reading. The cases with a stop pass.
+Both changes saved less CPU on the runners than their rules asked (bench/RESULTS.md, "Phase 13") and were reverted: a direct
+send after a quiet turn, `4aa0a62`, and a read of a new connection before its poll, `4a7e8c9`. What stays: `src/pump.blood`,
+taken out of `worker.blood`, the `close` word of `bench/run.sh`, and a check for a request and the client's end in one segment.
 
 **To know for the next phase.**
 - Under callgrind the server leaves SIGTERM pending and does not end, `prev` too. Natively `check.sh` ends it by SIGTERM
