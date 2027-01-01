@@ -23,7 +23,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
 | 9 A cheaper hand-over to helpers | done, measured and reviewed, findings fixed |
 | 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | merged and checked; 10a and 10b reviewed, 10c not |
-| 11 Many connections | written, being measured; on branch `claude/friendly-galileo-a1e98v` |
+| 11 Many connections | done and measured, not reviewed |
 | 12 to 17 | outlined in PLAN.md |
 
 ## Done
@@ -45,11 +45,18 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. Phase 10: review of 10c, and whether CI ran `check_ipv6`.
-3. Phase 11. New connections wait 17 to 61 ms beside 256 busy ones on the ring (short probes), which may also explain the
-   p99 at 256 connections.
+2. Review of 10c and phase 11. Then phase 12 of PLAN.md, which the owner details first.
 
 Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
+
+## Phase 11 acceptance
+
+New connections beside 256 busy ones wait 4.1 ms instead of 20.9 (median), at the same CPU: bench/RESULTS.md. The stop rule
+holds: at most half the wait, and at no load of A are both medians more than 5% above both of `prev`.
+
+Different from PLAN.md: a round counts as missed by the arrivals that were due in its window and not by the nominal rate,
+because 450 Poisson arrivals spread by about 5%. The table has the range of the p99. The worker stops asking again after
+a wait that brought over 40 polls, which no test has reached, because this kernel brings 20.
 
 ## Phase 10 acceptance
 
@@ -57,8 +64,7 @@ Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
 review of 10a and 10b found one thing to fix: a worker, or all helpers, that ended with `Ok` stopped the server with success.
 Now `serve` fails. Old and new answered 8000 fuzzed inputs alike, except for 31; those looked at had no single `Host`.
 
-Not run: `addr6` on a kernel with IPv6, because this machine boots with `ipv6.disable=1`. A stand-in showed the request,
-`[::]` with `IPV6_V6ONLY` 0. `check_ipv6` in `bench/accept/limits.py` skips here.
+`addr6` ran on CI only: `::` answers on 127.0.0.1 and ::1. This machine boots with `ipv6.disable=1`, and the check skips here.
 
 10c takes 7 instructions more per turn of 2369 (callgrind, `GET /` at depth 1 on `epoll`), register spills in `pump_once`,
 over the 5 of the stop rule. Accepted: 0.3%, and phase 11 changes the loop around it.

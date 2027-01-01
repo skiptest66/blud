@@ -3,6 +3,115 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### Phase 11: many connections
+
+`prev` is the end of 10b (`4407ff2`), `blud` the same with the extra waits of phase 11, `rival` `pkg/http`, `noring` `blud` on
+`epoll`. Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44, nothing else running, 14 rounds of 0.7 s (screening 8 of
+0.5 s). Rows with `+` are a second client whose requests are due at a fixed rate; its latency runs from when each was due.
+
+**New connections beside 256 busy ones wait 4.1 ms instead of 20.9 in the median, and 12 instead of 34 at the p99** (B).
+`pkg/http` takes 28 and 63 ms. Connections that are quiet most of the time get their reply after 1.4 instead of 6.7 ms (C).
+
+**CPU per request is the same within the noise** (A). Less at 256 connections was expected, and did not show.
+
+```text
+# screening: counting all completions of the last turn, or only its polls
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+3 256 1    prev          8  6205 [3166-18974]        158244 [52147-315462]            2795    0.99  103         1566    994-6912        4992     0.0
+3 256 1    handled       8  4600 [3233-7547]         224276 [130074-308326]           1762    1.00  103         1171    1163-4608       2420     1.0
+3 256 1    polls         8  5858 [3517-20584]        169444 [44536-252551]            2728    0.99  103         1474    1612-20992      4480     0.0
+# A: one worker on CPU 0
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+3 16 1     prev         14  6828 [5784-7346]         146066 [135975-172681]           181     1.00  103         102     144-210         244      0.0
+3 16 1     blud         14  6662 [5858-9196]         150012 [108415-170504]           176     1.00  103         106     143-368         239      0.0
+3 16 1     prev-again   14  6976 [5836-7921]         143142 [126113-171137]           198     1.00  103         104     145-248         286      0.0
+3 16 1     blud-again   14  6976 [6235-7837]         142882 [127357-160291]           182     1.00  103         108     149-209         256      0.0
+3 256 1    prev         14  5237 [4175-9848]         190346 [101309-238628]           2316    0.99  103         1328    1461-3992       3679     1.4
+3 256 1    blud         14  4466 [3151-6954]         225220 [143151-316135]           1776    1.00  103         965     999-4096        2260     1.4
+3 256 1    prev-again   14  4372 [3276-6726]         228573 [147277-303583]           1959    1.00  103         995     1130-3503       4224     1.4
+3 256 1    blud-again   14  5192 [3615-10586]        191126 [94380-276177]            2320    1.00  103         1220    1526-6656       3242     1.4
+3 64 1     prev         14  4464 [3619-5679]         223890 [174905-275823]           604     1.00  103         266     322-877         913      1.4
+3 64 1     blud         14  4818 [3570-6285]         207846 [158772-279778]           514     1.00  103         262     310-925         685      0.0
+3 64 1     prev-again   14  4097 [3510-6286]         242282 [158662-284368]           442     1.00  103         250     297-657         706      0.0
+3 64 1     blud-again   14  4312 [3600-5764]         231350 [173228-277304]           471     1.00  103         266     347-846         706      1.4
+3 64 16    prev         14  331 [295-597]            3005752 [1636116-3385922]        685     0.99  103         319     398-2347        1407     2.9
+3 64 16    blud         14  352 [297-537]            2827741 [1853092-3366080]        679     0.99  103         325     431-1143        1310     2.9
+3 64 16    prev-again   14  330 [294-596]            3020474 [1678481-3386544]        530     1.00  103         328     401-978         1026     1.4
+3 64 16    blud-again   14  341 [284-549]            2928288 [1817399-3516585]        604     1.00  103         332     442-1689        991      1.4
+# B: beside 500 new connections per second, one request each
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+2 256 1    prev         14  4706 [3340-9012]         205553 [98853-295146]            2197    0.97  103         1116    1200-3705       4864     0.7
+2 256 1    prev+        14  -                        523 [517-560]                    34048   0.76  122         20864   22784-251648    39296    0.6
+2 256 1    blud         14  4304 [3416-10719]        228062 [78494-287665]            2073    0.98  103         1060    1235-3616       3312     1.4
+2 256 1    blud+        14  -                        518 [517-566]                    12160   0.77  122         4096    7680-392192     13824    1.1
+2 256 1    rival        14  6764 [5490-7961]         137352 [115031-173381]           2642    0.94  103         2050    2174-4608       3934     0.0
+2 256 1    rival+       14  -                        528 [520-607]                    62976   0.73  122         28032   29440-269568    67072    0.6
+2 256 1    noring       14  5008 [3548-9151]         203190 [109042-283163]           2538    1.00  103         1186    1601-3581       3562     1.4
+2 256 1    noring+      14  -                        518 [514-518]                    6656    0.78  122         2514    4096-12032      7936     1.1
+2 256 1    prev+        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+2 256 1    blud+        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 3
+2 256 1    rival+       rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+2 256 1    noring+      rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+# C: beside 64 connections that share 500 requests per second
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+2 256 1    prev         14  4706 [3349-6878]         211897 [144705-298124]           1858    1.00  103         1067    1151-5632       4352     0.7
+2 256 1    prev+        14  -                        519 [518-523]                    10240   0.78  103         6656    7424-32256      11776    1.1
+2 256 1    blud         14  4174 [3170-11763]        238956 [83775-314480]            1455    1.00  103         1022    1051-3400       1912     0.0
+2 256 1    blud+        14  -                        517 [514-520]                    2406    0.78  103         1406    1730-6144       2674     0.6
+2 256 1    rival        14  6856 [6023-9013]         145034 [109857-166210]           2760    1.00  103         1850    2129-5888       4864     0.0
+2 256 1    rival+       14  -                        519 [519-521]                    15232   0.78  103         10752   12288-20224     15616    0.6
+2 256 1    noring       14  4546 [3443-8034]         219188 [124359-289952]           2288    1.00  103         1100    1575-4352       3839     1.4
+2 256 1    noring+      14  -                        517 [514-518]                    3849    0.78  103         1492    2172-6144       4736     1.1
+2 256 1    prev+        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+2 256 1    blud+        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+2 256 1    rival+       rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+2 256 1    noring+      rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+```
+
+**The p99 on two cores at an equal rate** (D). At 200000 requests per second Blud is lower, 136 and 212 us against 313. At
+300000 `pkg/http` has the lower median, 236 against 344 and 314, in ranges that overlap. At 400000 the client itself was late in
+4 to 8 of 14 rounds, so that row says nothing about latency. By the rule of PLAN.md the matter is closed: the gap of the
+earlier tables came from unequal rates. Blud took 19 to 25% less CPU than `pkg/http` at 200000 and 300000.
+
+```text
+load           name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+2 256 1 200000 prev         14  5403 [4982-6055]         199999 [199836-200142]           249     1.08  103         28      87-1504         2620     0.0
+2 256 1 200000 blud         14  5412 [4725-5953]         199976 [199871-200238]           136     1.08  103         27      89-418          1585     0.0
+2 256 1 200000 blud-again   14  5378 [4928-5870]         200054 [199742-200141]           212     1.08  103         28      127-1832        1558     0.0
+2 256 1 200000 rival        14  7192 [6456-7773]         199976 [199699-200224]           313     1.44  103         30      68-7936         2756     0.0
+2 256 1 400000 prev         14  4574 [4031-4911]         399546 [392097-421464]           1926    1.83  103         72      146-42496       3331     0.0
+2 256 1 400000 blud         14  4486 [3943-4807]         399474 [398933-403695]           4352    1.79  103         76      517-32000       5376     0.0
+2 256 1 400000 blud-again   14  4484 [4065-5155]         399285 [379235-401324]           1830    1.77  103         53      152-56832       3512     0.0
+2 256 1 400000 rival        14  4938 [4826-4995]         399430 [398098-404390]           3048    1.98  103         314     408-22528       4150     0.0
+2 64 1 200000  prev         14  5129 [4699-5950]         199920 [199847-199952]           122     1.02  103         25      78-676          703      0.0
+2 64 1 200000  blud         14  5158 [4691-6270]         199932 [199795-199977]           124     1.04  103         25      79-417          384      0.0
+2 64 1 200000  blud-again   14  5430 [4357-6715]         199929 [199849-200035]           155     1.08  103         26      92-574          1410     0.0
+2 64 1 200000  rival        14  7048 [6761-7710]         199918 [199881-199963]           106     1.41  103         27      74-437          1101     0.0
+2 256 1 200000 prev         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+2 256 1 200000 blud         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+2 256 1 200000 blud-again   rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 2
+2 256 1 200000 rival        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+2 256 1 400000 prev         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 6
+2 256 1 400000 blud         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 8
+2 256 1 400000 blud-again   rate missed by over 2% in 1 of 14 rounds, lag p99 over 200 us in 7
+2 256 1 400000 rival        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 4
+2 64 1 200000  prev         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+2 64 1 200000  blud         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+2 64 1 200000  blud-again   rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+2 64 1 200000  rival        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+# again at 300000
+load           name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+2 256 1 300000 prev         14  4863 [4477-5556]         299800 [299657-300039]           382     1.46  103         38      160-8960        1606     0.0
+2 256 1 300000 blud         14  4822 [4127-5060]         299820 [282806-300105]           344     1.43  103         33      127-136448      1453     0.0
+2 256 1 300000 blud-again   14  4779 [4107-5441]         299840 [299517-300090]           314     1.44  103         34      142-3124        1169     0.0
+2 256 1 300000 rival        14  5941 [5573-6224]         299868 [299447-301362]           236     1.78  103         39      119-15360       1086     0.0
+2 256 1 300000 prev         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 5
+2 256 1 300000 blud         rate missed by over 2% in 1 of 14 rounds, lag p99 over 200 us in 2
+2 256 1 300000 blud-again   rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 4
+2 256 1 300000 rival        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 2
+== d took 69 s, load average 2.67 2.32 1.99
+```
+
 ### Phase 10: what the robustness changes cost
 
 `prev` is `71e00cf`, `blud` the merge of 10a and 10b. Two workers on CPUs 0-1, client on 2-3, 14 rounds of 0.5 s, quiet

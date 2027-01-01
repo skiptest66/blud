@@ -3,11 +3,11 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: before 1.0, phases 1 to 10 of [PLAN.md](PLAN.md).** Routes with path parameters, handlers that can do I/O,
+**State: before 1.0, phases 1 to 11 of [PLAN.md](PLAN.md).** Routes with path parameters, handlers that can do I/O,
 reply headers, an idle timeout, JSON in and out, large replies, several workers, helper threads for handlers that wait,
 decoded parameters and cookies, chunked request bodies, `Expect: 100-continue`, a graceful stop, files from a directory
 with ranges, limits on what clients can hold, counts of refusals and a fallback to `epoll` where io_uring is blocked
-run. IPv6 (`addr6`) is written and not yet run. [CHANGELOG.md](CHANGELOG.md) lists what came after v0.2.0. Measured
+run. [CHANGELOG.md](CHANGELOG.md) lists what came after v0.2.0. Measured
 against `pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Example
@@ -82,8 +82,8 @@ is too low for `max_conns`. A server that loses a worker, or all its helpers, dr
 their functions returned `Ok`.
 
 `addr6` is an IPv6 address and wins over `addr`: `blud.Options { addr6: .Some(std.sys.Ipv6Addr.UNSPECIFIED) }` is
-`[::]`, which takes IPv4 too, on one listener (`IPV6_V6ONLY` off). Not run: the development machine has no IPv6. There
-`bench/accept` only saw what is asked of the kernel, through a stand-in, and skips its IPv6 check.
+`[::]`, which takes IPv4 too, on one listener (`IPV6_V6ONLY` off). It ran on GitHub's runners only, because the development
+machine has no IPv6.
 
 A worker function says `needs { blud.Io }`: the group of services that Blud uses, today `std.sys.Net`, `Clock`, `Fs`,
 `Poll` and `Stdio`. What Blud needs later is added to the group, so the line stays. A function of your own that calls `serve` or

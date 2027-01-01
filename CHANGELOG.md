@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New and quiet connections no longer wait behind busy ones on the ring: 4.1 instead of 20.9 ms beside 256 busy ones.
 - Requests handed over with `Res.later` cost less CPU on a busy server: 22% less with 4 helpers and 37% less with 16, for
   a handler that returns at once, at 64 connections. Nothing changes in an application. A request that waits on an
   otherwise idle server costs a helper 6 to 7 us more.

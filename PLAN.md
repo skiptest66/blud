@@ -9,8 +9,8 @@ Notation: "turn" is one pass of the event loop, "slot" is one connection's index
 | Phase | What | State |
 |---|---|---|
 | 0 to 9 | Everything in v0.2.0, and a cheaper hand-over to helpers | done |
-| 10 | Robustness: 10a limits, 10b HTTP and the API, 10c what is left open | 10a and 10b in work |
-| 11 | Many connections: nobody waits behind the busy ones, and a client with a fixed rate | specified |
+| 10 | Robustness: 10a limits, 10b HTTP and the API, 10c what is left open | done |
+| 11 | Many connections: nobody waits behind the busy ones, and a client with a fixed rate | done |
 | 12 | A second machine, and arm64 | outline |
 | 13 | Quiet servers and short connections | outline |
 | 14 | Connections spread evenly over the workers | outline |
