@@ -207,7 +207,7 @@ Blood 0.0.30. Items 2 to 6 and 9 of phase 1 were tried in throwaway programs fir
 | 4 | Held in phase 1. The trait is gone |
 | 5 | Holds. `Req` borrows `rx` while `res` is written and the worker's locals are mutated in one call |
 | 6 | Holds, with a catch: `Vec<Conn>` takes `push` and `std.mem.replace`, but it is linear and must end in `drain_with`. `if x is .Some(f)` borrows, `match move x` consumes |
-| 9 A cheaper hand-over to helpers | screening |
+| 9 | Holds. `.` is a workspace member beside nested members |
 | 10 | Holds (`strace`): `io_uring_enter` with `GETEVENTS` and no `EXT_ARG`, no `fcntl` after an empty `recv` |
 | 11 | Holds: `/allocs` rose by 0 over 100,000 requests on 8 warm connections |
 | 1, 7, 8 | Not checked (they need the assembly) |
