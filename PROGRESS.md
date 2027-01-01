@@ -10,8 +10,8 @@ Phase 1 is written: `blood check` passes, `blood lint` has no findings and the r
 
 | Phase | State |
 |---|---|
-| 0 Toolchain and target number | toolchain works, `bench/rival` is written and builds. The real measurement is still to come |
-| 1 One worker that serves HTTP | coded, acceptance 1 to 4 pass. Not reviewed. Item 5, the benchmark, is still to run |
+| 0 Toolchain and target number | done |
+| 1 One worker that serves HTTP | coded, acceptance 1 to 4 pass. Item 5, the benchmark, ran. Review is running |
 | 2 Routes, workers, lasting connections | specified |
 | 3 to 7 | outlined in PLAN.md |
 
@@ -26,9 +26,7 @@ Phase 1 is written: `blood check` passes, `blood lint` has no findings and the r
 ## Next
 
 1. Reviewer: phase 1.
-2. Coordinator, on a quiet machine, the benchmark plan of PLAN.md: `floor`, `blud` and `rival` at the four loads.
-   It closes phase 0 and item 5 of phase 1.
-3. Owner: detail phase 2 from those numbers.
+2. Owner: detail phase 2 from those numbers.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
@@ -45,7 +43,7 @@ Blood 0.0.30. Items 2 to 6 and 9 were tried in throwaway programs first, and the
 | 10 | Holds (`strace`): `io_uring_enter` with `GETEVENTS` and no `EXT_ARG`, no `fcntl` after an empty `recv` |
 | 11 | Holds: `/allocs` rose by 0 over 100,000 requests on 8 warm connections |
 | 1, 7, 8 | Not checked (they need the assembly) |
-| 12 | Not measured |
+| 12 | Holds for `GET /` with one worker, weakly at 256 connections. See "Measured numbers" |
 
 ## Phase 1 acceptance
 
@@ -93,8 +91,7 @@ one connection:   io_uring_enter 10009   recvfrom 10028 (27 errors)
 
 So 1.0 and 1.0 per request on one connection, and under load 1.0 `recvfrom` and 0.02 `io_uring_enter`.
 
-Item 5 was only checked to complete. Two rounds are not a result, so no number is recorded:
-`bench/run.sh 2 0.7 "3 64 1;3 64 16" "blud=/tmp/blud/app %P 1"` exits 0 with a row for both loads.
+Item 5: see "Measured numbers".
 
 Also tried once by hand with throwaway scripts outside the repository, all without a crash: 200,000 pipelined
 requests read slowly; 2,000 replies of 100 KB pipelined, in order (this reaches the 256 KiB reply limit); resets
@@ -106,9 +103,43 @@ Not run: the "io_uring is unavailable" exit and a failing `Thread.spawn`.
 
 ## Measured numbers
 
-Blud: none. `pkg/http`: none.
+### Phase 1 against `pkg/http`, commit dda2bfb
 
-C probe only, as a reference for what the kernel costs. Intel Xeon 2.60 GHz, 4 virtual CPUs, Linux 6.18.44,
+Blood 0.0.30, `blood build` release defaults for both servers, no extra flags. `blud-again` is the same binary under a
+second name: the distance between the two rows is noise. Every reply is 103 bytes.
+
+```text
+$ bench/run.sh 14 0.7 "3 16 1;3 64 1;3 256 1;3 64 16" "floor=/tmp/blud/probe poll %P" \
+    "blud=/tmp/blud/app_p1 %P 1" "blud-again=/tmp/blud/app_p1 %P 1" "rival=/tmp/blud/rival %P"
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s
+load       name          n  cpu ns/request           requests/s                       p99 us
+3 16 1     floor        14  5812 [5114-6798]         172010 [149173-195500]           151
+3 16 1     blud         14  5622 [5395-7239]         178294 [138125-182897]           154
+3 16 1     blud-again   14  5720 [5344-5997]         174020 [166722-187090]           152
+3 16 1     rival        14  6886 [6445-8289]         144212 [120619-155132]           172
+3 256 1    floor        14  4282 [2908-6492]         233728 [151988-343775]           1798
+3 256 1    blud         14  5206 [3080-6468]         192710 [152468-329261]           1898
+3 256 1    blud-again   14  5136 [2869-11056]        190470 [89142-343508]            1868
+3 256 1    rival        14  5822 [5614-6536]         170793 [150781-176465]           2076
+3 64 1     floor        14  3446 [3062-8666]         290128 [115379-326531]           328
+3 64 1     blud         14  3610 [3154-6219]         273195 [160776-312459]           418
+3 64 1     blud-again   14  3418 [3226-4081]         291546 [241509-309889]           297
+3 64 1     rival        14  6574 [6215-6988]         151374 [141024-158565]           690
+3 64 16    floor        14  255 [231-332]            3914066 [3056490-4332556]        399
+3 64 16    blud         14  270 [235-352]            3698398 [2843532-4196099]        451
+3 64 16    blud-again   14  273 [243-374]            3635604 [2638390-4108054]        396
+3 64 16    rival        14  536 [470-574]            1846812 [1757646-2095124]        882
+```
+
+- Median CPU per request, Blud against the rival: about half at 64 connections, with and without pipelining, and 17%
+  less at 16 connections.
+- At 256 connections the median is 11% lower, but the ranges overlap widely. Treat that one as weak.
+- Blud is within about 6% of the C floor except at 256 connections. There is little user-space time left to win with
+  this reply, so the socket pattern is now most of the cost.
+
+### C probe, earlier machine
+
+A reference for what the kernel costs. Intel Xeon 2.60 GHz, 4 virtual CPUs, Linux 6.18.44,
 loopback, server on CPU 0, client on CPUs 1-3, `cc -O2`, before the first commit, 12 interleaved rounds of 0.7 s:
 pattern `reread` takes 5880 ns CPU per request [5283-14564] at 64 connections and 442 ns [397-654] with 16 pipelined.
 Full table and command: ARCHITECTURE.md section 1.
@@ -144,7 +175,6 @@ Spread between rounds is up to 2-3x on this shared machine. Treat any single run
 
 ## Open questions
 
-- How large is the user-space share of `pkg/http`? It decides whether phase 3 or phase 4 comes first (phase 0).
 - Handlers cannot do I/O, because Blood trait methods cannot declare `needs`. Phase 7 plans a second entry point.
   Should it come earlier?
 - The items marked UNVERIFIED in ARCHITECTURE.md section 12.
