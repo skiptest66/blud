@@ -1,0 +1,196 @@
+/// The head parser: what it takes from a head, what it refuses, and that neither depends on where
+/// the reads were split.
+namespace blud
+
+priv const LIMIT: u64 = 1_048_576
+
+/// The status that refuses the bytes, 0 if more are needed, 200 for a whole head.
+priv fn verdict(data: [u8], stale: [u8], max_body: u64) -> u16 {
+    let buf = padded(data, stale)
+    match scan_head(buf.view_of(), 0, data.len(), max_body) {
+        .Done { .. } => 200
+        .More => 0
+        .Bad { status } => status
+    }
+}
+
+/// Whole requests heads, one of each method and shape.
+priv fn good_heads() -> Vec<str> {
+    [
+        "GET / HTTP/1.1\r\n\r\n",
+        "GET /a/b?q=1&r=%20 HTTP/1.1\r\nHost: x\r\nX-P: 1\r\n\r\n",
+        "HEAD /h HTTP/1.0\r\nHost: x\r\n\r\n",
+        "POST /p HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n",
+        "PUT /a-path-that-is-much-longer-than-one-vector-of-32-bytes-xxxxxxxxxxxx?and=a+query HTTP/1.1\r\n\r\n",
+        "DELETE /d HTTP/1.1\r\ncontent-LENGTH:  12 \r\n\r\n",
+        "PATCH /d HTTP/1.1\r\nTransfer-Encoding:\tChunked \r\nContentious: yes\r\n\r\n",
+        "OPTIONS /o HTTP/1.1\r\nTransfer-Encoding-Hint: gzip\r\nConnection: close\r\n\r\n",
+    ]
+}
+
+test "a head split at any byte asks for more, and the whole of it parses, at every alignment" {
+    for head in good_heads() {
+        // The padding moves every later line end through all 32 lanes of a vector load.
+        for pad in 0..33u64 {
+            let text = std.bytes.Bytes.new()
+            text.push_str(head[0..head.len() - 2])
+            text.push_str("X-Pad: ${std.text.repeat("a", pad)}\r\n\r\n")
+            let wire = text.view_of()
+            for k in 0..wire.len() {
+                assert verdict(wire[0..k], wire[k..wire.len()], LIMIT) == 0
+            }
+            let buf = padded(wire, "GET")
+            let .Done { end, .. } = scan_head(buf.view_of(), 0, wire.len(), LIMIT) else { assert false; return }
+            assert end == wire.len()
+        }
+    }
+}
+
+test "a head gives its method, target, version, length and headers" {
+    let wire = "junkPOST /a/b?x=1?y HTTP/1.0\r\nHost:  h \r\nContent-Length: 7\r\nX-P:\t\r\nX-P: second\r\n\r\n"
+    let buf = padded(wire)
+    let .Done { head, end } = scan_head(buf.view_of(), 4, wire.len(), LIMIT) else { assert false; return }
+    assert end == wire.len()
+    assert head.method == Method.Post
+    assert head.minor == 0 && !head.keep_alive
+    assert head.body_len == 7
+    let at = head.target.off.to_u64()
+    assert std.bytes.eq(buf.view_of()[at..at + head.target.len.to_u64()], "/a/b?x=1?y")
+    assert head.path_len == 4
+    let .Some(host) = find_header(buf.view_of(), head, "host") else { assert false; return }
+    assert std.bytes.eq(host, "h")
+    // The first of two, also when it is empty.
+    let .Some(first) = find_header(buf.view_of(), head, "x-p") else { assert false; return }
+    assert first.is_empty()
+    assert find_header(buf.view_of(), head, "x") is .None
+    assert find_header(buf.view_of(), head, "content") is .None
+}
+
+test "keep-alive is the default of HTTP/1.1, unless a Connection header names close" {
+    for (line, keep) in [
+        ("X: y", true), ("Connection: keep-alive", true), ("Connection: close", false), ("CONNECTION: CLOSE", false),
+        ("Connection: keep-alive, Close", false), ("Connection: close ,x", false), ("Connection: closed", true),
+        ("Connection: close\r\nConnection: keep-alive", false), ("Connection-Id: close", true),
+    ] {
+        let wire = "GET / HTTP/1.1\r\n$line\r\n\r\n"
+        let buf = padded(wire)
+        let .Done { head, .. } = scan_head(buf.view_of(), 0, wire.len(), LIMIT) else { assert false; return }
+        std.test.assert_eq(line, head.keep_alive, keep)
+    }
+}
+
+/// Request lines and header lines that must never be accepted, and the status each gets. Nothing
+/// is judged before 18 bytes are there, or 11 from the version on.
+priv fn bad_heads() -> Vec<(str, u16)> {
+    let fields: Vec<(str, u16)> = [
+        ("Content-Length: 1\r\nContent-Length: 1", 400), ("Content-Length: 1, 1", 400), ("Content-Length:", 400),
+        ("Content-Length: +1", 400), ("Content-Length: -1", 400), ("Content-Length: 0x1", 400),
+        ("Content-Length: 00000000000000000001", 400), ("Content-Length : 5", 400), ("Content-Length\t: 5", 400),
+        ("Content-Length;: 5", 400), ("Content-Length: 1048577", 413), ("Content-Length: 9999999999999999999", 413),
+        ("Transfer-Encoding: chunked\r\nContent-Length: 5", 400), ("Content-Length: 5\r\nTransfer-Encoding: chunked", 400),
+        ("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", 400),
+        ("Transfer-Encoding: chunked\r\nTransfer-Encoding: identity", 400),
+        ("Transfer-Encoding: identity\r\nContent-Length: 5", 400), ("Transfer-Encoding : chunked", 400),
+        ("Transfer-Encoding\u{a0}: chunked", 400), ("Transfer-Encoding;: chunked", 400),
+        ("Transfer-Encoding:\r\n chunked", 400), ("Transfer-Encoding: \x0bchunked", 400),
+        ("Transfer-Encoding: identity", 501), ("Transfer-Encoding: gzip, chunked", 501),
+        ("Transfer-Encoding: chunked, chunked", 501), ("Transfer-Encoding: chunked;q=1", 501),
+        ("Transfer-Encoding: xchunked", 501), ("Transfer-Encoding:", 501), ("Connection : close", 400),
+        ("X: y\n", 400), ("X: a\rb", 400), ("X: a\x00b", 400), ("X: a\x7f\x01", 400), (" X: y", 400), ("X: y\r\n\tfolded", 400),
+    ]
+    let all: Vec<(str, u16)> = [
+        ("GET / HTTP/1.1\nHost: x\n\n", 400), ("GET / HTTP/1.1\r\rX: y\r\n\r\n", 400), ("GET / HTTP/1.1 \r\n\r\n", 400),
+        ("GET  / HTTP/1.1\r\n\r\n", 400), ("GET x HTTP/1.1\r\n\r\n", 400), ("GET /a\tb HTTP/1.1\r\n\r\n", 400),
+        ("GET /a\x00 HTTP/1.1\r\n\r\n", 400), ("GET / HTTP/1.2\r\n\r\n", 505), ("GET / HTTP/2.0\r\n\r\n", 505),
+        ("GET / http/1.1\r\n\r\n", 505), ("get / HTTP/1.1\r\n\r\n", 501), ("TRACE / HTTP/1.1\r\n\r\n", 501),
+        ("GETS / HTTP/1.1\r\n\r\n", 501), ("\r\nGET / HTTP/1.1\r\n\r\n", 501),
+        ("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 400),
+    ]
+    for (line, status) in fields { all.push(("POST / HTTP/1.1\r\n$line\r\n\r\n", status)) }
+    all
+}
+
+test "a refused head gets its status, whole or cut anywhere" {
+    for (head, status) in bad_heads() {
+        std.test.assert_eq(head, verdict(head, "", LIMIT), status)
+        let wire = std.bytes.of_str(head)
+        for k in 0..wire.len() {
+            let early = verdict(wire[0..k], wire[k..wire.len()], LIMIT)
+            std.test.assert_eq("$head cut at $k", early == 0 || early == status, true)
+        }
+    }
+}
+
+test "max_body bounds the length, and a length that marks a chunked body is never taken" {
+    let any: u64 = std.u64.MAX
+    let cases: Vec<(str, u64, u16)> = [
+        ("10", 10, 200), ("11", 10, 413), ("0", 0, 200), ("1", 0, 413), ("4611686018427387903", any, 200),
+        ("4611686018427387904", any, 413), ("9999999999999999999", any, 413),
+    ]
+    for (length, max_body, status) in cases {
+        let head = "POST / HTTP/1.1\r\nContent-Length: $length\r\n\r\n"
+        std.test.assert_eq(length, verdict(head, "", max_body), status)
+    }
+}
+
+test "a head may take 16 KiB, whole or unfinished" {
+    let start = "GET / HTTP/1.1\r\nX-P: "
+    let fill = std.text.repeat("a", 16_384 - start.len() - 4)
+    assert serve_cut("$start$fill\r\n\r\n", []).starts_with("HTTP/1.1 200 ")
+    assert refused_with(serve_cut("${start}a$fill\r\n\r\n", []), 431)
+    assert refused_with(serve_cut("$start$fill$fill", []), 431)
+    assert serve_cut("$start$fill", []) == ""
+}
+
+test "pipelined requests split at any byte are answered as in one piece" {
+    let wire = std.text.join([
+        "GET /a?b HTTP/1.1\r\nX-P: one\r\n\r\n",
+        "POST /p HTTP/1.1\r\nContent-Length: 11\r\n\r\nhello world",
+        "HEAD /h HTTP/1.1\r\n\r\n",
+        "DELETE /a-path-longer-than-one-vector-of-32-bytes-to-cross-it HTTP/1.1\r\n\r\n",
+        "GET /last HTTP/1.1\r\nConnection: close\r\n\r\nGET /never HTTP/1.1\r\n\r\n",
+    ], "")
+    let want = serve_cut(wire, [])
+    assert want.starts_with("${ok_reply("/a?b|one|")}${ok_reply("/p?||hello world")}HTTP/1.1 200 ")
+    assert want.contains("/last?||") && !want.contains("/never")
+    for k in 1..wire.len() { std.test.assert_eq("cut at $k", serve_cut(wire, [k]) == want, true) }
+    assert serve_bytewise(wire) == want
+}
+
+/// Bytes that matter to the parser.
+priv const SHARP: [u8; 16] = ['\r', '\n', 0, '\t', ' ', ':', ';', ',', '/', '?', '0', 'a', 'Z', '-', 0x7f, 0xff]
+
+/// A request put together from plausible parts, then damaged in a few places.
+priv fn damaged(mut t: std.Tape) -> Vec<u8> {
+    let methods = ["GET", "POST", "PUT", "HEAD", "DELETE", "PATCH", "OPTIONS", "BREW"]
+    let lines = [
+        "Host: x", "Content-Length: 3", "Content-Length: 99999999999", "Transfer-Encoding: chunked",
+        "Transfer-Encoding: gzip", "Connection: close", "Expect: 100-continue", "Cookie: a=1", "Transfer-Encoding",
+        "connectionXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX: y",
+    ]
+    let text = "${methods[t.pick(8)]} /${std.text.repeat("p", t.pick(70))} HTTP/1.1\r\n"
+    for _ in 0..t.pick(5) { text.push("${lines[t.pick(10)]}\r\n") }
+    text.push("\r\nabc")
+    let wire = std.bytes.of_str(text)
+    for _ in 0..t.pick(4) {
+        let at = t.pick(wire.len())
+        wire[at] = SHARP[t.pick(16)]
+    }
+    wire.truncate(t.pick(wire.len() + 1))
+    wire
+}
+
+test "no bytes trap the parser, and a prefix never contradicts the whole" (seed: u64, mut t: std.Tape) {
+    let wire = damaged(mut t)
+    let cut = t.pick(wire.len() + 1)
+    let full = verdict(wire.view_of(), "", 100)
+    let early = verdict(wire[0..cut], wire[cut..wire.len()], 100)
+    if full == 200 {
+        let buf = padded(wire.view_of())
+        let .Done { end, .. } = scan_head(buf.view_of(), 0, wire.len(), 100) else { assert false; return }
+        assert early == if cut < end { 0 } else { 200 }
+    } else {
+        assert early == 0 || early == full
+    }
+    let _ = serve_cut(wire.view_of(), [cut], 100)
+}

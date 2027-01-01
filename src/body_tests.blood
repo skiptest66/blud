@@ -1,0 +1,118 @@
+/// `write` and `json_of`: bodies written behind their head, whose length is filled in afterwards.
+namespace blud
+
+@derive(std.Json)
+priv struct Doc {
+    pub name: str
+    pub items: Vec<u64>
+}
+
+priv fn doc(items: u64) -> Doc {
+    let list: Vec<u64> = []
+    for i in 0..items { list.push(i * 1_000_003) }
+    Doc { name: "é\"\n", items: list }
+}
+
+/// A blank of ten spaces with the length right-aligned over its end, behind the template's own one.
+priv fn blank(length: u64) -> str {
+    let digits = "$length"
+    "Content-Length: ${std.text.repeat(" ", 10 - digits.len())}$digits\r\n"
+}
+
+test "write sends what the closure appends, with its length over a blank" {
+    let sent = written(GET) { _, mut res => res.write(200, "text/plain") { mut out => out.push_str("hello") } }
+    std.test.assert_eq_str("200", sent, whole("200 OK", "Content-Type: text/plain\r\nContent-Length:          5\r\n", "hello"))
+    let other = written(GET) { _, mut res =>
+        res.header("X-A", "1")
+        res.write(404, "text/csv") { mut out =>
+            out.push_str("a,")
+            out.push_str("b")
+        }
+        res.text("ignored")
+    }
+    std.test.assert_eq_str("404", other, whole("404 Not Found", "Content-Type: text/csv\r\n${blank(3)}X-A: 1\r\n", "a,b"))
+    let empty = written(GET) { _, mut res => res.write(200, "text/x") { _ => () } }
+    std.test.assert_eq_str("empty", empty, whole("200 OK", "Content-Type: text/x\r\n${blank(0)}"))
+    let big = written(GET) { _, mut res => res.write(200, "text/x") { mut out => out.push_str(std.text.repeat("x", 100_000)) } }
+    assert big == whole("200 OK", "Content-Type: text/x\r\n${blank(100_000)}", std.text.repeat("x", 100_000))
+}
+
+test "write drops the body of HEAD, 204 and 304, and says close on a closing connection" {
+    let head = written(HEAD) { _, mut res => res.write(200, "text/x") { mut out => out.push_str("hello") } }
+    std.test.assert_eq_str("head", head, whole("200 OK", "Content-Type: text/x\r\n${blank(5)}"))
+    let none = written(GET) { _, mut res => res.write(204, "text/x") { mut out => out.push_str("hello") } }
+    std.test.assert_eq_str("204", none, whole("204 No Content", ""))
+    let cached = written(GET) { _, mut res => res.write(304, "text/x") { mut out => out.push_str("hello") } }
+    std.test.assert_eq_str("304", cached, whole("304 Not Modified", ""))
+    let closing = written("GET / HTTP/1.0") { _, mut res => res.write(200, "text/plain") { mut out => out.push_str("hi") } }
+    std.test.assert_eq_str("close", closing, whole("200 OK", "Content-Type: text/plain\r\nConnection: close\r\n${blank(2)}", "hi"))
+}
+
+test "a write closure that takes bytes away gets a 500, a close and nothing else on the wire" {
+    let broken = whole("500 Internal Server Error", "Connection: close\r\nContent-Length: 0\r\n")
+    let wire = "GET /first HTTP/1.1\r\n\r\nGET /broken HTTP/1.1\r\n\r\nGET /never HTTP/1.1\r\n\r\n"
+    for damage in 0..4u64 {
+        let buf = padded(wire)
+        let res = res_new(false)
+        let (_, close, _) = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { req, mut out =>
+            if !std.bytes.eq(req.path(), "/broken") { return out.text("ok") }
+            out.write(200, "text/plain") { mut body =>
+                // Clear, write more than was there, cut into the head, or keep only how a reply starts.
+                match damage {
+                    0 => body.clear()
+                    1 => { body.clear(); body.push_str(std.text.repeat("x", 1_000)) }
+                    2 => body.truncate(body.len() - 3)
+                    _ => { body.clear(); body.push_str("HTTP/1.1 ${std.text.repeat("y", 1_000)}") }
+                }
+            }
+            out.text("ignored")
+        }
+        assert close
+        std.test.assert_eq_str("damage $damage", replies(res), broken)
+    }
+}
+
+test "json_of gives the encoded value and its length, whether values grow or shrink" {
+    let sizes: [u64; 9] = [1, 2_000, 0, 5_000, 5_000, 3, 500, 0, 40]
+    let res = res_new(false)
+    let want = ""
+    let wire = "GET / HTTP/1.1\r\n\r\n"
+    let buf = padded(wire)
+    for items in sizes {
+        let _ = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { _, mut out => out.json_of(200, doc(items)) }
+        let body = std.json.encode(doc(items))
+        want.push(whole("200 OK", "Content-Type: application/json\r\n${blank(body.len())}", body))
+    }
+    // All replies are queued in one buffer: none may move or cut another.
+    assert replies(res) == want
+}
+
+test "json_of with another status, HEAD, 204, headers and close" {
+    let body = std.json.encode(doc(3))
+    let typed_json = "Content-Type: application/json\r\n"
+    let made = written(GET) { _, mut res =>
+        res.header("Location", "/d/1")
+        res.json_of(201, doc(3))
+        res.json_of(200, doc(1))
+    }
+    std.test.assert_eq_str("201", made, whole("201 Created", "$typed_json${blank(body.len())}Location: /d/1\r\n", body))
+    let head = written(HEAD) { _, mut res => res.json_of(200, doc(3)) }
+    std.test.assert_eq_str("head", head, whole("200 OK", "$typed_json${blank(body.len())}"))
+    let none = written(GET) { _, mut res => res.json_of(204, doc(3)) }
+    std.test.assert_eq_str("204", none, whole("204 No Content", ""))
+    let closing = written("GET / HTTP/1.1\r\nConnection: close") { _, mut res => res.json_of(200, doc(3)) }
+    std.test.assert_eq_str("close", closing, whole("200 OK", "${typed_json}Connection: close\r\n${blank(body.len())}", body))
+}
+
+test "values of any size come out whole, in any order" (seed: u64, mut t: std.Tape) {
+    let res = res_new(false)
+    let wire = "GET / HTTP/1.1\r\n\r\n"
+    let buf = padded(wire)
+    for _ in 0..4 {
+        let items = t.pick(if t.bool() { 4 } else { 200 })
+        res.out.clear()
+        let _ = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { _, mut out => out.json_of(200, doc(items)) }
+        let body = std.json.encode(doc(items))
+        assert replies(res) == whole("200 OK", "Content-Type: application/json\r\n${blank(body.len())}", body)
+    }
+}

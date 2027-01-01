@@ -1,0 +1,198 @@
+/// What a handler reads: headers, parameters, percent-decoding and cookies.
+namespace blud
+
+/// Answers one request on the route `/d/{value}/*rest`, and every other path on `/*path`.
+priv fn seen(wire: [u8], handle: (Req, mut Res) -> ()) -> str {
+    let routes = Routes.new()
+    for method in [Method.Get, .Post] {
+        routes.on(method, "/d/{value}/*rest", 1)
+        routes.on(method, "/*path", 2)
+    }
+    let buf = padded(wire)
+    let res = res_new(false)
+    let _ = answer_all(routes, buf.view_of(), wire.len(), 1_000, mut res) { req, mut out => handle(req, mut out) }
+    let sent = replies(res)
+    sent[(sent.find("\r\n\r\n") ?? 0) + 4..sent.len()].clone()
+}
+
+/// `=` and the value, or `-` for none.
+priv fn push_decoded(mut out: str, value: Option<str>) {
+    match value {
+        .Some(v) => { out.push("="); out.push(v) }
+        .None => out.push("-")
+    }
+}
+
+/// `param_str` of both parameters and one past them, then `query_param` of `q` and `é`.
+priv fn decodings(target: str) -> str {
+    seen("GET $target HTTP/1.1\r\n\r\n") { req, mut res =>
+        let out = ""
+        for i in 0..3 { push_decoded(mut out, req.param_str(i)) }
+        push_decoded(mut out, req.query_param("q"))
+        push_decoded(mut out, req.query_param("é"))
+        res.text(out)
+    }
+}
+
+test "parameters and query fields are percent-decoded, and bad input gives none" {
+    for (target, want) in [
+        ("/d/a%20b+c/x%2Fy/..%2e?q=a%20b+c%2B", "=a b+c=x/y/...-=a b c+-"),
+        ("/d/%c3%A9/?x=100%&%71=%C3%A9&q=2", "=é=-=é-"),
+        ("/d/%zz/%ff?q=%", "-----"),
+        ("/d/%2/x%?q=%c3", "-----"),
+        ("/d/%00/a?&&qq=1&q", "=\x00=a-=-"),
+        ("/d/a/b?q=", "=a=b-=-"),
+        ("/d/a/b?Q=1&q=x=y&q=z", "=a=b-=x=y-"),
+        ("/d/a/b?%c3%a9=1&%zz=2&q=%26%3d", "=a=b-=&==1"),
+        ("/d/é/b?q=é&é=é", "=é=b-=é=é"),
+        ("/d/a/b", "=a=b---"),
+    ] {
+        std.test.assert_eq_str(target, decodings(target), want)
+    }
+}
+
+/// A slow percent-decoder: none for a bad escape or a result that is not UTF-8.
+priv fn slow_decode(raw: [u8], form: bool) -> Option<str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' {
+            if i + 2 >= raw.len() { return .None }
+            let high = std.num.digit_value(raw[i + 1])
+            let low = std.num.digit_value(raw[i + 2])
+            if high >= 16 || low >= 16 { return .None }
+            out.push(high * 16 + low)
+            i += 3
+        } else {
+            out.push(if form && raw[i] == '+' { ' ' } else { raw[i] })
+            i += 1
+        }
+    }
+    let text: Option<str> = try std.bytes.to_str(out.view_of())
+    text
+}
+
+/// Bytes that a target may hold, weighted towards escapes of UTF-8.
+priv fn target_text(mut t: std.Tape) -> str {
+    let pieces = ["a", "q", "Z", "%", "2", "0", "C", "3", "a9", "f", "g", "+", "=", "é", "%C3%A9", "%20", "%2B", "%FF"]
+    let out = ""
+    for _ in 0..t.pick(12) { out.push(pieces[t.pick(18)]) }
+    out
+}
+
+test "decoding agrees with a slow decoder" (seed: u64, mut t: std.Tape) {
+    let param = "p${target_text(mut t)}"
+    let query = std.text.join([target_text(mut t), target_text(mut t), target_text(mut t)], "&")
+    let got = decodings("/d/$param/r?$query")
+    let want = ""
+    push_decoded(mut want, slow_decode(std.bytes.of_str(param).view_of(), false))
+    want.push("=r-")
+    for name in ["q", "é"] {
+        let value: Option<str> = .None
+        for field in query.split("&") {
+            let raw = std.bytes.of_str(field)
+            let eq = std.bytes.find_byte(raw.view_of(), 0, raw.len(), '=')
+            let key = slow_decode(raw[0..eq], true)
+            let is_it = field[0..eq] == name || (key is .Some(k) && k == name)
+            if !field.is_empty() && is_it {
+                value = slow_decode(raw[std.num.min(eq + 1, raw.len())..raw.len()], true)
+                break
+            }
+        }
+        push_decoded(mut want, value)
+    }
+    std.test.assert_eq_str("$param?$query", got, want)
+}
+
+/// The cookie `sid` of a request with these header lines.
+priv fn sid(headers: str) -> str {
+    seen("GET / HTTP/1.1\r\n$headers\r\n") { req, mut res =>
+        match req.cookie("sid") {
+            .Some(v) => res.text("=${std.bytes.to_str(v) ?? ""}")
+            .None => res.text("-")
+        }
+    }
+}
+
+test "a cookie is the first of that name in the first Cookie header, as it was sent" {
+    for (headers, want) in [
+        ("Cookie: a=1; sid=xyz; sid=2\r\n", "=xyz"), ("cookie:sid=%20+\"q\"\r\n", "=%20+\"q\""),
+        ("Cookie:  a=1 ;\t sid=x=y ;b\r\n", "=x=y"), ("Cookie: sid=\r\n", "="), ("Cookie: SID=1; xsid=2; sidx=3\r\n", "-"),
+        ("Cookie: sid; =sid; sid =1\r\n", "-"), ("Cookie: ;;;\r\n", "-"), ("Cookie:\r\n", "-"), ("", "-"),
+        ("Cookie: a=1\r\nCookie: sid=2\r\n", "-"), ("X-Cookie: sid=2\r\n", "-"),
+    ] {
+        std.test.assert_eq_str(headers, sid(headers), want)
+    }
+}
+
+test "cookies agree with a slow split, and none traps" (seed: u64, mut t: std.Tape) {
+    let pieces = ["sid", "=", ";", " ", "\t", "a", "1", "s", "id", "; "]
+    let value = ""
+    for _ in 0..t.pick(16) { value.push(pieces[t.pick(10)]) }
+    let want = "-"
+    for part in value.split(";") {
+        let pair = part.trim()
+        let raw = std.bytes.of_str(pair)
+        let eq = std.bytes.find_byte(raw.view_of(), 0, raw.len(), '=')
+        if eq < raw.len() && pair[0..eq] == "sid" {
+            want = "=${pair[eq + 1..pair.len()]}"
+            break
+        }
+    }
+    std.test.assert_eq_str(value, sid("Cookie: $value\r\n"), want)
+}
+
+test "a number parameter is all digits and fits" {
+    for (value, want) in [
+        ("0", "0"), ("007", "7"), ("18446744073709551615", "18446744073709551615"), ("18446744073709551616", "-"),
+        ("99999999999999999999999", "-"), ("12a", "-"), ("a", "-"), ("+1", "-"), ("-1", "-"), ("1_000", "-"),
+        ("%31", "-"), ("1.5", "-"),
+    ] {
+        let got = seen("GET /d/$value/r HTTP/1.1\r\n\r\n") { req, mut res =>
+            match req.param_u64(0) { .Some(n) => res.text("$n"), .None => res.text("-") }
+        }
+        std.test.assert_eq_str(value, got, want)
+    }
+    let empty = seen("GET /files HTTP/1.1\r\n\r\n") { req, mut res =>
+        res.text(if req.param_u64(5) is .None && req.param(5).is_empty() && req.param_str(5) is .None { "ok" } else { "no" })
+    }
+    assert empty == "ok"
+}
+
+test "method, path, query, headers and body are the ones that were sent" {
+    let got = seen("POST /a%20/b?x=%20&y HTTP/1.1\r\nHost: h\r\nX-A:  1 \r\nx-a: 2\r\nContent-Length: 4\r\n\r\nbody") { req, mut res =>
+        let parts: Vec<[u8]> = [
+            req.path(), req.query(), req.body(), req.header("HOST") ?? "-", req.header("x-a") ?? "-", req.header("x") ?? "-",
+            req.param(0),
+        ]
+        let out = std.bytes.Bytes.new()
+        for i in 0..parts.len() {
+            out.push_bytes(parts[i])
+            out.push_byte('|')
+        }
+        out.push_byte(if req.method() == Method.Post { 'P' } else { '?' })
+        res.text(out.view_of())
+    }
+    assert got == "/a%20/b|x=%20&y|body|h|1|-|a%20/b|P"
+}
+
+@derive(std.Json)
+priv struct Pair {
+    pub name: str
+    pub count: u64
+}
+
+test "a JSON body is decoded, and only white space may follow it" {
+    for (body, want) in [
+        ("{\"name\":\"é\",\"count\":2}", "é 2"), ("{\"name\":\"a\",\"count\":0} \r\n", "a 0"),
+        ("{\"name\":\"a\",\"count\":0}x", "-"), ("{\"name\":\"a\"", "-"), ("", "-"), ("{\"name\":1,\"count\":0}", "-"),
+    ] {
+        let got = seen("POST / HTTP/1.1\r\nContent-Length: ${body.len()}\r\n\r\n$body") { req, mut res =>
+            match (try req.json<Pair>()) {
+                .Ok(pair) => res.text("${pair.name} ${pair.count}")
+                .Err(_) => res.text("-")
+            }
+        }
+        std.test.assert_eq_str(body, got, want)
+    }
+}

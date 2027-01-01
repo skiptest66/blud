@@ -202,11 +202,13 @@ allows.
 | [TEAM_RULES.md](TEAM_RULES.md) | How the owner, coder and reviewer agents work |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The design, its alternatives, and what is still unverified |
 | [PLAN.md](PLAN.md) | The phases, the public API, and the benchmark plan |
+| [CHANGELOG.md](CHANGELOG.md) | What each release has, and its limits |
+| `src/*_tests.blood` | Tests of the library; `blood test` runs them |
 | [PROGRESS.md](PROGRESS.md) | What is done, what is next, measured numbers |
 | `src/` | The library |
 | `examples/hello/` | A small application |
 | `examples/items/` | A JSON API over SQLite, with a helper thread |
-| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks, `load.c` client, `run.sh` driver, `probe.c` C reference server |
+| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks, `check.sh` what CI runs, `load.c` client, `run.sh` driver, `probe.c` C reference server |
 
 ## Build and run
 
@@ -215,6 +217,7 @@ From the repository root, with the toolchain below on `PATH`:
 ```sh
 mkdir -p /tmp/blud
 blood check
+bench/check.sh    # check, lint, tests and the accept modes but `rival`, as CI runs them
 
 # hello: on 127.0.0.1:8080, routes /, /users/{id} and /host
 blood build hello.main --release -o /tmp/blud/hello

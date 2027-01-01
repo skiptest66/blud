@@ -1,0 +1,166 @@
+/// The reply writer, byte for byte.
+namespace blud
+
+/// The bytes a handler's calls put on the wire for a request with this request line and headers.
+priv fn written(head: str, handle: (Req, mut Res) -> ()) -> str {
+    let wire = "$head\r\n\r\n"
+    let buf = padded(wire)
+    let res = res_new(false)
+    let _ = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { req, mut out => handle(req, mut out) }
+    replies(res)
+}
+
+/// A reply with the header lines `headers` after `Date`.
+priv fn whole(status: str, headers: str, body: str = "") -> str {
+    "HTTP/1.1 $status\r\nDate: $DAY_ZERO\r\n$headers\r\n$body"
+}
+
+priv fn typed(content_type: str, length: u64) -> str {
+    "Content-Type: $content_type\r\nContent-Length: $length\r\n"
+}
+
+priv const GET: str = "GET / HTTP/1.1"
+priv const HEAD: str = "HEAD / HTTP/1.1"
+
+test "a 200 is the status, date, content type, length and body" {
+    for (content_type, got) in [
+        ("text/plain", written(GET) { _, mut res => res.text("héllo") }),
+        ("text/html; charset=utf-8", written(GET) { _, mut res => res.html("héllo") }),
+        ("application/json", written(GET) { _, mut res => res.json("héllo") }),
+        ("application/octet-stream", written(GET) { _, mut res => res.bytes("héllo") }),
+        ("text/plain", written(GET) { _, mut res => res.send(200, "text/plain", "héllo") }),
+        ("application/json", written(GET) { _, mut res => res.send(200, "application/json", "héllo") }),
+        ("image/png", written(GET) { _, mut res => res.send(200, "image/png", "héllo") }),
+    ] {
+        std.test.assert_eq_str(content_type, got, whole("200 OK", typed(content_type, 6), "héllo"))
+    }
+    let empty = written(GET) { _, mut res => res.text("") }
+    assert empty == whole("200 OK", typed("text/plain", 0))
+}
+
+test "other statuses carry their reason, and an unknown one none" {
+    let made = written(GET) { _, mut res => res.send(201, "text/x", "made") }
+    std.test.assert_eq_str("201", made, whole("201 Created", typed("text/x", 4), "made"))
+    let missing = written(GET) { _, mut res => res.status(404) }
+    std.test.assert_eq_str("404", missing, whole("404 Not Found", "Content-Length: 0\r\n"))
+    let odd = written(GET) { _, mut res => res.status(299) }
+    std.test.assert_eq_str("299", odd, whole("299 ", "Content-Length: 0\r\n"))
+    let untyped = written(GET) { _, mut res => res.send(200, "", "x") }
+    std.test.assert_eq_str("no type", untyped, whole("200 OK", "Content-Length: 1\r\n", "x"))
+    let injected = written(GET) { _, mut res => res.send(200, "a\r\nX: 1", "x") }
+    std.test.assert_eq_str("type", injected, whole("200 OK", typed("a  X: 1", 1), "x"))
+}
+
+test "a code that no final reply may have becomes 500" {
+    let failed = whole("500 Internal Server Error", "Content-Length: 0\r\n")
+    for got in [
+        written(GET) { _, mut res => res.status(0) }, written(GET) { _, mut res => res.status(100) },
+        written(GET) { _, mut res => res.status(199) }, written(GET) { _, mut res => res.status(600) },
+    ] {
+        assert got == failed
+    }
+    let sent = written(GET) { _, mut res => res.send(101, "text/plain", "x") }
+    assert sent == whole("500 Internal Server Error", typed("text/plain", 1), "x")
+}
+
+test "HEAD gets the head of the GET reply and no body" {
+    let text = written(HEAD) { _, mut res => res.text("hello") }
+    std.test.assert_eq_str("text", text, whole("200 OK", typed("text/plain", 5)))
+    let other = written(HEAD) { _, mut res => res.send(404, "text/plain", "gone") }
+    std.test.assert_eq_str("404", other, whole("404 Not Found", typed("text/plain", 4)))
+}
+
+test "204 and 304 have neither length nor body" {
+    let none = written(GET) { _, mut res => res.send(204, "text/plain", "ignored") }
+    std.test.assert_eq_str("204", none, whole("204 No Content", ""))
+    let cached = written(GET) { _, mut res =>
+        res.header("ETag", "\"1\"")
+        res.status(304)
+    }
+    std.test.assert_eq_str("304", cached, whole("304 Not Modified", "ETag: \"1\"\r\n"))
+}
+
+priv fn add_headers(mut res: Res) {
+    res.header("X-One", "a\r\nInjected: 1\x00\x7f\tz")
+    res.header("Set-Cookie", "a=1")
+    res.header("Set-Cookie", "b=é")
+    for name in ["", "a b", "a:b", "x\r\ny", "é", "Content-Length", "content-length", "TRANSFER-ENCODING"] {
+        res.header(name, "999")
+    }
+}
+
+test "added headers come last, each one line, and cannot set the framing" {
+    let added = "X-One: a  Injected: 1  \tz\r\nSet-Cookie: a=1\r\nSet-Cookie: b=é\r\n"
+    let ok = written(GET) { _, mut res => add_headers(mut res); res.text("hi") }
+    std.test.assert_eq_str("200", ok, whole("200 OK", "${typed("text/plain", 2)}$added", "hi"))
+    let other = written(GET) { _, mut res => add_headers(mut res); res.send(202, "text/x", "hi") }
+    std.test.assert_eq_str("202", other, whole("202 Accepted", "${typed("text/x", 2)}$added", "hi"))
+    let late = written("GET / HTTP/1.1\r\nConnection: keep-alive") { _, mut res =>
+        res.text("hi")
+        res.header("X-Late", "1")
+    }
+    std.test.assert_eq_str("late", late, whole("200 OK", typed("text/plain", 2), "hi"))
+}
+
+test "a reply on a connection that closes says so" {
+    for request in ["GET / HTTP/1.1\r\nConnection: close", "GET / HTTP/1.0"] {
+        let text = written(request) { _, mut res => res.text("hi") }
+        std.test.assert_eq_str(request, text, whole("200 OK", "Content-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n", "hi"))
+        let other = written(request) { _, mut res => res.send(201, "text/x", "hi") }
+        std.test.assert_eq_str(request, other, whole("201 Created", "Content-Type: text/x\r\nConnection: close\r\nContent-Length: 2\r\n", "hi"))
+    }
+}
+
+test "each request gets exactly one reply, and a handler that writes none a 500" {
+    let twice = written(GET) { _, mut res =>
+        res.text("one")
+        res.text("two")
+        res.status(404)
+        res.send(201, "text/x", "three")
+    }
+    std.test.assert_eq_str("twice", twice, whole("200 OK", typed("text/plain", 3), "one"))
+    let failed = whole("500 Internal Server Error", "Content-Length: 0\r\n")
+    let nothing = written(GET) { _, mut res => res.header("X", "1") }
+    std.test.assert_eq_str("nothing", nothing, failed)
+    // Without helpers `later` does nothing.
+    let alone = written(GET) { _, mut res => res.later() }
+    std.test.assert_eq_str("later", alone, failed)
+    let pipelined = serve_cut("GET /1 HTTP/1.1\r\n\r\nHEAD /2 HTTP/1.1\r\n\r\nGET /3 HTTP/1.1\r\n\r\n", [])
+    let second = ok_reply("/2?||")
+    assert pipelined == "${ok_reply("/1?||")}${second[0..second.len() - 5]}${ok_reply("/3?||")}"
+}
+
+test "a handed request takes its bytes along, writes nothing and stops the parsing" {
+    let first = "GET /slow HTTP/1.1\r\n\r\n"
+    let wire = "${first}GET /next HTTP/1.1\r\n\r\n"
+    let buf = padded(wire)
+    let res = res_new(true)
+    let (used, close, more) = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { _, mut out =>
+        out.header("X-Dropped", "1")
+        out.later()
+        out.text("ignored")
+    }
+    assert used == first.len() && close && more && res.later
+    assert replies(res) == ""
+    assert std.bytes.eq(res.parked.view_of(), first)
+}
+
+test "the date is that of the last tick, in every kind of head" {
+    let res = res_new(false)
+    assert res_tick(mut res, std.time.Timestamp { ns: 1_709_251_199_000_000_000 })
+    assert !res_tick(mut res, std.time.Timestamp { ns: 1_709_251_199_999_999_999 })
+    assert res_tick(mut res, std.time.Timestamp { ns: 1_798_790_459_000_000_000 })
+    let wire = "GET /t HTTP/1.1\r\n\r\nGET /h HTTP/1.1\r\n\r\nGET /j HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\nGET /o HTTP/1.1\r\n\r\n"
+    let buf = padded(wire)
+    let _ = answer_all(any_route(), buf.view_of(), wire.len(), 0, mut res) { req, mut out =>
+        match req.path()[1] {
+            't' => out.text("")
+            'h' => out.html("")
+            'j' => out.json("")
+            'b' => out.bytes("")
+            _ => out.status(404)
+        }
+    }
+    let sent = replies(res)
+    assert sent.split("\r\nDate: Fri, 01 Jan 2027 08:00:59 GMT\r\n").len() == 6
+}

@@ -16,8 +16,8 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 | 3 JSON and large replies | done, measured and reviewed, findings fixed. Measured before the fixes |
 | 4 Several workers | done, measured and reviewed |
 | 5 Handlers that wait | done, measured and reviewed. The review fixes below are not in the measurements |
-| 5b What applications still lack | done, measured and reviewed. The review fixes are not in the benchmark |
-| 5c First tagged release, with tests | in progress |
+| 5b What applications still lack | done, measured and reviewed |
+| 5c First tagged release, with tests | tests, CI and CHANGELOG written. Tag and the `blood pkg add` check open |
 | 6, 7 | outlined in PLAN.md |
 
 ## Done
@@ -34,7 +34,19 @@ Phases 1 to 3, 5 and 5b are written: `blood check` passes, `blood lint` has no f
 
 ## Next
 
-1. Phase 5c of PLAN.md: a first tagged release, with tests. The user chose the MIT licence (LICENSE).
+1. CI green, `/` measured after the 5b review fixes, then the tag `v0.1.0` and `blood pkg add` from an empty directory.
+2. Phase 6.
+
+## Phase 5c
+
+`bench/check.sh` passes in 37 s on 4 CPUs: 47 tests, 7 of them also against slow references with `--fuzz 100`, and five
+accept modes. The tests add nothing to the release binary (same sha256 with and without them).
+
+- Two test files beyond PLAN.md: `pool_tests.blood` and `support_tests.blood`, the shared helpers.
+- `pump`, `settle` and `linger.blood` are covered by `bench/accept` only: the event loop has no unit tests.
+- The seeded tests run on the VM only, the fixed ones natively.
+- A head with bare LFs is refused only once 18 bytes, and 11 from the version on, have arrived. Before that it waits
+  for the idle timeout.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 

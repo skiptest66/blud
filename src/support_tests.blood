@@ -1,0 +1,101 @@
+/// What the test files share: a receive buffer, an echo handler and a connection without a ring.
+namespace blud
+
+priv const NEVER: str = "not UTF-8"
+priv const DAY_ZERO: str = "Thu, 01 Jan 1970 00:00:00 GMT"
+
+/// `data` and the 32 zero bytes every scan relies on, and then `stale`, as left by earlier reads.
+priv fn padded(data: [u8], stale: [u8] = "") -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    b.resize(data.len() + 32, 0)
+    b.push_bytes(stale)
+    b
+}
+
+/// One route that takes every path with every method.
+priv fn any_route() -> Routes {
+    let r = Routes.new()
+    for m in [Method.Get, .Post, .Put, .Delete, .Patch, .Options] { r.on(m, "/*rest", 1) }
+    r
+}
+
+/// Replies with what the request holds: `path?query|x-p|body`.
+priv fn echo(req: Req, mut res: Res) {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(req.path())
+    out.push_byte('?')
+    out.push_bytes(req.query())
+    out.push_byte('|')
+    if req.header("x-p") is .Some(v) { out.push_bytes(v) }
+    out.push_byte('|')
+    out.push_bytes(req.body())
+    res.text(out.view_of())
+}
+
+/// The replies queued in `res`.
+priv fn replies(res: Res) -> str { res.out.to_str() ?? NEVER }
+
+/// A whole `200 text/plain` reply with `body`.
+priv fn ok_reply(body: str) -> str {
+    "HTTP/1.1 200 OK\r\nDate: $DAY_ZERO\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// Answers what `rx` holds, as the worker does after a read: decodes a pending body, then answers
+/// whole requests. False once the connection closes.
+priv fn drain(mut rx: std.bytes.Bytes, mut body: Body, max_body: u64, mut res: Res) -> bool {
+    loop {
+        if body.step != .None {
+            let n = rx.len()
+            rx.resize(n + 32, 0)
+            let (status, rest) = take_body(mut rx, n, mut body)
+            rx.truncate(rest)
+            if status == 0 { return true }
+            body = Body {}
+            if status != 200 {
+                res_reject(mut res, status)
+                return false
+            }
+        }
+        let n = rx.len()
+        rx.resize(n + 32, 0)
+        let (used, close, more) = answer_all(any_route(), rx.view_of(), n, max_body, mut res) { req, mut r => echo(req, mut r) }
+        if used == 0 && !close && more { body = await_body(rx.view_of(), n, max_body, mut res.out) }
+        rx.truncate(n)
+        if used == 0 && !close {
+            if !more || body.step == .Length { return true }
+            continue
+        }
+        rx.consume(used)
+        if close { return false }
+        if !more { return true }
+    }
+}
+
+/// Everything one connection is sent when `wire` arrives in pieces that end at `cuts`, ascending,
+/// and at the end of `wire`.
+priv fn serve_cut(wire: [u8], cuts: [u64], max_body: u64 = 1_048_576) -> str {
+    let res = res_new(false)
+    let rx = std.bytes.Bytes.new()
+    let body = Body {}
+    let from: u64 = 0
+    for i in 0..=cuts.len() {
+        let to = if i < cuts.len() { cuts[i] } else { wire.len() }
+        rx.push_bytes(wire[from..to])
+        from = to
+        if !drain(mut rx, mut body, max_body, mut res) { break }
+    }
+    replies(res)
+}
+
+/// `serve_cut` with one byte in each read.
+priv fn serve_bytewise(wire: [u8], max_body: u64 = 1_048_576) -> str {
+    let cuts: Vec<u64> = []
+    for i in 1..wire.len() { cuts.push(i) }
+    serve_cut(wire, cuts.view_of(), max_body)
+}
+
+/// The status a connection's last reply has, and whether it announced the close.
+priv fn refused_with(sent: str, status: u16) -> bool {
+    sent.starts_with("HTTP/1.1 $status ") && sent.contains("\r\nConnection: close\r\n")
+}

@@ -1,0 +1,241 @@
+/// Unfinished requests: chunked bodies against a slow decoder and split at every byte, the framing
+/// refusals, and `Expect: 100-continue`.
+namespace blud
+
+priv const CHUNKED_HEAD: str = "POST /e HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+priv const CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n"
+
+priv fn chunked_post(body: str) -> str { "$CHUNKED_HEAD$body" }
+
+test "chunked bodies are echoed, split at any byte, with the next request behind them" {
+    for (framed, body) in [
+        ("5\r\nhello\r\n0\r\n\r\n", "hello"), ("0\r\n\r\n", ""), ("000003\r\nabc\r\n1 \t;x=\"y\"\r\n\r\r\n2;\r\n\n0\r\n0;last\r\n\r\n", "abc\r\n0"),
+        ("A\r\n0123456789\r\n0a\r\nabcdefghij\r\n00\r\nX-Sum: 1\r\nX-More:\t2\r\n\r\n", "0123456789abcdefghij"),
+        ("25;a-long-extension-that-crosses-a-vector-of-32\r\n0\r\n\r\nthis is data, not framing: 5\r\nhe\r\n0\r\n\r\n", "0\r\n\r\nthis is data, not framing: 5\r\nhe"),
+    ] {
+        let wire = chunked_post("${framed}GET /next HTTP/1.1\r\n\r\n")
+        let want = "${ok_reply("/e?||$body")}${ok_reply("/next?||")}"
+        std.test.assert_eq_str(framed, serve_cut(wire, []), want)
+        for k in 1..wire.len() { std.test.assert_eq_str("$framed cut at $k", serve_cut(wire, [k]), want) }
+        std.test.assert_eq_str("$framed a byte at a time", serve_bytewise(wire), want)
+    }
+}
+
+test "a body with a length arrives whole, split at any byte" {
+    let wire = "POST /e HTTP/1.1\r\nContent-Length: 10\r\n\r\n0123456789GET /next HTTP/1.1\r\n\r\n"
+    let want = "${ok_reply("/e?||0123456789")}${ok_reply("/next?||")}"
+    for k in 1..wire.len() { std.test.assert_eq_str("cut at $k", serve_cut(wire, [k]), want) }
+    assert serve_bytewise(wire) == want
+}
+
+/// Whether the chunked `body` gets `status` and a close, whole and a byte at a time.
+priv fn check_refusal(body: str, status: u16, max_body: u64) needs { std.test.Asserts } {
+    let wire = chunked_post("${body}GET /never HTTP/1.1\r\n\r\n")
+    for sent in [serve_cut(wire, [], max_body), serve_bytewise(wire, max_body)] {
+        std.test.assert_msg(refused_with(sent, status) && !sent.contains("never"), "$status for ${body[0..std.num.min(body.len(), 40)]}")
+    }
+}
+
+test "chunk framing that could be read two ways is refused" {
+    for body in [
+        "5\nhello\r\n0\r\n\r\n", "5;a\nb\r\nhello\r\n0\r\n\r\n", "5\rhello\r\n0\r\n\r\n", "5\r\nhello\n0\r\n\r\n",
+        "3\r\nhello\r\n0\r\n\r\n", "5\r\nhello\r\r0\r\n\r\n", "0x5\r\nhello\r\n0\r\n\r\n", "+5\r\nhello\r\n0\r\n\r\n",
+        "-5\r\nhello\r\n0\r\n\r\n", " 5\r\nhello\r\n0\r\n\r\n", "\r\nhello\r\n0\r\n\r\n", "5 5\r\nhello\r\n0\r\n\r\n",
+        "g\r\n0\r\n\r\n", "1000000000000005\r\nhello\r\n0\r\n\r\n", "5;\x00\r\nhello\r\n0\r\n\r\n", "0\r\nA: b\n\r\n",
+        "0\r\nA: \x00\r\n\r\n",
+    ] {
+        check_refusal(body, 400, 1_048_576)
+    }
+}
+
+test "max_body bounds the decoded body, over all chunks" {
+    check_refusal("fffffffffffffff\r\nhello\r\n0\r\n\r\n", 413, 1_048_576)
+    check_refusal("100001\r\n", 413, 1_048_576)
+    check_refusal("6\r\nsixsix\r\n", 413, 5)
+    check_refusal("3\r\nabc\r\n3\r\n", 413, 5)
+    // 10 GB is one digit more than the rewritten head has room for.
+    check_refusal("2540be400\r\n", 413, std.u64.MAX)
+    assert serve_cut(chunked_post("3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), [], 5) == ok_reply("/e?||abcde")
+}
+
+test "a chunk line may take 4096 bytes, and what follows the sizes or trails them 16 KiB" {
+    let line = "1;${std.text.repeat("x", 4_094)}"
+    assert serve_cut(chunked_post("$line\r\nz\r\n0\r\n\r\n"), []) == ok_reply("/e?||z")
+    check_refusal("${line}x\r\nz\r\n0\r\n\r\n", 400, 10)
+    // A line without an end is refused once it is too long, not kept.
+    assert refused_with(serve_cut(chunked_post(std.text.repeat("1", 4_097)), []), 400)
+    let four = std.text.repeat("T: ${std.text.repeat("v", 4_091)}\r\n", 4)
+    assert serve_cut(chunked_post("0\r\n$four\r\n"), []) == ok_reply("/e?||")
+    check_refusal("0\r\n${four}T: 1\r\n\r\n", 431, 10)
+    // Extensions and blanks behind the size digits, over all chunks.
+    let chunks = std.text.repeat("1;${std.text.repeat("a", 4_094)}\r\nx\r\n", 4)
+    assert serve_cut(chunked_post("${chunks}1;abc\r\nx\r\n0\r\n\r\n"), []) == ok_reply("/e?||xxxxx")
+    check_refusal("${chunks}1;abcd\r\nx\r\n0\r\n\r\n", 431, 10)
+}
+
+test "a header whose name begins like Transfer-Encoding does not disturb a chunked body" {
+    let real = "Transfer-Encoding: chunked"
+    for other in ["Transfer-Encoding-Hint: gzip", "Transfer-Encodings: x", "Transfer-Encoding_Without_A_Colon"] {
+        for lines in ["$other\r\n$real", "$real\r\n$other"] {
+            let wire = "POST /e HTTP/1.1\r\n$lines\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            std.test.assert_eq_str(lines, serve_cut(wire, []), ok_reply("/e?||hello"))
+        }
+    }
+}
+
+test "the shortest Transfer-Encoding line has room for the largest length" {
+    let head = "POST / HTTP/1.1\r\nTransfer-Encoding:chunked\r\n\r\n"
+    let buf = padded(head)
+    set_length(mut buf, head.len(), head.len() + 9_999_999_999)
+    let .Done { head: found, end } = scan_head(buf.view_of(), 0, head.len(), std.u64.MAX) else { assert false; return }
+    assert found.body_len == 9_999_999_999 && end == head.len()
+}
+
+test "100 Continue is sent to a client that waits, before its body, once" {
+    for (framing, body, coded) in [("Content-Length: 5", "hello", "hello"), ("Transfer-Encoding: chunked", "hello", "5\r\nhello\r\n0\r\n\r\n")] {
+        for value in ["100-continue", "100-CONTINUE "] {
+            let head = "POST /e HTTP/1.1\r\n$framing\r\nExpect: $value\r\n\r\n"
+            let wire = "$head$coded"
+            let want = "$CONTINUE${ok_reply("/e?||$body")}"
+            std.test.assert_eq_str("after the head", serve_cut(wire, [head.len()]), want)
+            std.test.assert_eq_str("no body yet", serve_cut(head, []), CONTINUE)
+            // With a byte of the body the client has stopped waiting.
+            std.test.assert_eq_str("with a byte", serve_cut(wire, [head.len() + 1]), ok_reply("/e?||$body"))
+            std.test.assert_eq_str("whole", serve_cut(wire, []), ok_reply("/e?||$body"))
+        }
+    }
+    // Behind a request that is answered first.
+    let two = "GET /a HTTP/1.1\r\n\r\nPOST /e HTTP/1.1\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n"
+    assert serve_cut(two, []) == "${ok_reply("/a?||")}$CONTINUE"
+}
+
+test "no 100 Continue for HTTP/1.0, another expectation, no body or a refused length" {
+    let cases: Vec<(str, u64)> = [
+        ("POST /e HTTP/1.0\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n", 10),
+        ("POST /e HTTP/1.1\r\nContent-Length: 5\r\nExpect: 200-ok\r\n\r\n", 10),
+        ("POST /e HTTP/1.1\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n", 10),
+        ("POST /e HTTP/1.1\r\nContent-Length: 11\r\nExpect: 100-continue\r\n\r\n", 10),
+    ]
+    for (request, max_body) in cases {
+        std.test.assert_msg(!serve_cut(request, [], max_body).contains("100 Continue"), request)
+    }
+}
+
+/// A chunked body read the slow way, from the whole of `wire`: the status (0 if it is not all
+/// there), the decoded bytes and where the next request starts.
+priv fn slow_chunks(wire: [u8], max_body: u64) -> (u16, Vec<u8>, u64) {
+    let body: Vec<u8> = []
+    let p: u64 = 0
+    let trailers = false
+    let budget: u64 = 16_384
+    let room = max_body
+    let extra: u64 = 0
+    loop {
+        let e = p
+        while e < wire.len() && (wire[e] >= 32 || wire[e] == '\t') { e += 1 }
+        if e - p > 4_096 { return (400, body, 0) }
+        if e + 1 >= wire.len() { return (0, body, 0) }
+        if wire[e] != '\r' || wire[e + 1] != '\n' { return (400, body, 0) }
+        if trailers {
+            if e == p { return (200, body, e + 2) }
+            if e + 2 - p > budget { return (431, body, 0) }
+            budget -= e + 2 - p
+            p = e + 2
+            continue
+        }
+        let n: u64 = 0
+        let i = p
+        while i < e && std.num.digit_value(wire[i]) < 16 && i - p < 16 {
+            n = n * 16 + std.num.digit_value(wire[i]).to_u64()
+            i += 1
+        }
+        if i == p || i - p > 15 { return (400, body, 0) }
+        let digits_end = i
+        while i < e && (wire[i] == ' ' || wire[i] == '\t') { i += 1 }
+        if i < e && wire[i] != ';' { return (400, body, 0) }
+        if n > room { return (413, body, 0) }
+        extra += e - digits_end
+        if extra > 16_384 { return (431, body, 0) }
+        room -= n
+        p = e + 2
+        if n == 0 {
+            trailers = true
+            continue
+        }
+        if wire.len() - p < n + 2 { return (0, body, 0) }
+        if wire[p + n] != '\r' || wire[p + n + 1] != '\n' { return (400, body, 0) }
+        for k in p..p + n { body.push(wire[k]) }
+        p += n + 2
+    }
+}
+
+priv const DATA: [u8; 6] = ['a', '\r', '\n', '0', 0, 0xff]
+priv const DAMAGE: [u8; 10] = ['\r', '\n', 0, ' ', ';', '0', '1', 'f', 'g', 'x']
+
+priv fn extension(mut t: std.Tape) -> str {
+    match t.pick(5) {
+        0 => "  "
+        1 => ";a=b"
+        2 => "\t; q=\"1\""
+        3 => ";${std.text.repeat("x", t.pick(70))}"
+        _ => ""
+    }
+}
+
+/// A chunked body with whatever follows it, sometimes damaged.
+priv fn chunk_wire(mut t: std.Tape) -> Vec<u8> {
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..t.pick(5) {
+        let n = 1 + t.pick(40)
+        for _ in 0..t.pick(3) { wire.push_byte('0') }
+        wire.push_hex(n, 1, if t.bool() { .Upper } else { .Lower })
+        wire.push_str("${extension(mut t)}\r\n")
+        for _ in 0..n { wire.push_byte(DATA[t.pick(6)]) }
+        wire.push_str("\r\n")
+    }
+    wire.push_str("0${extension(mut t)}\r\n")
+    for _ in 0..t.pick(3) { wire.push_str("T${t.pick(100)}: v\r\n") }
+    wire.push_str("\r\nGET / HTTP/1.1\r\n\r\n")
+    for _ in 0..t.pick(3) {
+        let at = t.pick(wire.len())
+        wire.set(at, DAMAGE[t.pick(10)])
+    }
+    let keep = if t.bool() { wire.len() } else { t.pick(wire.len() + 1) }
+    wire.truncate(keep)
+    wire.into_vec()
+}
+
+test "the chunk decoder agrees with a slow one, however the bytes are split" (seed: u64, mut t: std.Tape) {
+    let wire = chunk_wire(mut t)
+    let max_body = if t.bool() { 1_000 } else { t.pick(100) }
+    let (want, body, used) = slow_chunks(wire.view_of(), max_body)
+
+    let buf = padded(CHUNKED_HEAD)
+    let out = std.bytes.Bytes.new()
+    let state = await_body(buf.view_of(), CHUNKED_HEAD.len(), max_body, mut out)
+    assert state.step == .Size && out.is_empty()
+    buf.truncate(CHUNKED_HEAD.len())
+    let fed: u64 = 0
+    let status: u16 = 0
+    while status == 0 && fed < wire.len() {
+        let next = std.num.min(wire.len(), fed + 1 + t.pick(1 + t.pick(100)))
+        buf.push_bytes(wire[fed..next])
+        fed = next
+        let to = buf.len()
+        buf.resize(to + 32, 0)
+        let (got, rest) = take_body(mut buf, to, mut state)
+        status = got
+        buf.truncate(rest)
+    }
+    std.test.assert_eq("status", status, want)
+    if status != 200 { return }
+
+    // The head now says how long the decoded body is, which follows it, and then the rest.
+    buf.push_bytes(wire[fed..wire.len()])
+    let to = buf.len()
+    buf.resize(to + 32, 0)
+    let .Done { head, end } = scan_head(buf.view_of(), 0, to, max_body) else { assert false; return }
+    assert end == CHUNKED_HEAD.len() && head.body_len == body.len()
+    assert std.bytes.eq(buf.view_of()[end..end + body.len()], body.view_of())
+    assert std.bytes.eq(buf.view_of()[end + body.len()..to], wire[used..wire.len()])
+}

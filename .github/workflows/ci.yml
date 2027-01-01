@@ -1,0 +1,28 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # The prebuilt Blood needs x86-64-v3 and the server io_uring: both are there on this image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.30
+        # As in README.md. The commit is the one of the tag, so that a moved tag fails the job.
+        run: |
+          git clone --depth 1 --branch v0.0.30 https://github.com/anomalyco/blood /tmp/blood
+          test "$(git -C /tmp/blood rev-parse HEAD)" = c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
+          sh /tmp/blood/tools/install/install.sh --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, lint, test and acceptance
+        run: bench/check.sh

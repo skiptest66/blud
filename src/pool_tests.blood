@@ -1,0 +1,51 @@
+/// The reply buffers a worker keeps.
+namespace blud
+
+priv fn pooled(p: Pool) -> u64 {
+    let sum: u64 = 0
+    for i in 0..p.bufs.len() { sum += p.bufs[i].cap() }
+    sum
+}
+
+test "the pool hands out empty buffers and keeps what was returned, up to its limits" {
+    let p = pool_new()
+    let buf = pool_take(mut p)
+    buf.push_str(std.text.repeat("x", 10_000))
+    let cap = buf.cap()
+    pool_put(mut p, move buf)
+    let again = pool_take(mut p)
+    assert again.is_empty() && again.cap() == cap
+    // Over 1 MiB is dropped.
+    let held = p.held
+    pool_put(mut p, std.bytes.Bytes.with_capacity(1_048_577))
+    assert p.held == held
+    for _ in 0..40 { pool_put(mut p, std.bytes.Bytes.with_capacity(1_048_576)) }
+    assert p.held <= 16_777_216 && p.held > 15_000_000
+    // At most 256 buffers, however small.
+    let q = pool_new()
+    for _ in 0..400 { pool_put(mut q, std.bytes.Bytes.with_capacity(64)) }
+    assert q.bufs.len() == 256
+    // An empty pool still has a buffer to give.
+    for _ in 0..256 { let _ = pool_take(mut q) }
+    assert q.held == 0 && pool_take(mut q).is_empty()
+}
+
+test "the pool's byte count is the capacity of what it holds" (seed: u64, mut t: std.Tape) {
+    let p = pool_new()
+    let out: Vec<std.bytes.Bytes> = []
+    for _ in 0..t.pick(100) {
+        if t.bool() {
+            let buf = pool_take(mut p)
+            assert buf.is_empty()
+            if t.bool() { buf.reserve(t.pick(50_000)) }
+            buf.push_byte('x')
+            out.push(move buf)
+        } else {
+            match (try out.pop()) {
+                .Ok(buf) => pool_put(mut p, move buf)
+                .Err(_) => pool_put(mut p, std.bytes.Bytes.with_capacity(t.pick(50_000)))
+            }
+        }
+        assert p.held == pooled(p) && p.held <= 16_777_216 && p.bufs.len() <= 256
+    }
+}

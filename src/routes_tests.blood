@@ -1,0 +1,222 @@
+/// The router, through whole requests: against a slow matcher, and the patterns it refuses.
+namespace blud
+
+priv const LONG_A: str = "a-segment-that-is-longer-than-one-vector-of-32-bytes-A"
+priv const LONG_B: str = "a-segment-that-is-longer-than-one-vector-of-32-bytes-B"
+
+/// The reply to `method path`, from a handler that answers its route id and all eight parameters.
+priv fn routed(r: Routes, method: str, path: str) -> str {
+    let wire = "$method $path HTTP/1.1\r\n\r\n"
+    let buf = padded(wire)
+    let res = res_new(false)
+    let _ = answer_all(r, buf.view_of(), wire.len(), 0, mut res) { req, mut out =>
+        let text = "${req.route()}"
+        for i in 0..8 { text.push("|${std.bytes.to_str(req.param(i)) ?? ""}") }
+        out.text(text)
+    }
+    replies(res)
+}
+
+/// What the handler of `routed` answers for route `id` with `params`.
+priv fn matched(id: u32, params: [str]) -> str {
+    let text = "$id"
+    for i in 0..8 { text.push("|${if i < params.len() { params[i] } else { "" }}") }
+    ok_reply(text)
+}
+
+/// What `HEAD` gets of `reply`.
+priv fn head_of(reply: str) -> str { reply[0..(reply.find("\r\n\r\n") ?? 0) + 4].clone() }
+
+priv fn empty_reply(status: str, extra: str) -> str {
+    "HTTP/1.1 $status\r\nDate: $DAY_ZERO\r\nContent-Length: 0\r\n$extra\r\n"
+}
+
+test "literal segments and parameters of every length are found, also past one vector" {
+    let r = Routes.new()
+    let fill = std.text.repeat("s", 100)
+    for n in 1..=80u64 { r.get("/${fill[0..n]}", n.to_u32()) }
+    r.get("/p/{a}/{b}", 100)
+    for n in 1..=80u64 {
+        let word = fill[0..n]
+        std.test.assert_eq_str("literal $n", routed(r, "GET", "/$word"), matched(n.to_u32(), []))
+        std.test.assert_eq_str("changed $n", routed(r, "GET", "/${word[0..n - 1]}t"), empty_reply("404 Not Found", ""))
+        let other = fill[0..81 - n]
+        let params: Vec<str> = [word.clone(), other.clone()]
+        std.test.assert_eq_str("params $n", routed(r, "GET", "/p/$word/$other?q/r"), matched(100, params.view_of()))
+    }
+}
+
+test "the path decides before the method, HEAD uses GET, and 405 lists what the path takes" {
+    let r = Routes.new()
+    r.get("/", 0)
+    r.get("/users/me", 1)
+    r.delete("/users/{id}", 2)
+    r.post("/users/{who}", 3)
+    r.get("/files/*path", 4)
+    r.put("/files", 5)
+    r.patch("/files/", 6)
+    r.on(.Options, "/files/", 7)
+    std.test.assert_eq_str("root", routed(r, "GET", "/"), matched(0, []))
+    std.test.assert_eq_str("literal first", routed(r, "DELETE", "/users/me"), empty_reply("405 Method Not Allowed", "Allow: GET, HEAD\r\n"))
+    std.test.assert_eq_str("parameter", routed(r, "DELETE", "/users/7"), matched(2, ["7"]))
+    std.test.assert_eq_str("both methods", routed(r, "GET", "/users/7"), empty_reply("405 Method Not Allowed", "Allow: POST, DELETE\r\n"))
+    std.test.assert_eq_str("head", routed(r, "HEAD", "/users/me"), head_of(matched(1, [])))
+    std.test.assert_eq_str("empty rest", routed(r, "GET", "/files/x/y/"), matched(4, ["x/y/"]))
+    std.test.assert_eq_str("trailing slash", routed(r, "PUT", "/files/"), empty_reply("405 Method Not Allowed", "Allow: PATCH, OPTIONS\r\n"))
+    std.test.assert_eq_str("no slash", routed(r, "PUT", "/files"), matched(5, []))
+    std.test.assert_eq_str("empty segment", routed(r, "GET", "/users/"), empty_reply("404 Not Found", ""))
+    std.test.assert_eq_str("no rest without slash", routed(r, "GET", "/files"), empty_reply("405 Method Not Allowed", "Allow: PUT\r\n"))
+}
+
+test "a malformed or taken pattern is refused, and the first one is reported" {
+    let eight = "/{a}/{b}/{c}/{d}/{e}/{f}/{g}/{h}"
+    let good = [eight, "/{a}/{b}/{c}/{d}/{e}/{f}/{g}/*h", "/", "//", "/a/", "/a"]
+    for pattern in good {
+        let r = Routes.new()
+        r.get(pattern, 1)
+        std.test.assert_eq(pattern, r.bad is .None, true)
+    }
+    for pattern in [
+        "", "a", "/a b", "/a?b", "/a#b", "/a\tb", "/*", "/*x/b", "/{}", "/{a}.json", "/x{a}", "/{a", "/a}", "/{{a}}",
+        "/{a}/{b}/{c}/{d}/{e}/{f}/{g}/{h}/{i}", "/{a}/{b}/{c}/{d}/{e}/{f}/{g}/{h}/*i",
+    ] {
+        let r = Routes.new()
+        r.get(pattern, 1)
+        r.get("/*", 2)
+        let .Some(first) = r.bad.clone() else { std.test.assert_msg(false, "accepted $pattern"); continue }
+        std.test.assert_eq_str("first refused", first, pattern)
+    }
+    for (first, second) in [("/a", "/a"), ("/u/{x}", "/u/{y}"), ("/*x", "/*y")] {
+        let r = Routes.new()
+        r.get(first, 1)
+        r.get(second, 2)
+        std.test.assert_eq(second, r.bad is .Some(_), true)
+    }
+    let r = Routes.new()
+    r.on(.Head, "/a", 1)
+    assert r.bad is .Some(_)
+    let full = Routes.new()
+    full.get("/a", std.u32.MAX)
+    assert full.bad is .Some(_)
+}
+
+/// A segment of a generated pattern or path: literals that share their first 8 bytes, or their
+/// first 32.
+priv fn word(mut t: std.Tape) -> str {
+    match t.pick(8) {
+        0 => "a"
+        1 => "b"
+        2 => ""
+        3 => "abcdefgh"
+        4 => "abcdefghX"
+        5 => "abcdefghY"
+        6 => LONG_A
+        _ => LONG_B
+    }
+}
+
+/// A route as the slow matcher sees it. `{p}` is a parameter and a last `*r` the rest.
+priv struct Rule {
+    parts: Vec<str>
+    method: u64
+    id: u32
+}
+
+priv const METHOD_NAMES: [str; 6] = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]
+
+/// Where `rule` stands if it matches `path`: a literal beats a parameter, which beats the rest, at
+/// the first segment where two rules differ.
+priv fn rank(rule: Rule, path: [str], mut params: Vec<str>) -> Option<u64> {
+    let score: u64 = 0
+    for i in 0..5u64 {
+        score *= 3
+        if i >= rule.parts.len() { continue }
+        let part = rule.parts[i].clone()
+        if part == "*r" {
+            if i >= path.len() { return .None }
+            params.push(std.text.join(path[i..path.len()].to_vec(), "/"))
+            for _ in i + 1..5 { score *= 3 }
+            return .Some(score)
+        }
+        if i >= path.len() { return .None }
+        if part == "{p}" {
+            if path[i].is_empty() { return .None }
+            params.push(path[i].clone())
+            score += 1
+        } else {
+            if part != path[i] { return .None }
+            score += 2
+        }
+    }
+    if rule.parts.len() == path.len() { .Some(score) } else { .None }
+}
+
+/// The reply that the rules ask for: try every one.
+priv fn slow_route(rules: Vec<Rule>, method: str, path: [str]) -> str {
+    let best: u64 = 0
+    let shape = ""
+    let found: Vec<str> = []
+    for i in 0..rules.len() {
+        let params: Vec<str> = []
+        let .Some(score) = rank(rules[i], path, mut params) else { continue }
+        if shape.is_empty() || score > best {
+            best = score
+            shape = "/${std.text.join(rules[i].parts, "/")}"
+            found = params
+        }
+    }
+    if shape.is_empty() { return empty_reply("404 Not Found", "") }
+    let allowed: Vec<str> = []
+    for m in 0..6u64 {
+        for i in 0..rules.len() {
+            if rules[i].method != m || "/${std.text.join(rules[i].parts, "/")}" != shape { continue }
+            let name = METHOD_NAMES[m]
+            if method == name || (method == "HEAD" && m == 0) {
+                let reply = matched(rules[i].id, found.view_of())
+                return if method == "HEAD" { head_of(reply) } else { reply }
+            }
+            allowed.push(if m == 0 { "GET, HEAD" } else { name.clone() })
+        }
+    }
+    empty_reply("405 Method Not Allowed", "Allow: ${std.text.join(allowed, ", ")}\r\n")
+}
+
+test "the router agrees with a matcher that tries every route" (seed: u64, mut t: std.Tape) {
+    let r = Routes.new()
+    let rules: Vec<Rule> = []
+    let taken: Vec<str> = []
+    for id in 0..1 + t.pick(12) {
+        let parts: Vec<str> = []
+        let count = 1 + t.pick(4)
+        for i in 0..count {
+            let kind = t.pick(if i + 1 == count { 5 } else { 4 })
+            parts.push(if kind == 4 { "*r" } else if kind == 3 { "{p}" } else { word(mut t) })
+        }
+        let method = t.pick(6)
+        let pattern = "/${std.text.join(parts, "/")}"
+        let key = "$method $pattern"
+        if taken.contains(key) { continue }
+        taken.push(key)
+        let m = [Method.Get, .Post, .Put, .Delete, .Patch, .Options][method]
+        r.on(m, pattern, id.to_u32())
+        rules.push(Rule { parts, method, id: id.to_u32() })
+    }
+    assert r.bad is .None
+    for _ in 0..8 {
+        // Half of the paths are made from a rule, so that they often match.
+        let path: Vec<str> = []
+        if t.bool() {
+            let rule = t.pick(rules.len())
+            for i in 0..rules[rule].parts.len() {
+                let part = rules[rule].parts[i].clone()
+                path.push(if part == "{p}" || part == "*r" { word(mut t) } else { part })
+            }
+            if t.bool() { path.push(word(mut t)) }
+        } else {
+            for _ in 0..1 + t.pick(5) { path.push(word(mut t)) }
+        }
+        let method = if t.pick(4) == 0 { "HEAD" } else { METHOD_NAMES[t.pick(6)] }
+        let target = "/${std.text.join(path, "/")}"
+        std.test.assert_eq_str("$method $target", routed(r, method, target), slow_route(rules, method, path.view_of()))
+    }
+}
