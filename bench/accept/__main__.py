@@ -8,6 +8,8 @@
     python3 -I bench/accept PORT stop APP  starts APP itself, on the ports after PORT: how it stops
     python3 -I bench/accept PORT files APP  the same, with a directory of files: what `Res.file` sends
     python3 -I bench/accept PORT limits APP the same: slow and vanished clients, bounds, start and end
+    python3 -I bench/accept PORT bursts APP the same: many connects at once, at the bounds and around SIGTERM
+    python3 -I bench/accept PORT busy APP LOAD  the same, beside 1000 busy connections of `bench/load.c`, built as LOAD
 """
 import sys
 
@@ -16,6 +18,8 @@ if len(sys.argv) < 2:
 
 import basic
 import bodies
+import bursts
+import busy
 import files
 import limits
 import stop
@@ -36,6 +40,10 @@ match sys.argv[2:]:
         stop.run(app)
     case ["limits", app]:
         limits.run(app)
+    case ["bursts", app]:
+        bursts.run(app)
+    case ["busy", app, load]:
+        busy.run(app, load)
     case ["files", app]:
         files.run(app)
     case ["rival", port]:

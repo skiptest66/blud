@@ -23,7 +23,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
 | 9 A cheaper hand-over to helpers | done, measured and reviewed, findings fixed |
 | 10 Robustness (10a limits, 10b HTTP and API, 10c counters, IPv6, docs) | merged and checked; 10a and 10b reviewed, 10c not |
-| 11 Many connections | done and measured, not reviewed |
+| 11 Many connections | done, measured and reviewed; the findings are fixed in 11b, which is not reviewed |
 | 12 to 17 | outlined in PLAN.md |
 
 ## Done
@@ -45,9 +45,31 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. Review of 10c and phase 11. Then phase 12 of PLAN.md, which the owner details first.
+2. Review of 10c and 11b. Then phase 12 of PLAN.md, which the owner details first.
 
 Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
+
+## Phase 11b: the review of phase 11
+
+`bench/check.sh` passes in under a minute: 62 tests, and nine accept modes on the ring and on `epoll`. bench/RESULTS.md, "Phase 11b".
+
+- A turn on the ring takes at most 1024 completions (`TURN_MAX`). Before, it did not end above some 500 busy connections,
+  also before phase 11 (single probes of `app_p10`). `epoll` ends its turns by itself.
+- 32 accepts are in flight, and `unlimited` is gone with its latch.
+- `bench/run.sh` keeps the second client's window inside the busy load (`LOAD_TAIL`), and flags a rate missed on both sides.
+- New checks: `bench/accept busy` (fails on `e803ac6`: 6 of 6 runs, 4 of 4 on two CPUs, not on one) and
+  `bench/accept bursts` (`max_conns`, descriptors, a stop while connections wait to be accepted or connect without
+  pause). Mutants without the bound, with one accept and with a drain that drops the accepts fail them.
+
+Different from what was asked: the stop rule for 4 accepts fired at depth 16 in the 14-round table (+10 and +8%). 40
+rounds of that load do not repeat it (-1 and +3%), and 4 accepts were no cheaper. 32 was chosen over 8 afterwards, from the last
+tables of bench/RESULTS.md, phase 11b: the same cost within the noise, and five times the new connections beside 1000 busy ones. `Date` may be 2.1 s old in
+the check: it has whole seconds and is set once a second. The bound of a turn is on the completions taken, because `std`
+neither says how many are ready nor opens a ring with another SQ size; bounds from 256 to 4096 showed no difference in
+cost beyond the noise (screening, 5 rounds).
+
+Open: beside 1000 busy connections 2000 new ones a second are served, but wait 73 ms in the median (`epoll`: 23). Beside 4000 busy connections a new one took up to 2.4 s to be answered (single probes, `e803ac6` too): it waits in the
+listen queue behind the load's own 4000 connects. std has no multishot accept.
 
 ## Phase 11 acceptance
 
@@ -55,8 +77,8 @@ New connections beside 256 busy ones wait 4.1 ms instead of 20.9 (median), at th
 holds: at most half the wait, and at no load of A are both medians more than 5% above both of `prev`.
 
 Different from PLAN.md: a round counts as missed by the arrivals that were due in its window and not by the nominal rate,
-because 450 Poisson arrivals spread by about 5%. The table has the range of the p99. The worker stops asking again after
-a wait that brought over 40 polls, which no test has reached, because this kernel brings 20.
+because 450 Poisson arrivals spread by about 5%. The table has the range of the p99. The switch that stopped asking
+again after a wait with over 40 polls latched wrongly on this kernel and is gone (11b).
 
 ## Phase 10 acceptance
 

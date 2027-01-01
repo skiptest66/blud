@@ -368,7 +368,7 @@ connection, 10 rounds of 0.4 s (screening): 18171 ns as it is, 15968 to 16775 in
    client's end (`POLLRDHUP`): data and end can come in one event, and nothing repeats it.
 2. `accepted` calls `pump` before it arms a poll, because the request is usually there. If the connection ends with that
    reply, no poll is ever armed or cancelled.
-3. Up to 8 accepts are queued, each with its own `user_data`. A stop cancels them all.
+3. Done in phase 11b (32 accepts in flight).
 
 **Files.** `worker.blood`, `conn.blood`, `accept.blood`. **Check.** `bench/check.sh`. Under `strace` 3 calls per request, and under
 3 waits per connection. `"1 1 1"`, `"3 64 1 20000"`, and `LOAD_CLOSE` at a rate that `rival` still holds, against `prev`,

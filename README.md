@@ -421,6 +421,11 @@ python3 -I bench/accept 8080 rival 8081   # app PORT 1 and rival 8081
 # how the server stops, and what it does with files: both start the app themselves, on the ports after 24000
 python3 -I bench/accept 24000 stop /tmp/blud/app
 python3 -I bench/accept 24000 files /tmp/blud/app
+python3 -I bench/accept 24000 bursts /tmp/blud/app
+
+# beside 1000 busy connections of the load client, which it starts too
+cc -O2 -pthread -o /tmp/blud/load bench/load.c -lm
+python3 -I bench/accept 24000 busy /tmp/blud/app /tmp/blud/load
 
 # the server it is compared with: rival PORT [SHARDS [DIR]], 1 shard by default
 bench/rival/stage.sh /tmp/blood /tmp/blud/rival
@@ -437,7 +442,7 @@ second client beside the first and prints its row as `NAME+`.
 
 To compare latency, give every server the same rate: a load may have the requests per second as a fourth number,
 `"2 256 1 200000"`, and the second client takes `LOAD_ALSO="64 / 500"`, or `"64 / 500 close"` for a connection per
-request. It spins, so give it a CPU of its own with `ALSO_CPUS`. `bench/load.c` reads `LOAD_RATE` and `LOAD_CLOSE`.
+request. It spins, so give it a CPU of its own with `ALSO_CPUS`. `bench/load.c` reads `LOAD_RATE`, `LOAD_CLOSE` and `LOAD_TAIL`.
 Below the table a line per contender says in how many rounds the rate was missed or the client itself sent late:
 those rounds say nothing about latency.
 

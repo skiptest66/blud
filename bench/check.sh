@@ -5,7 +5,8 @@
 #     bench/check.sh            OUT (default /tmp/blud/check) gets the binary and the logs
 #
 # The acceptance modes run at the same time, each against its own server on its own port, and all of them
-# twice: on the ring, and on `epoll` under `noring`, which blocks io_uring as a container does.
+# twice: on the ring, and on `epoll` under `noring`, which blocks io_uring as a container does. `busy`, which
+# loads the machine, runs after them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=${OUT:-/tmp/blud/check}
@@ -23,8 +24,9 @@ for command in "blood check" "blood lint" "blood test" "blood test --fuzz 100" \
     $command
 done
 
-step "cc bench/noring.c"
+step "cc bench/noring.c bench/load.c"
 cc -O2 -Wall -o "$out/noring" bench/noring.c
+cc -O2 -Wall -pthread -o "$out/load" bench/load.c -lm
 
 listening() {
     (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
@@ -55,7 +57,7 @@ mode() {
     return $status
 }
 
-step "bench/accept: plain, workers, idle, helpers, stop, files, limits, on the ring and on epoll"
+step "bench/accept: plain, workers, idle, helpers, stop, files, limits, bursts, on the ring and on epoll"
 names=()
 pids=()
 # start NAME COMMAND...: runs one mode in the background.
@@ -77,6 +79,7 @@ for run in ring epoll; do
     # So does `files`, with a directory that it writes and removes.
     start files timeout -s INT 120 python3 -I bench/accept $((base + 40)) files "$app"
     start limits timeout -s INT 120 python3 -I bench/accept $((base + 60)) limits "$app"
+    start bursts timeout -s INT 120 python3 -I bench/accept $((base + 80)) bursts "$app"
 done
 
 failed=()
@@ -84,6 +87,12 @@ for i in "${!names[@]}"; do
     wait "${pids[$i]}" || failed+=("${names[$i]}")
     step "${names[$i]}"
     cat "$out/${names[$i]}.log"
+done
+
+for run in ring epoll; do
+    if [ $run = ring ]; then app=$out/app port=24690; else app="$out/noring $out/app" port=24790; fi
+    step "busy-$run"
+    timeout -s INT 120 python3 -I bench/accept $port busy "$app" "$out/load" || failed+=("busy-$run")
 done
 if [ ${#failed[@]} -ne 0 ]; then
     echo "FAILED: ${failed[*]}  (${SECONDS}s)"

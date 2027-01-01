@@ -142,7 +142,7 @@ priv fn finish_close(mut w: Loop, slot: u64) needs { std.sys.Net } {
     if w.ring.is_empty() { drop_held(mut w, slot) }
     close_slot(mut w.conns, mut w.free, slot)
     w.live -= 1
-    if !w.accepting { arm_accept(mut w) }
+    arm_accept(mut w)
 }
 
 /// Whether `slot` holds an open connection that has been quiet for too long. While draining, one

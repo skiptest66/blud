@@ -14,9 +14,9 @@
 /// helper, which it needs, and `/copy/{kb}` that many KB from a buffer in memory.
 ///
 /// Run: `app PORT WORKERS [IDLE_SECS [HELPERS [DIR]]]`, listening on 127.0.0.1. For `bench/accept`,
-/// `BENCH_MAX_BODY`, `BENCH_QUEUE_MAX`, `BENCH_QUEUE_SECS` and `BENCH_MAX_BUFFERED` set those options, and
-/// `BENCH_END` names what gives up shortly after the start: `worker` (the second one), `only` (the first
-/// one) or `helpers`. Their threads return an error, or `Ok` with `BENCH_END_OK=1`.
+/// `BENCH_MAX_BODY`, `BENCH_MAX_CONNS`, `BENCH_QUEUE_MAX`, `BENCH_QUEUE_SECS` and `BENCH_MAX_BUFFERED`
+/// set those options, and `BENCH_END` names what gives up shortly after the start: `worker` (the second one),
+/// `only` (the first one) or `helpers`. Their threads return an error, or `Ok` with `BENCH_END_OK=1`.
 /// `BENCH_ADDR6` is the IPv6 address to listen on instead.
 namespace bench_app
 
@@ -258,6 +258,7 @@ pub fn main() -> u8 {
                 port, workers, idle_secs: idle, helpers,
                 addr6: env_addr6(),
                 max_body: env_u64("BENCH_MAX_BODY", 1_048_576),
+                max_conns: env_u64("BENCH_MAX_CONNS", 16_384),
                 queue_max: env_u64("BENCH_QUEUE_MAX", 1_024),
                 queue_secs: env_u64("BENCH_QUEUE_SECS", 10),
                 max_buffered: env_u64("BENCH_MAX_BUFFERED", 268_435_456),

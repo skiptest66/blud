@@ -1,33 +1,43 @@
 /// Taking connections, and the end of that.
 namespace blud
 
-/// Queues an accept. While draining it is cancelled right away, so it only takes a connection that
-/// already waits.
+/// The accepts that the ring keeps in flight, so that as many connections are taken in a turn.
+priv const ACCEPTS: u32 = 32
+
+/// Queues the accepts that are not in flight. While draining the ring has `last_accept` for this, and
+/// `epoll`, with its one, still comes here.
 priv fn arm_accept(mut w: Loop) needs { std.sys.Net } {
     if w.ring.is_empty() {
-        if w.listener is .None { return }
-        w.accepting = true
+        if w.listener is .None || (w.accepting != 0 && !w.res.draining) { return }
+        w.accepting = 1
         w.epoll[0].due.push(user_data(OP_ACCEPT, 0, 0))
-        return
+    } else if !w.res.draining {
+        for _ in w.accepting..ACCEPTS { queue_accept(mut w) }
     }
+}
+
+priv fn queue_accept(mut w: Loop) needs { std.sys.Net } {
     if w.listener is .Some(l) {
         if std.sys.Net.native_fd(l) is .Some(native) {
             let ud = user_data(OP_ACCEPT, 0, 0)
-            w.accepting = w.ring[0].push_accept(native, ud)
-            if !w.accepting {
+            if !w.ring[0].push_accept(native, ud) {
                 let _ = w.ring[0].submit_and_wait(0)
-                w.accepting = w.ring[0].push_accept(native, ud)
+                if !w.ring[0].push_accept(native, ud) { return }
             }
+            w.accepting += 1
         }
     }
-    if w.res.draining && w.accepting { cancel_accept(mut w.ring[0]) }
 }
 
-priv fn cancel_accept(mut ring: std.sys.Uring) {
+/// One accept more, and behind it a cancel, which ends all of them: that one takes a connection that waits,
+/// or finds that none does.
+priv fn last_accept(mut w: Loop) needs { std.sys.Net } {
+    queue_accept(mut w)
+    if w.accepting == 0 { return }
     let target = user_data(OP_ACCEPT, 0, 0)
-    if !ring.push_cancel_accept(target, user_data(OP_CANCEL, 0, 0)) {
-        let _ = ring.submit_and_wait(0)
-        let _ = ring.push_cancel_accept(target, user_data(OP_CANCEL, 0, 0))
+    if !w.ring[0].push_cancel_accept(target, user_data(OP_CANCEL, 0, 0)) {
+        let _ = w.ring[0].submit_and_wait(0)
+        let _ = w.ring[0].push_cancel_accept(target, user_data(OP_CANCEL, 0, 0))
     }
 }
 
@@ -37,11 +47,14 @@ priv fn stop(mut w: Loop, order: u32) needs { std.sys.Net } {
     if order == HALT { w.halt = true }
     if w.res.draining { return }
     w.res.draining = true
-    if w.accepting && !w.ring.is_empty() { cancel_accept(mut w.ring[0]) } else { arm_accept(mut w) }
+    if w.ring.is_empty() { arm_accept(mut w) } else { last_accept(mut w) }
 }
 
+/// One accept has ended. While draining, one that took a connection is followed by `last_accept`, and
+/// the listener closes once none is left: from there new connections are refused.
 priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net, std.sys.Poll } {
-    w.accepting = false
+    // `epoll` may report its one twice while draining.
+    w.accepting = w.accepting.saturating_sub(1)
     if result >= 0 {
         let fd = if w.ring.is_empty() { w.epoll[0].taken.take() } else { w.ring[0].take_accepted_fd() }
         match move fd {
@@ -57,13 +70,14 @@ priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net, std.sys.Poll } {
             }
             .None => ()
         }
-    } else if w.res.draining {
-        // Nobody waits any more. From here new connections are refused.
-        close_fd(std.mem.replace(mut w.listener, .None))
-        return
-    } else if result == -std.os.EMFILE || result == -std.os.ENFILE || result == -std.os.ENOMEM || result == -std.os.ENOBUFS {
+    } else if !w.res.draining && (result == -std.os.EMFILE || result == -std.os.ENFILE || result == -std.os.ENOMEM || result == -std.os.ENOBUFS) {
         // Tried again when a connection closes or the second changes.
         return
     }
-    arm_accept(mut w)
+    if !w.res.draining { return arm_accept(mut w) }
+    if result >= 0 {
+        if w.ring.is_empty() { arm_accept(mut w) } else { last_accept(mut w) }
+    } else if w.accepting == 0 {
+        close_fd(std.mem.replace(mut w.listener, .None))
+    }
 }

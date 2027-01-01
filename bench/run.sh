@@ -7,16 +7,17 @@
 # LOAD_PATH (default /) the path that is requested, LOAD_BODY (unset by default) a JSON body to POST there.
 # LOAD_HEADERS (unset by default) names a file whose lines replace the three default request headers:
 # bench/headers.txt holds what a browser sends.
-# LOAD_ALSO="CONNS PATH [RATE [close]]" runs a second client beside the first: one thread, no pipelining, 0.2 s
-# longer, pinned to ALSO_CPUS (default CLIENT_CPUS: a client with a rate spins and wants a CPU of its own).
+# LOAD_ALSO="CONNS PATH [RATE [close]]" runs a second client beside the first: one thread, no pipelining, pinned to
+# ALSO_CPUS (default CLIENT_CPUS: a client with a rate spins and wants a CPU of its own). It starts first, and the
+# first client keeps its load up for 0.5 s past its own window (LOAD_TAIL), so that the second one's lies inside.
 # With `close` each request has a connection of its own. Its row is NAME+, without CPU per request: the server's
 # CPU belongs to both.
 #   bench/run.sh 14 0.7 "3 64 1;3 64 16" "floor=/tmp/blud/probe poll %P" "blud=/tmp/blud/bench %P 1"
 # Prints machine, then median [min-max] of CPU ns per request and requests/s, median p99, median busy server
 # cores (below the number of server CPUs, the client was the bottleneck) and the reply size, then median p50, the
 # range of p99, median p99.9 and median steal (percent of one CPU). Below, for each contender and load with a
-# rate: in how many rounds under 98% of the requests due were answered, or the p99 of the client's lag was over
-# 200 us. Such a round says nothing about latency.
+# rate: in how many rounds the replies differed from the requests due by over 2%, more being a backlog answered
+# late, or the p99 of the client's lag was over 200 us. Such a round says nothing about latency.
 set -u
 ROUNDS=$1 SECS=$2; IFS=';' read -ra LOADS <<< "$3"; shift 3
 SERVER_CPUS=${SERVER_CPUS:-0} CLIENT_CPUS=${CLIENT_CPUS:-1-3} PORT=${PORT:-$((20000 + RANDOM % 8000))}
@@ -30,18 +31,18 @@ HERE=$(cd "$(dirname "$0")" && pwd); BIN=$(mktemp -d); OUT=$BIN/out
 trap 'rm -rf "$BIN"' EXIT
 cc -O2 -pthread -o "$BIN/load" "$HERE/load.c" -lm || exit 1
 echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) cpus, Linux $(uname -r), server cpus $SERVER_CPUS, client cpus $CLIENT_CPUS, $ROUNDS rounds of ${SECS}s, path $LOAD_PATH${PATHS:+, paths$PATHS}${LOAD_HEADERS:+, headers $LOAD_HEADERS}${LOAD_ALSO:+, also $LOAD_ALSO on cpus $ALSO_CPUS}"
-ALSO_SECS=$(awk -v s="$SECS" 'BEGIN { print s + 0.2 }')
 for _ in $(seq "$ROUNDS"); do for load in "${LOADS[@]}"; do for c in "$@"; do
     PORT=$((PORT + 1)); label=${c%%=*}; cmd=${c#*=}; name=${label%%@*}
     path=$LOAD_PATH; if [[ $label == *@* ]]; then path=${label#*@}; fi
     taskset -c "$SERVER_CPUS" ${cmd//%P/$PORT} > /dev/null 2>&1 & pid=$!
     sleep 0.2
     if [ -n "$ALSO_CONNS" ]; then
-        env -u LOAD_BODY -u LOAD_RATE -u LOAD_CLOSE ${ALSO_RATE:+LOAD_RATE=$ALSO_RATE} ${ALSO_CLOSE:+LOAD_CLOSE=1} \
-            taskset -c "$ALSO_CPUS" "$BIN/load" "$PORT" "$pid" 1 "$ALSO_CONNS" 1 "$ALSO_SECS" "$ALSO_PATH" > "$BIN/also" 2>&1 & also=$!
+        env -u LOAD_BODY -u LOAD_RATE -u LOAD_CLOSE -u LOAD_TAIL ${ALSO_RATE:+LOAD_RATE=$ALSO_RATE} ${ALSO_CLOSE:+LOAD_CLOSE=1} \
+            taskset -c "$ALSO_CPUS" "$BIN/load" "$PORT" "$pid" 1 "$ALSO_CONNS" 1 "$SECS" "$ALSO_PATH" > "$BIN/also" 2>&1 & also=$!
+        sleep 0.05
     fi
     read -r threads conns depth rate <<< "$load"
-    row=$(env -u LOAD_RATE -u LOAD_CLOSE ${rate:+LOAD_RATE=$rate} \
+    row=$(env -u LOAD_RATE -u LOAD_CLOSE -u LOAD_TAIL ${rate:+LOAD_RATE=$rate} ${ALSO_CONNS:+LOAD_TAIL=0.5} \
         taskset -c "$CLIENT_CPUS" "$BIN/load" "$PORT" "$pid" "$threads" "$conns" "$depth" "$SECS" "$path" 2>&1)
     echo "$load|$name|$rate|$row" >> "$OUT"
     if [ -n "$ALSO_CONNS" ]; then wait "$also"; echo "$load|$name+|$ALSO_RATE|$(cat "$BIN/also")" >> "$OUT"; fi
@@ -68,7 +69,7 @@ for (load, name), v in sorted(runs.items(), key=first):
     p99 = [r["p99_us"] for r in v]
     print(f"{load:<{wide}} {name:<12} {len(v):>2}  {'-' if name.endswith('+') else span(v, 'cpu_ns_per_req'):<24} {span(v, 'rps'):<32} {mid(v, 'p99_us'):<7.0f} {mid(v, 'server_cores'):<5.2f} {size:<11} {mid(v, 'p50_us'):<7.0f} {f'{min(p99):.0f}-{max(p99):.0f}':<15} {mid(v, 'p999_us'):<8.0f} {mid(v, 'steal_pct'):.1f}")
 for (load, name), v in sorted(rated.items(), key=first):
-    missed, late = sum(r["rps"] < 0.98 * r["due_rps"] for r in v), sum(r["lag99_us"] > 200 for r in v)
+    missed, late = sum(abs(r["rps"] - r["due_rps"]) > 0.02 * r["due_rps"] for r in v), sum(r["lag99_us"] > 200 for r in v)
     print(f"{load:<{wide}} {name:<12} rate missed by over 2% in {missed} of {len(v)} rounds, lag p99 over 200 us in {late}")
 for key, rows in bad.items(): print("FAILED", *key, len(rows), "runs, first:", rows[0][:200])
 P

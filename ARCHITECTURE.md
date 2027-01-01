@@ -174,13 +174,23 @@ The pattern lives in `worker.blood` alone. Parser, router and writer see only by
 
 **Waiting.** `submit_and_wait(1)`. No `TIMEOUT` entries: `push_timeout` completes on any other completion, so it
 would have to be queued again every turn. The exceptions are turns in which nothing else might wake the worker in time:
-it stopped accepting (no descriptors left, or a stop), put a sweep off, or has no poll on its eventfd.
+not all its accepts are in flight (no descriptors left, or a stop), it put a sweep off, or it has no poll on its eventfd.
 
 **One wait does not bring all that is ready.** With `DEFER_TASKRUN` this kernel (6.18.44) runs at most 20 deferred polls
 and accepts per `io_uring_enter` that waits for one completion (counted in C: 200 ready sockets took 10 calls). The
 others queue, while connections that are read after their own `SEND` are served in every turn. Beside 256 busy
 connections a new one therefore waited 17 to 61 ms in 7 of 8 short runs, on `epoll` about 3. Phase 11 mends it: after a
 large turn the worker asks again without waiting.
+
+**A turn ends.** On the ring it takes at most 1024 completions and leaves the rest in the CQ, where the next wait finds
+it at once. Without that bound, above some 500 busy connections the 512-entry SQ filled, `push_reply` submitted inside
+the turn, and what that brought joined the same turn: 115,000 to 250,000 completions and 1 to 2 s (counted in the review
+of phase 11) without a clock, a sweep or an accept. `std.sys.Uring` fixes the SQ at 512 and does not say how many
+completions are ready, so neither can be the bound. The turns of `poll.blood` end by themselves.
+
+**32 accepts are in flight,** because an accept takes one connection and is queued again a turn later. `std` has no
+multishot accept. Beside 1000 busy connections a worker makes about 100 turns a second: of 2000 new connections a second
+8 accepts served 412 and 16 served 1254; 32 kept up after a backlog, as `epoll` did (bench/RESULTS.md, phase 11b).
 
 ### Without io_uring (phase 8)
 
@@ -544,6 +554,6 @@ Still **UNVERIFIED**:
 | Assumption | How to check | If it is wrong |
 |---|---|---|
 | `addr6` works on a kernel with IPv6 | `bench/accept PORT limits` on such a machine, such as CI's runner; it skips elsewhere | Fix `bind_all`, or drop the option |
-| Other kernels have the limit of 20 per wait too | `/tmp/blud/owner10/tw.c`, in phase 12 on GitHub's runner | Where there is no limit, the extra waits of phase 11 find nothing, and the worker stops them |
+| Other kernels have the limit of 20 per wait too | `/tmp/blud/owner10/tw.c`, in phase 12 on GitHub's runner | Where there is no limit, the extra waits of phase 11 find nothing and cost up to 16 calls per large turn (unmeasured) |
 | `pg` with a password (SCRAM) and with TLS, which need `crypto.awslc` and `tls.awslc` | When someone needs it | One connection thread behind a channel |
 | Docker's default profile blocks io_uring and allows what the fallback calls (`epoll`, `eventfd2`, `signalfd4`, `sendfile`), and a profile with the three calls gives the ring | `docker run` with `bench/app`, on a machine with a Docker daemon | The blocked call is in the message of `serve` or in `strace`; the README names it |

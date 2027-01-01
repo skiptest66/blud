@@ -10,6 +10,9 @@ priv const READS_MAX: u64 = 16
 priv const WAIT_STEP: u64 = 20
 /// The waits of one turn after the first. Without them, connections read after their `SEND` overtake the rest.
 priv const WAITS_MAX: u64 = 16
+/// The completions of one turn on the ring, the rest stays in the CQ. Without a bound a full SQ submits inside
+/// the turn, what that brings joins it, and above some 500 busy connections the turn does not end.
+priv const TURN_MAX: u64 = 1024
 /// A connection drops an empty request buffer that grew larger than this.
 priv const TAIL_KEEP: u64 = 32_768
 
@@ -32,7 +35,8 @@ priv linear struct Loop {
     now: i64 = -1
     /// The bytes of the unfinished requests that the connections keep.
     buffered: u64 = 0
-    accepting: bool = false
+    /// The accepts in flight, see `arm_accept`.
+    accepting: u32 = 0
     /// Takes the requests of `Res.later` to the helpers.
     helpers: ToHelpers
     port: std.sync.Shared<Port>
@@ -46,8 +50,6 @@ priv linear struct Loop {
     lingering: u64 = 0
     /// The completions of the last turn. Many mean that more are ready than one wait brings.
     handled: u64 = 0
-    /// One wait brought over `2 * WAIT_STEP` polls: this kernel has no such limit, so it is not asked again.
-    unlimited: bool = false
     /// The descriptors that the table in `res` names.
     opened: std.sync.Shared<Opened>
 }
@@ -119,11 +121,11 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
         match watch_listener(mut w) { .Ok(_) => (), .Err(e) => return .Err(e) }
     }
     arm_accept(mut w)
+    let accepts: u32 = if w.ring.is_empty() { 1 } else { ACCEPTS }
     loop {
-        let waits: u64 = 0
         if !w.waking { w.waking = w.ring.is_empty() || arm_wake(mut w.ring[0], w.port) }
         // These wait for a later turn, and nothing else may wake the worker.
-        let tick = !w.accepting || !w.waking || w.late || w.lingering > 0
+        let tick = w.accepting < accepts || !w.waking || w.late || w.lingering > 0
         if w.ring.is_empty() {
             match poll_wait(mut w, if tick { .Some(500_000_000u64) } else { .None }) { .Ok(_) => (), .Err(e) => return .Err(e) }
         } else {
@@ -132,8 +134,7 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY {
                 return .Err(std.sys.io_of(-rc, "io_uring_enter"))
             }
-            if !w.unlimited { waits = std.num.min(w.handled / WAIT_STEP, WAITS_MAX) }
-            for _ in 0..waits { let _ = w.ring[0].submit_and_wait(0) }
+            for _ in 0..std.num.min(w.handled / WAIT_STEP, WAITS_MAX) { let _ = w.ring[0].submit_and_wait(0) }
         }
         let before = w.now
         let now = (std.sys.Clock.now() / 1_000_000_000).to_i64()
@@ -143,10 +144,10 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             w.now = now
             let _ = res_tick(mut w.res, std.sys.Clock.wall())
         }
-        if ticked && !w.accepting { arm_accept(mut w) }
+        if ticked { arm_accept(mut w) }
         let handled: u64 = 0
-        let polls: u64 = 0
         loop {
+            if handled >= TURN_MAX && !w.ring.is_empty() { break }
             let c = if w.ring.is_empty() { poll_next(mut w) } else { w.ring[0].pop_cqe() }
             if !c.ok { break }
             handled += 1
@@ -162,7 +163,6 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             }
             let .Some(slot) = slot_of(w, c.user_data) else { continue }
             if op == OP_POLL {
-                polls += 1
                 polled(mut w, slot, c.res, c.flags, handle)
             } else if op == OP_SEND {
                 sent(mut w, slot, c.res, handle)
@@ -171,7 +171,6 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
             }
         }
         w.handled = handled
-        if waits == 0 && polls > 2 * WAIT_STEP { w.unlimited = true }
         if !w.ring.is_empty() { w.ring[0].commit_cq() }
         if ticked {
             // After a silence the requests that end it are still arriving: sweep a second later.

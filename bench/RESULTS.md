@@ -3,6 +3,204 @@
 Newest first. Rules: TEAM_RULES.md. Commands: PLAN.md, "Benchmark plan". Every number is from one shared 4-CPU virtual
 machine over loopback, so it compares servers with each other and says nothing absolute.
 
+### Phase 11b: turns that end, several accepts
+
+`prev` is phase 11 as merged (`e803ac6`), `blud` the same with the changes of 11b and 8 accepts
+in flight (measured before they were committed; 32 were merged, see the last two tables),
+`rival` `pkg/http`, `noring` `blud` on `epoll`. Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44, no other load,
+rounds of 0.7 s, interleaved. Built with `blood build bench_app.main --release`. Each block is one `bench/run.sh`:
+
+```text
+A     bench/run.sh 14 0.7 "3 16 1;3 64 1;3 256 1;3 64 16;3 1000 1"   each server `APP PORT 1`
+B     LOAD_ALSO="64 / 500 close" (then "256 / 2000 close", "256 / 5000 close") CLIENT_CPUS=1-2 ALSO_CPUS=3
+        bench/run.sh 10 0.7 "2 256 1"
+D     SERVER_CPUS=0-1 CLIENT_CPUS=2-3 bench/run.sh 14 0.7 "2 64 1 200000;2 256 1 200000"   each server `APP PORT 2`
+```
+
+**A turn on the ring ends again.** On `e803ac6`, beside 1000 busy connections the new check (`bench/accept busy`) got
+no reply within 5 s in 5 of 6 runs, and 3.8 s for `/pass` in the sixth. With 11b `/pass` takes at most 58 ms and a new
+connection 55 (one run of the check; bound 300 ms).
+
+**A. CPU per request is the same up to 256 connections. At 1000 Blud looks dearer, and does more:** 12394 and 12453 ns
+against 11295 and 10878. In 10 more runs of one 0.7 s window after 0.3 s of warm-up, `e803ac6` left a median 255 of the
+1000 connections without any reply (111 to 371), 11b none in any run. Their requests count nowhere, so the p99 of `prev`
+is that of the served ones only. (Counted with a copy of `bench/load.c` that prints the replies of each connection, not in the
+repository.)
+
+```text
+# 14 rounds
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+3 1000 1   prev         14  11295 [7737-12567]       81514 [73508-118884]             9216    0.92  103         6912    6912-13312      506240   0.0
+3 1000 1   blud         14  12394 [10708-16080]      73942 [57275-87417]              17536   0.90  103         12544   13824-22784     535552   1.4
+3 1000 1   prev-again   14  10878 [6286-13736]       84104 [66729-149349]             9472    0.92  103         6656    6144-12288      502272   1.4
+3 1000 1   blud-again   14  12453 [9557-14499]       70932 [61238-92745]              17152   0.89  103         13184   13056-21248     563968   1.4
+3 16 1     prev         14  6871 [6067-8220]         145297 [121485-164552]           182     1.00  103         107     174-217         255      0.0
+3 16 1     blud         14  6739 [5729-10861]        148130 [91918-174302]            185     1.00  103         104     170-529         274      0.0
+3 16 1     prev-again   14  6734 [6095-7792]         148272 [128060-163890]           184     1.00  103         104     153-214         273      0.0
+3 16 1     blud-again   14  6728 [5965-8039]         148414 [124227-167360]           190     1.00  103         106     158-262         250      0.0
+3 256 1    prev         14  4803 [3444-6788]         207426 [144581-288990]           2201    1.00  103         1120    1244-3210       2790     0.7
+3 256 1    blud         14  4656 [3418-9039]         212552 [110081-291744]           2206    1.00  103         1124    1411-5632       2692     1.4
+3 256 1    prev-again   14  4491 [3798-9619]         221687 [102895-260067]           2130    0.99  103         1115    1635-3912       3100     1.4
+3 256 1    blud-again   14  4308 [3249-7948]         231202 [125410-307259]           1766    1.00  103         998     981-4096        2638     1.4
+3 64 1     prev         14  3840 [3287-5902]         260038 [168993-303631]           396     1.00  103         240     281-667         575      0.0
+3 64 1     blud         14  3785 [3535-5478]         263824 [182296-282465]           392     1.00  103         234     280-565         540      0.0
+3 64 1     prev-again   14  4373 [3643-7325]         225533 [136386-274169]           476     1.00  103         263     291-1250        630      0.0
+3 64 1     blud-again   14  4297 [3612-5654]         232284 [175384-276328]           465     1.00  103         254     341-944         600      0.0
+3 64 16    prev         14  338 [284-585]            2939556 [1713184-3515627]        595     1.00  103         330     412-946         1038     1.4
+3 64 16    blud         14  372 [311-462]            2685856 [2162897-3207131]        608     1.00  103         366     489-1259        1036     1.4
+3 64 16    prev-again   14  349 [306-432]            2852636 [2304400-3261790]        644     1.00  103         343     460-1303        1062     1.4
+3 64 16    blud-again   14  376 [280-557]            2640430 [1792176-3559259]        692     1.00  103         350     394-1582        1085     2.1
+```
+
+**Depth 16 and the stop rule for the accepts.** In the table above both medians of `blud` at depth 16 are over 5% above
+those of `prev` (10 and 8%), which by the rule set beforehand means 4 accepts. The same load again, 40 rounds, with
+both: 8 accepts are at -1 and +3%, 4 at +7 and -1%. A third run (below, 32 accepts) has 356 against 358 ns. The first
+result does not repeat and 4 is no cheaper.
+
+```text
+# 40 rounds, `blud4` has 4 accepts
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+3 64 16    prev         40  351 [272-792]            2837042 [1254781-3666193]        635     0.99  103         338     401-1252        1090     1.4
+3 64 16    blud         40  348 [278-565]            2858815 [1763147-3599606]        648     1.00  103         334     381-1249        1052     1.4
+3 64 16    blud4        40  374 [283-842]            2657280 [1186068-3537363]        700     1.00  103         344     396-1122        960      1.4
+3 64 16    prev-again   40  334 [275-512]            2958528 [1947819-3632489]        632     1.00  103         327     405-986         972      1.4
+3 64 16    blud-again   40  343 [286-649]            2910231 [1535326-3491404]        668     1.00  103         328     408-1000        984      1.4
+3 64 16    blud4-again  40  330 [288-622]            3021154 [1602217-3458968]        625     1.00  103         323     381-1396        1110     1.4
+```
+
+**B. Beside 256 busy connections 2000 new ones a second are served, as many as are due; `e803ac6` serves 975.** They
+wait 4.0 ms in the median and 6.4 at the p99. At 5000 a second Blud missed the rate in 4 of 10 rounds, `epoll` in none.
+At 500 a second the wait is 3.7 ms in the median and 5.9 at the p99, against 5.1 and 11 before. Rows with `+` are the
+second client; its latency runs from when each request was due.
+
+```text
+# also 64 / 500 close
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+2 256 1    prev         10  4378 [3239-6576]         223668 [137126-302321]           1872    0.97  103         1174    1267-2907       3112     1.4
+2 256 1    prev+        10  -                        514 [499-517]                    11008   0.97  122         5120    6400-51712      11776    0.7
+2 256 1    blud         10  3766 [3224-4399]         257306 [219927-304664]           1735    0.98  103         928     1132-3014       2492     1.4
+2 256 1    blud+        10  -                        513 [511-517]                    5888    0.97  122         3696    4096-11520      6784     1.4
+2 256 1    rival        10  5964 [5390-7664]         161034 [118815-180641]           2882    0.96  103         1561    2492-3605       3920     1.4
+2 256 1    rival+       10  -                        509 [464-594]                    46976   0.95  122         26240   34560-191488    49664    1.4
+2 256 1    noring       10  5154 [3769-8529]         191600 [117021-264974]           2884    1.00  103         1094    1968-4608       3678     1.4
+2 256 1    noring+      10  -                        514 [509-517]                    9344    1.00  122         3035    4864-13568      10496    1.4
+2 256 1    prev+        rate missed by over 2% in 1 of 10 rounds, lag p99 over 200 us in 1
+2 256 1    blud+        rate missed by over 2% in 0 of 10 rounds, lag p99 over 200 us in 1
+2 256 1    rival+       rate missed by over 2% in 4 of 10 rounds, lag p99 over 200 us in 0
+2 256 1    noring+      rate missed by over 2% in 0 of 10 rounds, lag p99 over 200 us in 1
+# also 256 / 2000 close
+2 256 1    prev         10  3981 [3480-5627]         245854 [166286-284154]           2144    0.96  103         1014    1443-2903       3051     1.4
+2 256 1    prev+        10  -                        975 [661-1091]                   494336  0.96  122         299776  458752-661504   497280   1.4
+2 256 1    blud         10  3976 [3477-8235]         240392 [101788-277484]           2014    0.96  103         1015    1691-4012       3124     2.1
+2 256 1    blud+        10  -                        2031 [2027-2041]                 6400    0.96  122         4014    5120-12800      6912     2.9
+2 256 1    rival        10  5562 [5346-7099]         168896 [123761-177722]           2537    0.94  103         1543    2172-5888       4992     1.4
+2 256 1    rival+       10  -                        678 [558-744]                    626048  0.94  122         384768  594432-658688   630912   1.4
+2 256 1    noring       10  5990 [4069-10751]        167671 [92699-245027]            3058    1.00  103         1418    1691-4608       3812     0.0
+2 256 1    noring+      10  -                        2037 [2017-2054]                 9472    1.00  122         3492    4608-15104      10624    1.4
+2 256 1    prev+        rate missed by over 2% in 10 of 10 rounds, lag p99 over 200 us in 1
+2 256 1    blud+        rate missed by over 2% in 0 of 10 rounds, lag p99 over 200 us in 0
+2 256 1    rival+       rate missed by over 2% in 10 of 10 rounds, lag p99 over 200 us in 0
+2 256 1    noring+      rate missed by over 2% in 0 of 10 rounds, lag p99 over 200 us in 0
+# also 256 / 5000 close
+2 256 1    prev         10  3901 [3402-5566]         250714 [169687-289912]           1935    0.97  103         1011    1325-2965       2420     2.1
+2 256 1    prev+        10  -                        980 [693-1148]                   735872  0.97  122         452992  700672-801280   742784   1.4
+2 256 1    blud         10  4160 [3301-5570]         229100 [165712-291596]           2193    0.95  103         1048    1232-4608       2889     1.4
+2 256 1    blud+        10  -                        5030 [4861-5495]                 8960    0.96  122         4174    4608-256000     10240    1.4
+2 256 1    rival        10  6104 [4518-6998]         154786 [132688-212209]           2646    0.93  103         1716    2389-3011       4864     1.4
+2 256 1    rival+       10  -                        600 [520-1134]                   801408  0.93  122         498560  700672-824064   807296   1.4
+2 256 1    noring       10  5582 [3865-12025]        179592 [82723-256814]            3203    0.99  103         1158    1733-4096       4195     1.4
+2 256 1    noring+      10  -                        5026 [4938-5061]                 13440   0.99  122         2825    4608-22016      14720    1.4
+2 256 1    prev+        rate missed by over 2% in 10 of 10 rounds, lag p99 over 200 us in 1
+2 256 1    blud+        rate missed by over 2% in 4 of 10 rounds, lag p99 over 200 us in 1
+2 256 1    rival+       rate missed by over 2% in 10 of 10 rounds, lag p99 over 200 us in 0
+2 256 1    noring+      rate missed by over 2% in 0 of 10 rounds, lag p99 over 200 us in 2
+```
+
+**D. At 200000 requests per second on two cores the p99 is the same for all three,** in ranges that overlap: 104 to 120
+us at 256 connections, 88 to 102 at 64. The lead at 256 that phase 11 saw did not come back. Blud took 22 to 29% less CPU
+than `pkg/http`.
+
+```text
+# 14 rounds
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+2 256 1 200000 prev         14  5083 [4803-5821]         200030 [199842-200386]           116     1.02  103         24      78-1624         1842     0.0
+2 256 1 200000 blud         14  5303 [4874-6599]         200000 [199762-200156]           120     1.06  103         25      66-522          728      0.0
+2 256 1 200000 blud-again   14  5124 [4681-5784]         199962 [199863-200147]           104     1.02  103         24      72-1721         905      0.0
+2 256 1 200000 rival        14  6762 [6173-7761]         199948 [199828-200094]           112     1.35  103         27      83-1377         1361     0.0
+2 64 1 200000  prev         14  5134 [4601-5976]         199922 [199837-199941]           96      1.03  103         24      70-218          314      0.0
+2 64 1 200000  blud         14  5001 [4564-6038]         199932 [199866-199989]           88      1.00  103         22      63-1947         304      0.0
+2 64 1 200000  blud-again   14  5190 [4530-5817]         199929 [199819-204393]           102     1.04  103         24      71-13568        334      0.0
+2 64 1 200000  rival        14  7032 [6412-7510]         199906 [199848-199960]           90      1.40  103         27      64-951          256      0.0
+2 256 1 200000 prev         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+2 256 1 200000 blud         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+2 256 1 200000 blud-again   rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+2 256 1 200000 rival        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
+2 64 1 200000  prev         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+2 64 1 200000  blud         rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+2 64 1 200000  blud-again   rate missed by over 2% in 1 of 14 rounds, lag p99 over 200 us in 0
+2 64 1 200000  rival        rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 0
+```
+
+**8 accepts are too few for many busy connections.** A turn takes at most one connection per accept in flight, and
+beside 1000 busy connections there are about 100 turns a second. Of 2000 new connections a second 8 accepts serve 412,
+16 serve 1254, 32 serve 2160 (with a backlog), `epoll` 2042, and `e803ac6` served 3. Beside 256 at 5000 a second the
+rounds that miss the rate are 4, 1 and 0 of 10. With 32 no load of A differs from 8 by more than two runs of one binary
+differ, and the p99.9 at 1000 connections, where the client's own 1000 connects wait to be accepted, is 17 ms instead of
+400. So 32 were merged (`ACCEPTS` in `src/accept.blood`).
+
+```text
+# also 256 / 5000 close, 10 rounds, `blud8` is `blud`
+load       name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %
+2 256 1    blud8        10  4214 [3155-4775]         229478 [194801-306187]           1942    0.95  103         1086    1384-2535       2864     1.4
+2 256 1    blud8+       10  -                        5025 [4799-5552]                 16256   0.96  122         4096    5888-103168     17664    1.4
+2 256 1    blud16       10  4104 [3358-7318]         229778 [118891-288064]           2012    0.94  103         1102    1389-3693       3051     1.4
+2 256 1    blud16+      10  -                        5026 [5011-5305]                 6912    0.94  122         4224    4864-61440      7552     0.7
+2 256 1    blud32       10  4580 [4024-5972]         207590 [156608-238592]           2012    0.94  103         1155    1409-3426       3137     1.4
+2 256 1    blud32+      10  -                        5024 [4984-5052]                 6400    0.94  122         4736    4864-11264      8960     1.4
+2 256 1    noring       10  4603 [3504-11755]        214126 [84741-284496]            2647    0.99  103         1093    1594-4096       3422     1.4
+2 256 1    noring+      10  -                        5024 [4978-5117]                 10496   0.99  122         2566    5632-27392      12032    1.4
+2 256 1    blud8+       rate missed by over 2% in 4 of 10 rounds, lag p99 over 200 us in 1
+2 256 1    blud16+      rate missed by over 2% in 1 of 10 rounds, lag p99 over 200 us in 0
+2 256 1    blud32+      rate missed by over 2% in 0 of 10 rounds, lag p99 over 200 us in 0
+2 256 1    noring+      rate missed by over 2% in 0 of 10 rounds, lag p99 over 200 us in 0
+# also 256 / 2000 close, 10 rounds, `blud8` is `blud`
+2 1000 1   blud8        10  9215 [7365-12729]        93410 [65807-113510]             32128   0.84  103         9984    27648-40448     357248   0.0
+2 1000 1   blud8+       10  -                        412 [39-731]                     718464  0.84  122         620928  600320-854272   721152   0.0
+2 1000 1   blud16       10  9380 [4742-11916]        85582 [71330-196351]             24064   0.84  103         11392   6400-32256      29696    1.4
+2 1000 1   blud16+      10  -                        1254 [910-2413]                  415872  0.84  122         328704  179712-562944   418816   1.4
+2 1000 1   blud32       10  9322 [6757-12097]        89602 [68045-131484]             14848   0.85  103         11392   10496-19200     16128    1.4
+2 1000 1   blud32+      10  -                        2160 [1951-2254]                 125824  0.85  122         72576   60416-241664    129920   1.4
+2 1000 1   noring       10  12708 [8881-13854]       78548 [72035-110935]             14208   1.00  103         12672   11264-18432     16640    1.4
+2 1000 1   noring+      10  -                        2042 [2015-2441]                 44416   1.00  122         23296   30208-168448    46592    1.4
+2 1000 1   blud8+       rate missed by over 2% in 10 of 10 rounds, lag p99 over 200 us in 1
+2 1000 1   blud16+      rate missed by over 2% in 10 of 10 rounds, lag p99 over 200 us in 3
+2 1000 1   blud32+      rate missed by over 2% in 10 of 10 rounds, lag p99 over 200 us in 4
+2 1000 1   noring+      rate missed by over 2% in 2 of 10 rounds, lag p99 over 200 us in 2
+# also 256 / 2000 close, another run, 10 rounds
+2 1000 1   prev         10  6801 [5380-10618]        138341 [91580-183395]            9088    0.94  103         5248    5376-19200      358144   1.4
+2 1000 1   prev+        10  -                        3 [1-11]                         517120  0.93  122         423168  319488-845568   517120   1.4
+2 1000 1   blud8        10  9562 [7015-12435]        87316 [68673-114761]             41344   0.83  103         10496   32512-45568     361472   1.4
+2 1000 1   blud8+       10  -                        344 [101-654]                    738176  0.83  122         636288  622848-826368   739456   1.4
+2 1000 1   prev+        rate missed by over 2% in 10 of 10 rounds, lag p99 over 200 us in 0
+2 1000 1   blud8+       rate missed by over 2% in 10 of 10 rounds, lag p99 over 200 us in 1
+# A again with 32 accepts, 14 rounds
+3 1000 1   prev         14  10447 [6227-13929]       87624 [67238-150900]             9984    0.92  103         6400    6656-19968      473600   2.1
+3 1000 1   blud8        14  11620 [8599-13928]       78844 [68041-108361]             15488   0.94  103         11904   10752-17920     403200   2.9
+3 1000 1   blud32       14  12487 [7786-15072]       79016 [63532-125394]             16000   0.98  103         12544   9472-20480      16896    1.4
+3 16 1     prev         14  7124 [6098-8310]         140132 [120254-163359]           191     1.00  103         107     166-224         293      0.0
+3 16 1     blud8        14  6744 [5841-9245]         148068 [107973-170963]           196     1.00  103         103     173-214         290      0.0
+3 16 1     blud32       14  7244 [6297-8112]         137850 [122800-157888]           204     1.00  103         109     175-284         317      0.0
+3 256 1    prev         14  4390 [3490-6748]         222764 [146881-283280]           2412    0.99  103         1024    1510-3779       3286     2.9
+3 256 1    blud8        14  4290 [3577-9069]         231224 [109603-278432]           2067    0.99  103         1032    1588-4016       3342     2.9
+3 256 1    blud32       14  4666 [3843-9512]         208770 [103070-259164]           2680    0.99  103         1071    1738-6144       3338     2.1
+3 64 1     prev         14  4322 [3698-4833]         231152 [200633-269943]           434     1.00  103         270     321-789         782      1.4
+3 64 1     blud8        14  4025 [3583-4929]         246214 [202481-278395]           490     1.00  103         247     323-707         724      0.0
+3 64 1     blud32       14  4201 [3469-5690]         234213 [173399-288017]           476     1.00  103         250     309-965         872      0.7
+3 64 16    prev         14  358 [306-433]            2771680 [2303857-3256510]        764     1.00  103         338     581-2625        1431     1.4
+3 64 16    blud8        14  356 [302-623]            2724610 [1592685-3306308]        734     0.99  103         341     468-1457        1753     2.9
+3 64 16    blud32       14  348 [325-457]            2851448 [2179119-3069805]        692     0.99  103         337     569-1127        1412     4.3
+```
+
 ### Phase 11: many connections
 
 `prev` is the end of 10b (`4407ff2`), `blud` the same with the extra waits of phase 11, `rival` `pkg/http`, `noring` `blud` on
@@ -11,6 +209,7 @@ machine over loopback, so it compares servers with each other and says nothing a
 
 **New connections beside 256 busy ones wait 4.1 ms instead of 20.9 in the median, and 12 instead of 34 at the p99** (B).
 `pkg/http` takes 28 and 63 ms. Connections that are quiet most of the time get their reply after 1.4 instead of 6.7 ms (C).
+The p99 of B and C is too low: the second client's window outlived the busy load by about 0.2 s (mended in 11b).
 
 **CPU per request is the same within the noise** (A). Less at 256 connections was expected, and did not show.
 
@@ -68,10 +267,11 @@ load       name          n  cpu ns/request           requests/s                 
 2 256 1    noring+      rate missed by over 2% in 0 of 14 rounds, lag p99 over 200 us in 1
 ```
 
-**The p99 on two cores at an equal rate** (D). At 200000 requests per second Blud is lower, 136 and 212 us against 313. At
-300000 `pkg/http` has the lower median, 236 against 344 and 314, in ranges that overlap. At 400000 the client itself was late in
-4 to 8 of 14 rounds, so that row says nothing about latency. By the rule of PLAN.md the matter is closed: the gap of the
-earlier tables came from unequal rates. Blud took 19 to 25% less CPU than `pkg/http` at 200000 and 300000.
+**The p99 on two cores at an equal rate** (D). At 200000 requests per second with 256 connections Blud is lower, 136 and
+212 us against 313; with 64 `pkg/http` is, 106 against 124 and 155. At 300000 `pkg/http` has the lower median, 236 against
+344 and 314. At 400000 the client itself was late in 4 to 8 of 14 rounds, so that row says nothing about latency. The
+ranges overlap, so by the rule of PLAN.md the matter is closed. Blud took 19 to 27% less CPU than `pkg/http` at 200000
+and 300000.
 
 ```text
 load           name          n  cpu ns/request           requests/s                       p99 us  cores reply bytes p50 us  p99 min-max     p99.9 us steal %

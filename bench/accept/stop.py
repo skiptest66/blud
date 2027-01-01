@@ -1,6 +1,5 @@
 """`stop`: what a server does on SIGTERM and SIGINT. Starts the app itself, once per case."""
 import os
-import select
 import signal
 import socket
 import subprocess
@@ -263,40 +262,8 @@ def check_forced(app):
     s.close()
 
 
-def check_descriptors(app):
-    """Without a free descriptor the rest waits in the backlog, and costs nothing."""
-    server = Server(app, descriptors=64).ready()
-    conns = [dial(server.port) for _ in range(150)]
-    for s in conns:
-        s.sendall(GET)
-    time.sleep(0.5)
-    ready = select.select(conns, [], [], 0)[0]
-    assert 40 < len(ready) < 64, len(ready)
-    before = cpu(server.process.pid)
-    time.sleep(1)
-    spent = cpu(server.process.pid) - before
-    assert spent <= 2, f"{spent} ticks of CPU in an idle second"
-    for s in ready:
-        assert OK.fullmatch(s.recv(4096))
-        s.close()
-        conns.remove(s)
-    for s in conns[:40]:
-        s.settimeout(3)
-        assert OK.fullmatch(s.recv(4096))
-    for s in conns:
-        s.close()
-    server.end(server.signal())
-    print(f"ok  with 64 descriptors {len(ready)} of 150 connections are answered, the rest once those leave")
-
-
-def cpu(pid):
-    fields = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
-    return int(fields[11]) + int(fields[12])
-
-
 def run(app):
     try:
-        check_descriptors(app)
         check_backlog(app)
         check_drain(app, 1, signal.SIGTERM)
         check_drain(app, 2, signal.SIGINT)

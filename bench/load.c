@@ -6,6 +6,8 @@
 // does not wake late.
 // LOAD_CLOSE=1, with a rate only: each request opens a connection, sends `Connection: close` and reads to the
 // end. CONNS then bounds the connections open at once, and latency includes `connect`.
+// LOAD_TAIL=S keeps the load up for S seconds after the measured ones, for a second client that still measures.
+// Requests whose reply is not whole when the measured seconds end are left out, of the count and the latencies.
 // With LOAD_BODY set in the environment, POSTs its value as `application/json` instead.
 // With LOAD_HEADERS set to a file, its lines are the request's header lines, `Host` included, in
 // place of the three default ones. `headers.txt` is the set the measurements use.
@@ -40,7 +42,7 @@ static char req[65536];
 static int req_len;
 static double rate; // requests/s of one thread, 0 for a closed loop
 static volatile unsigned long t0, t1; // the measured window
-static volatile int phase; // 0 warm-up, 1 measuring, 2 stop
+static volatile int phase; // 0 warm-up, 1 measuring, 2 the tail, 3 stop
 
 static int bucket(unsigned long us) {
     unsigned long b = us < 4096 ? us : 4096 + (us - 4096) / 256;
@@ -118,7 +120,7 @@ static void *run_rate(void *arg) {
         epoll_ctl(ep, EPOLL_CTL_ADD, cs[i].fd, &e);
     }
     double due = w->start = now();
-    while (phase < 2) {
+    while (phase < 3) {
         unsigned long t = now();
         while (count && due <= t) {
             struct conn *c = idle[head]; unsigned long free_at = since[head];
@@ -165,7 +167,7 @@ static void *run(void *arg) {
         epoll_ctl(ep, EPOLL_CTL_ADD, cs[i].fd, &e);
         fire(&cs[i]);
     }
-    while (phase < 2) {
+    while (phase < 3) {
         int n = epoll_wait(ep, ev, 256, 100);
         for (int i = 0; i < n; i++) {
             struct conn *c = ev[i].data.ptr;
@@ -231,6 +233,9 @@ int main(int argc, char **argv) {
     unsigned long s0 = steal_ticks(), c0 = cpu_ns(pid); t0 = now(); phase = 1;
     usleep(secs * 1e6);
     unsigned long c1 = cpu_ns(pid); t1 = now(); unsigned long s1 = steal_ticks(); phase = 2;
+    const char *tail = getenv("LOAD_TAIL");
+    if (tail) usleep(atof(tail) * 1e6);
+    phase = 3;
     unsigned long reqs = 0, batches = 0, lags = 0; static unsigned long h[BUCKETS], g[BUCKETS];
     for (int i = 0; i < T; i++) { pthread_join(w[i].th, 0); reqs += w[i].reqs; for (int b = 0; b < BUCKETS; b++) { h[b] += w[i].hist[b]; batches += w[i].hist[b]; g[b] += w[i].lag[b]; lags += w[i].lag[b]; } }
     unsigned long acc = 0; int p50 = -1, p99 = -1, p999 = -1, max = 0, l99 = -1;
