@@ -60,15 +60,18 @@ def until_closed(s):
 
 
 def check_backlog(app):
+    """A full backlog drops a SYN, and that client waits a second for its next try."""
     server = Server(app).ready()
-    start = time.monotonic()
-    conns = [dial(server.port) for _ in range(4000)]
-    took = time.monotonic() - start
+    conns, worst = [], 0
+    for _ in range(4000):
+        start = time.monotonic()
+        conns.append(dial(server.port))
+        worst = max(worst, time.monotonic() - start)
     for s in conns:
         s.close()
-    assert took < 0.5, f"4000 connections took {took:.2f} s"
+    assert worst < 0.9, f"one of 4000 connections took {worst:.2f} s"
     server.end(server.signal())
-    print(f"ok  4000 connections in a row to a fresh server take {took:.2f} s")
+    print(f"ok  4000 connections in a row to a fresh server: the slowest takes {worst * 1000:.0f} ms")
 
 
 def check_drain(app, workers, sig):
