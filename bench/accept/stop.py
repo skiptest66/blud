@@ -27,11 +27,15 @@ class Server:
     def ready(self):
         for _ in range(500):
             assert self.process.poll() is None, self.process.stderr.read()
+            # A connect alone may reach the listener that `port_free` opens for a moment.
             try:
-                dial(self.port).close()
-                return self
+                with dial(self.port) as s:
+                    s.sendall(GET)
+                    if s.recv(4096):
+                        return self
             except OSError:
-                time.sleep(0.01)
+                pass
+            time.sleep(0.01)
         raise AssertionError(f"nothing listens on {self.port}")
 
     def dial(self):
