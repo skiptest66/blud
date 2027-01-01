@@ -3,3 +3,4 @@ target/
 *.db/
 bench/load
 bench/probe
+__pycache__/
