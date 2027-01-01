@@ -12,8 +12,8 @@ Phases 1 and 2 are written: `blood check` passes, `blood lint` has no findings a
 |---|---|
 | 0 Toolchain and target number | done |
 | 1 One worker that serves HTTP | coded and reviewed, findings fixed. Acceptance 1 to 4 pass. Item 5, the benchmark, ran before the fixes |
-| 2 Routes, handlers that do I/O, lasting connections | coded. Acceptance 1 to 4 pass. Not reviewed. Item 5, the benchmark, is still to run |
-| 3 JSON and large replies | specified |
+| 2 Routes, handlers that do I/O, lasting connections | coded, acceptance 1 to 5 pass. Review is running |
+| 3 JSON and large replies | in progress |
 | 4 to 7 | outlined in PLAN.md |
 
 ## Done
@@ -29,9 +29,7 @@ Phases 1 and 2 are written: `blood check` passes, `blood lint` has no findings a
 ## Next
 
 1. Review of phase 2 and fixes.
-2. Benchmark of item 5 against the phase 1 binary and the rival. The phase 1 binary is `/tmp/blud/app_prev` and
-   answers only `/` and `/allocs`, so it cannot run in the `/users/42/posts/7` table: leave it out there.
-3. Phase 3.
+2. Phase 3: bench changes first, then the candidates in the order of PLAN.md.
 
 ## UNVERIFIED items of ARCHITECTURE.md section 12
 
@@ -131,6 +129,55 @@ and the `shutdown` fallback of `start_close`. Not run: the "io_uring is unavaila
 `Thread.spawn`.
 
 ## Measured numbers
+
+### Phase 2 against phase 1 and `pkg/http`, commit d4be1f4
+
+Release defaults for all Blood servers. `prev` is the phase 1 binary after its review fixes (4980563). `blud-again` is
+`blud` under a second name. Both Blood servers hold the same 40-route table. Command: PLAN.md, "Benchmark plan".
+
+```text
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 16 1     floor        14  5842 [5441-7515]         170194 [133032-184014]           167     103
+3 16 1     blud         14  5845 [5397-6091]         172279 [163604-185248]           156     103
+3 16 1     blud-again   14  5791 [5356-6597]         172636 [151554-189313]           158     103
+3 16 1     prev         14  5870 [5309-6651]         171612 [150318-185635]           166     103
+3 16 1     rival        14  7230 [6601-9591]         138323 [104249-151475]           180     103
+3 256 1    floor        14  4294 [2820-10315]        229566 [94159-349417]            1962    103
+3 256 1    blud         14  4680 [2889-6945]         210545 [141903-341082]           1854    103
+3 256 1    blud-again   14  3850 [3012-9435]         260469 [104460-327199]           1896    103
+3 256 1    prev         14  4076 [3013-13175]        247088 [74804-331880]            1679    103
+3 256 1    rival        14  5964 [5625-7656]         167646 [130553-178595]           2167    103
+3 64 1     floor        14  3483 [3096-5249]         287048 [187769-322895]           324     103
+3 64 1     blud         14  3498 [3234-4781]         281680 [209120-309162]           354     103
+3 64 1     blud-again   14  3576 [3119-4285]         277592 [233343-319193]           329     103
+3 64 1     prev         14  3533 [3106-5550]         285180 [180146-317255]           344     103
+3 64 1     rival        14  6675 [6466-8934]         149786 [111907-154627]           738     103
+3 64 16    floor        14  276 [248-615]            3631673 [1625764-4037642]        436     103
+3 64 16    blud         14  271 [255-475]            3673560 [2106134-3955354]        444     103
+3 64 16    blud-again   14  296 [251-466]            3375054 [2113347-3924997]        477     103
+3 64 16    prev         14  266 [253-379]            3753654 [2637498-3945041]        446     103
+3 64 16    rival        14  548 [504-751]            1835542 [1311930-1954105]        894     103
+--- LOAD_PATH=/users/42/posts/7
+Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cpus, Linux 6.18.44-fc-v5796, server cpus 0, client cpus 1-3, 14 rounds of 0.7s, path /users/42/posts/7
+load       name          n  cpu ns/request           requests/s                       p99 us  reply bytes
+3 16 1     blud         14  5724 [5204-6571]         173866 [152156-192100]           148     102
+3 16 1     blud-again   14  5750 [5370-6316]         173544 [158303-188850]           148     102
+3 16 1     rival        14  7444 [6721-10015]        133698 [99829-148757]            187     102
+3 256 1    blud         14  5124 [3014-9274]         195115 [106273-331669]           1915    102
+3 256 1    blud-again   14  5312 [2944-7860]         188373 [127202-339613]           1901    102
+3 256 1    rival        14  6198 [5496-7968]         162078 [123680-179320]           2109    102
+3 64 1     blud         14  3718 [3123-6005]         269031 [166472-320117]           346     102
+3 64 1     blud-again   14  3556 [3256-5502]         281170 [179124-307027]           312     102
+3 64 1     rival        14  6872 [6592-8162]         145540 [122488-151655]           728     102
+3 64 16    blud         14  302 [277-388]            3312645 [2580078-3604339]        454     102
+3 64 16    blud-again   14  306 [276-467]            3264449 [2110284-3622153]        450     102
+3 64 16    rival        14  663 [616-746]            1500006 [1340817-1600524]        1001    102
+```
+
+- The exit test holds: lower median CPU per request than the rival at every load and on both paths, and `GET /` is
+  within the noise of phase 1.
+- At 256 connections the ranges overlap and two runs of the same binary differ by 20% on `/`. No ratio is quoted there.
 
 ### Phase 1 against `pkg/http`, commit dda2bfb
 
