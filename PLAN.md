@@ -1,7 +1,7 @@
 # Blud plan
 
 Read ARCHITECTURE.md first: it holds the reasons. This file says what to build, in which order, and how to
-tell that it is done. Phases 12 and 13 are specified for coding. Later ones have a goal, files, a check and a stop rule.
+tell that it is done. Phase 18 is specified for coding. Later ones have a goal, files, a check and a stop rule.
 
 Notation: "turn" is one pass of the event loop, "slot" is one connection's index. A "screening" number has fewer than
 14 rounds: it gives a direction, and nobody quotes it as a result.
@@ -13,38 +13,36 @@ Notation: "turn" is one pass of the event loop, "slot" is one connection's index
 | 11 | Many connections: nobody waits behind the busy ones, and a client with a fixed rate | done |
 | 12 | A second machine, and arm64 | done |
 | 13 | Quiet servers and short connections | stopped by its rules |
-| 14 | Connections spread evenly over the workers | outline |
+| 18 | The busy loop: whose turn it is, and no read that finds nothing | specified, next |
 | 16 | A Unix socket behind a proxy | outline |
-| 17 | Bursts of blocking jobs | outline |
-| 15 | Replies in parts: streams and server-sent events | outline, last |
+| 14 | Connections spread evenly over the workers | outline |
+| 15 | Replies in parts: streams and server-sent events | outline, only when an application needs it |
+| 17 | Bursts of blocking jobs | dropped, see "Not planned" |
 
 The rows are in the order of work. The numbers stay, because other documents use them.
 
 ### Why this order
 
-Every table so far has one shape: some connections that ask again at once, one saturated server, one machine. There, short
-requests are close to a C server that does not parse. What is left to win lies outside that shape. By what it costs an
-application:
+On GitHub's runners Blud beats `pkg/http` by 11 to 17% at 16 connections and by 7 to 12% at 64, not by half as on the
+VM, and its p99 is worse. Three quarters of a request are the kernel's TCP (phase 18), so our own code has little left
+to give. By what a weakness costs an application:
 
 | # | Weakness | Real? | Phase |
 |---|---|---|---|
-| 1 | Beside 256 busy connections a new one waited 17 to 61 ms for its reply in 7 of 8 short runs, on `epoll` 2 to 3 | **Real**, near saturation. No table shows it, a probe did. It also costs about a fifth of the CPU at 256 connections | 11 |
-| 2 | With 16 connections on 4 workers the busiest has 1.5 times its share at the median, and 2 times in one set of ten | **Real** behind a proxy with a small pool, which is how one gets TLS here. The busiest worker bounds the throughput | 14 |
-| 3 | A connection with one request takes 4 waits of the ring, and nobody has measured what it costs | **Real**, size unknown. A proxy that does not keep its connections works like this | 13 |
-| 4 | On a quiet server a request takes 4 system calls on the ring and 3 on `epoll` | **Real**, about 10% of the CPU in a screening. Small, but most servers are quiet most of the time | 13 |
-| 5 | One VM, one kernel, and never more than two workers under load | **Real** as an unknown: number 1 may depend on the kernel | 12 |
-| 6 | p99 at 256 connections on two cores: 743 and 934 us against 657 for `pkg/http` | **Undecided.** In a closed loop the faster server gets a quarter more requests, and the client has a queue too. Number 1 is a likely cause. Only an equal rate decides | 11 |
-| 7 | A burst of blocking jobs has a longer tail since phase 9: the p90 of a 5 ms job is 7.2 to 7.6 ms, before 6.3 to 6.5 | **Real** and small: both workers were saturated | 17 |
-| 8 | Two runs of one binary differ by 20 to 25% at 256 connections | **Mostly an artefact:** the C server spreads as far (2820 to 10315 ns). Number 1 probably adds to it | 11 |
-| 9 | A file that is not in the page cache blocks its worker | **Depends on the disk.** Here `/` beside a cold file of 200 MB took 2.6 and 3.3 ms at worst, beside a warm one 2.1 and 2.3 | none |
-| 10 | An unfinished head is scanned again at each read | **Artefact,** see "Not planned" | none |
+| 1 | The p99 at 16 connections is 9 to 40% above that of `pkg/http` on four CPUs, and at 256 on arm64 24 and 51% | **Real,** and the cause is known | 18 |
+| 2 | Three quarters of a request are TCP over loopback, also where the client is a proxy on the same machine | **Real.** The only large piece of CPU left | 16 |
+| 3 | With 16 connections on 4 workers the busiest has 1.5 times its share at the median, and 2 times in one set of ten | **Real** behind a proxy with a small pool. The busiest worker bounds the throughput. Fewer workers help too | 14 |
+| 4 | The busy tables of the runners may measure their client | **Likely.** Then the lead is larger than they show | 18 |
+| 5 | Up to 4% more CPU than v0.2.0 | **Real** and small, the price of phase 11 by the counts | 18 |
+| 6 | On a quiet server the ring costs up to 14% more than `epoll` | **Real** on x86-64, 2 to 5% on arm64. Phase 13 won back too little | none |
+| 7 | A burst of blocking jobs has a longer tail since phase 9: the p90 of a 5 ms job is 7.2 to 7.6 ms, before 6.3 to 6.5 | **Real** and small: both workers were saturated | none |
+| 8 | A file that is not in the page cache blocks its worker | **Depends on the disk.** Here `/` beside a cold file of 200 MB took 2.6 and 3.3 ms at worst, beside a warm one 2.1 and 2.3 | none |
+| 9 | An unfinished head is scanned again at each read | **Artefact,** see "Not planned" | none |
 
-Numbers 1, 3, 4 and 9 come from short probes on `71e00cf`, with other work on the machine. They are screening.
-
-**From here on.** 12 and 13 go at the same time: 12 runs on GitHub and changes no file in `src/`, 13 needs this machine. 14
-comes next, because the busiest worker bounds the throughput, and 16 needs it. 17 is small. 15 goes last: it is the
-only one that makes nothing faster, and optimization is the principle. An application that needs streams would move it up.
-The coordinator prepares v0.3.0 from phases 9 to 11 as soon as CI is green again (phase 12, step 1).
+**From here on.** 18 changes the path of every request and needs one session, so it goes first. 16 comes before 14: it
+makes requests cheaper, 14 only spreads them, and 16 can do without 14. 15 makes nothing faster, and optimization is
+the principle, so nobody starts it before an application asks. The coordinator prepares v0.3.0 from phases 9 to 11 as
+soon as CI is green, with 18 in it if it is done by then.
 
 ---
 
@@ -340,279 +338,251 @@ Then write into ARCHITECTURE.md, sections 1 and 3, what came out. Section 1 chos
 
 ---
 
-## Phase 12: a second machine, and arm64
+## Phases 12 and 13: done
 
-**Goal.** Know which results are this machine's, and whether Blud runs on arm64. Nothing here makes Blud faster, so it gets
-one session and at most five runs.
+Numbers in bench/RESULTS.md, the original text at `607dc7a:PLAN.md`. What still counts:
 
-**What reading found** (Blood at `c28f090`, Blud at `a43af16`):
-
-- **0.0.30 is published for Linux on arm64:** `SHA256SUMS.txt` of the release lists `blood-0.0.30-linux-arm64.tar.gz`, it
-  downloads, and `tools/install/install.sh` picks it for `Linux aarch64`. So the install step of `ci.yml` serves both. It
-  wants Clang 18 and a CPU like Graviton2 (`armv8.2-a`, LSE, dot product). Blood builds it on x86-64 and tries it under
-  QEMU only (`docs/targets.md`), so nobody is known to have run its io_uring there.
-- **Blud needs no change that reading shows.** `blood build bench_app.main --release --target linux-arm64 --emit ir` passes, for
-  v0.2.0 too. `std` has both forms of what differs: `accept4` 242, futex 98, the layouts of `epoll_event` and `stat`. The io_uring
-  numbers 425 to 427 and the ring's layout are the same. `bench/*.c` has nothing of x86.
-- **Two things can still differ.** arm64 orders memory more weakly: `helpers` and `stop` are the modes that would show it. And
-  `bitmask()` of a `u8x32` has no instruction there: the loop body of `line_end` is 22 instructions for 32 bytes, 6 on x86-64
-  (clang 18). So the head parser is expected to cost more, unmeasured.
-- **The runners have 2 CPUs,** as the repository is private: `ubuntu-24.04` and `ubuntu-24.04-arm` (GitHub's changelog, 29 January
-  2026; its minutes count against the allowance too). So the server gets CPU 0 and the client CPU 1, and table B of phase 11
-  cannot run: a client with a rate spins and needs a CPU of its own. The `busy` lines of `bench/check.sh` stand in for it.
-
-### Steps
-
-1. **First, and alone in a commit: CI is red on `a43af16`** (`stop-epoll`: exit after 0.007 s instead of 10). `port_free` listens
-   for a moment without `SO_REUSEPORT`. On a busy machine both connections of `half_sent` land on that listener and are reset when
-   it closes, and the server then has none. Reproduced with 300 ms behind the first `listen` (`strace -e inject`): the same
-   0.007 s. In `bench/accept/stop.py`, `Server.ready` must not trust a connect, only a reply:
-
-   ```python
-   try:
-       with dial(self.port) as s:
-           s.sendall(GET)
-           if s.recv(4096):
-               return self
-   except OSError:
-       pass
-   time.sleep(0.01)
-   ```
-
-   `src/` stays: a client that connects in that moment gets a reset where it would have been refused just before.
-2. `bench/run.sh`, the line with the machine: `$(lscpu | sed -n 's/^ *Model name: *//p' | head -1)` in place of the `grep` in
-   `/proc/cpuinfo`, which has no such line on arm64.
-3. `bench/waits.c`, from `/tmp/blud/owner10/tw.c`, laid out like the other C files, with its use in a comment on top. If that file is
-   gone: N socket pairs, a multishot `POLL_ADD` on each in a ring with `SINGLE_ISSUER | DEFER_TASKRUN`, one byte written to
-   each, then print how many completions every `io_uring_enter(min_complete)` adds until all N are there.
-4. `.github/workflows/bench.yml`:
-
-   ```yaml
-   name: bench
-   # Runs when this file changes on main, or by hand, and not on other commits: a run takes some 20 minutes of the
-   # account's allowance. To measure again, raise RUN and push.
-   on:
-     push:
-       branches: [main]
-       paths: [.github/workflows/bench.yml]
-     workflow_dispatch:
-   permissions:
-     contents: read
-   concurrency:
-     group: bench
-     cancel-in-progress: true
-   env:
-     RUN: 1
-     BASE: b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca # v0.2.0
-   jobs:
-     bench:
-       strategy:
-         fail-fast: false
-         matrix:
-           os: [ubuntu-24.04, ubuntu-24.04-arm]
-       runs-on: ${{ matrix.os }}
-       timeout-minutes: 15
-   ```
-
-   The steps: `actions/checkout` as in `ci.yml`, plus `fetch-depth: 0`. "Install Blood 0.0.30" copied from `ci.yml`. Then, each
-   with `if: ${{ !cancelled() }}`, so that one failure does not hide the rest:
-
-   ```sh
-   # Machine
-   uname -a; lscpu; clang --version
-   # Check, with `&& runner.arch == 'ARM64'` in its `if`: ci.yml has x86-64
-   bench/check.sh
-   # Build
-   mkdir -p /tmp/blud && git worktree add --detach /tmp/blud/base "$BASE"
-   (cd /tmp/blud/base && blood build bench_app.main --release -o /tmp/blud/app_base)
-   blood build bench_app.main --release -o /tmp/blud/app
-   bench/rival/stage.sh /tmp/blood /tmp/blud/rival
-   bench/micro/build.sh /tmp/blud/micro
-   cc -O2 -Wall -o /tmp/blud/waits bench/waits.c && cc -O2 -Wall -o /tmp/blud/noring bench/noring.c
-   # Kernel and parser
-   for min in 0 1 64; do /tmp/blud/waits 200 $min; done
-   printf 'Host: localhost\nUser-Agent: load\nAccept: */*\n' > /tmp/blud/short.txt
-   for h in /tmp/blud/short.txt bench/headers.txt; do /tmp/blud/micro $h /users/42/posts/7; done
-   # Benchmark: 5 contenders, 4 loads, 14 rounds, about 1.3 s each, so 6 minutes
-   SERVER_CPUS=0 CLIENT_CPUS=1 bench/run.sh 14 0.7 "1 16 1;1 64 1;1 256 1;1 64 16" \
-     "base=/tmp/blud/app_base %P 1" "blud=/tmp/blud/app %P 1" "blud-again=/tmp/blud/app %P 1" \
-     "rival=/tmp/blud/rival %P" "noring=/tmp/blud/noring /tmp/blud/app %P 1"
-   ```
-
-   If the arm64 image has no Clang 18, the install step gets `command -v clang-18 || sudo apt-get install -y clang-18`.
-5. Before the push: every command of step 4 once on this machine, with 1 round. `bench/check.sh` and the rounds not while phase 13
-   measures. The coordinator pushes and reads the result with `gh run view ID --log`.
-6. `bench/RESULTS.md`: a heading of its own for each runner, with its `lscpu`, never in one table with this machine. README: arm64
-   in "State" and "Toolchain", with what ran there.
-
-**Acceptance.** CI is green. The x86-64 log has the counts per wait, `micro` and the table. The arm64 log has the same and
-`all passed` from `bench/check.sh`. Each job ends within 15 minutes.
-
-**What the numbers decide.** The coder writes them down, the owner decides: a kernel that brings more than 20 completions per wait
-(then `WAIT_STEP` only costs there), `noring` 10% cheaper than the ring at two loads, `blud` not cheaper than `base` or `rival`,
-or a large share of the long headers in the cost per request on arm64 (then a scanner with 16-byte vectors is a phase).
-
-**Stop rule.** Five runs in all. If the medians of `blud` and `blud-again` differ by over 25% at two loads, the runner is good for
-the checks only: write that down. If arm64 fails for one reason, fix it. For a second one, or for a fault in `std`, take the arm64
-job out, and arm64 goes to "Not planned" with the log's words. An arm64 job that does not start within 15 minutes
-counts as such a reason (waiting costs nothing).
+- **Blud runs on arm64,** and GitHub's two runners (x86-64 and arm64, 2 CPUs each) repeat a binary's median to 1.5% or
+  less. Small differences are decided there. Their CPU model changes from run to run, so numbers compare inside one run
+  only.
+- **Phase 13 missed its rules and is out** (`4aa0a62`, `4a7e8c9`). It took one empty `recvfrom` and one
+  `io_uring_enter` from each request of a quiet server. That gives the price of the two together: 0.9 to 1.1 us on the
+  EPYC 9V74, 0.4 us at 20000 requests a second and nothing with one connection on the Neoverse-N2.
+- On those quiet loads `epoll` is 13 to 14% cheaper than the ring on x86-64 and 2 to 5% on arm64. On busy ones the ring
+  is level on x86-64 and 3 to 6% cheaper on arm64, and 0 to 12% cheaper at depth 16. So the ring stays: busy loads
+  weigh most.
 
 ---
 
-## Phase 13: quiet servers and short connections
+## Phase 18: the busy loop
 
-**Goal.** No system call without a use where few connections are active, and one wait for a connection with one request.
+**Goal.** At 16 connections a p99 that is not above `pkg/http`'s, without more CPU anywhere. And to know what the busy
+tables of the runners measure, because much speaks for the client.
 
-Counted with `strace` on one worker, 200 requests one after another, per request. The right column is a throwaway build with the
-changes below. It passed `plain` (ring and `epoll`), `helpers`, `limits` and `files`, and was **not timed**:
+### Where a request's time goes
 
-| | `a43af16` | With both changes |
-|---|---|---|
-| Lasting connection, ring | 2 `io_uring_enter`, 2 `recvfrom` | 1 `io_uring_enter`, 1 `recvfrom`, 1 `sendto` |
-| `Connection: close`, ring | 4 `io_uring_enter`, 1 `recvfrom`, 1 `close` | 1 `io_uring_enter`, 1 `recvfrom`, 1 `sendto`, 1 `close` |
-| `Connection: close`, `epoll` | 1.0 `epoll_wait`, 1.0 `accept4`, 5 others | 0.3 `epoll_wait`, 1.2 `accept4`, 5 others |
+Kernel samples of the server on the Xeon VM (`perf_event_open`, CPU clock, 16 and 64 connections, one run each). The
+two right columns are those shares of the measured totals at 64 connections, so they are **estimated**:
 
-Timed earlier, in a screening with one connection: 18171 ns as it is, 15968 to 16775 in three variants.
+| Part | Share | EPYC 9V74, 7.6 us | Neoverse-N2, 5.0 us |
+|---|---|---|---|
+| TCP below `send`: also the client's receiving side, and waking the client (9 to 19%) | 67 to 71% | 5.1 to 5.4 | 3.3 to 3.6 |
+| TCP below `recv` | 8 to 10% | 0.6 to 0.8 | 0.4 to 0.5 |
+| The ring and the system calls around that | 12 to 13% | 0.9 to 1.0 | 0.6 |
+| Our code and `std` | 7 to 12% | 0.5 to 0.9 | 0.4 to 0.6 |
 
-The read after a `SEND` stays on a busy server: there it finds the next request (37 of 1037 reads were empty, phase 6).
+- **Three quarters or more are TCP,** which `pkg/http` pays too. Its own part is 30% of its time here, Blud's 12%, and
+  that is nearly the whole lead: 7 to 12% at 64 connections on the four CPUs seen. By the tables at depth 16 a further
+  request costs Blud 80 to 140 ns and `pkg/http` 170 to 280. On the Xeon VM the user space is slow beside the kernel,
+  so the lead is larger there.
+- **Nothing in our code gives another 5%.** `GET /` at 16 connections takes some 2490 instructions, 950 for the request
+  and the rest for the turn, about half of that in `std` and libc.
+- **What is left are calls that find nothing.** Traced on the Xeon VM, per request, one client CPU, 40 ms each, so a
+  direction only:
 
-### Commit 1: the client, a check, and room in `worker.blood`
+| | Empty reads, 16 / 64 / 256 | Waits | Polls that report | The slowest 5% were overtaken by |
+|---|---|---|---|---|
+| `main` | 0.50 / 0.13 / 0.00 | 0.16 / 0.11 / 0.07 | 1.1 / 1.0 / 1.0 | 9 / 52 / 0 requests |
+| v0.2.0 | 0.33 / 0.19 / 0.51 | 0.09 / 0.02 / 0.03 | 1.0 / 0.7 / 0.6 | 10 / 85 / 313 |
+| `pkg/http` | 0.16 / 0.04 / 0.00 | 0.07 / 0.02 / 0.00 | 0.9 / 0.5 / 0.1 | 4 / 30 / 30 |
+| Commit 3 below | 0.00 / 0.00 / 0.00 | 0.12 / 0.07 / 0.05 | 1.1 / 1.0 / 1.0 | 0 / 0 / 0 |
 
-- `bench/run.sh`: a load takes `close` as a fifth word, `"1 64 1 5000 close"`, and sets `LOAD_CLOSE=1` for the first client, as
-  `LOAD_ALSO` does for the second. Without a rate that is an error.
-- `bench/accept/basic.py`, `check_end_with_request`: 20 times, on a new connection and on one that has answered a request 20 ms
-  ago, `send(GET, MSG_MORE)` and then `shutdown(SHUT_WR)`, which puts the request and the end into one segment. The reply comes,
-  then the end within a second. (Without `hup` below the second kind fails, tried.)
-- `worker.blood` has 399 lines. `read_some`, `pump`, `pump_once` and `settle`, everything from there to its end, move unchanged to
-  a new `src/pump.blood` (`/// Reading a connection, answering what it sent and sending that.`). That leaves 266 and 135 lines, and
-  the binary has the same 155256 instructions. Commit it before anything else changes.
+With the prices of phase 13 that is at most 3 to 4% of the CPU at 16 connections and 1 to 2% above. **Expect no more.**
 
-### Commit 2: a quiet turn sends at once
+### Why the p99 is worse
 
-After a turn of at most two completions, a reply goes out with `send`, and nothing is read after it. That is safe under two
-conditions. The last read was shorter than asked, so the socket was empty and later bytes are a new event. And no event has told
-of the client's end: data and end can come in one event, and nothing repeats it.
+Not because of when a reply leaves. Both servers queue the replies of a turn and the next `io_uring_enter` sends all of
+them (`wait_uring_turn` in `uring_reactor.blood`), and on `epoll` Blud sends each at once and has the same p99.
 
-- `conn.blood`: a field `hup: bool = false`, "The client has shut its side, or the connection is broken: no later event may say so
-  again", reset in `close_slot`.
+It is the order of reading. One `io_uring_enter` puts the completions of its `SEND`s in front of the polls. `sent`
+reads at once, so a connection that has just been answered and has asked again is served before those whose requests
+came earlier. `pkg/http` only notes it down (`pending_drain`) and reads it after all polls. On `epoll` a
+level-triggered entry keeps its old place in the kernel's list, with the same effect. The mean latency is fixed by the
+throughput, so whoever is overtaken waits a second turn: the p99 is 1.8 to 1.9 times the mean at 16 connections on all
+four CPUs, and 1.2 to 1.4 times for `pkg/http`.
+
+### Is the client the limit?
+
+On the EPYC 9V74 every row of Blud at 16, 64 and 256 connections, ring and `epoll`, old and new, lies between 7546 and
+7694 ns. That is one throughput, 130000 a second, for servers that make quite different calls. The client does as many
+sends and reads as the server, and has one CPU. On the Xeon VM with one client CPU that one was 77 to 97% busy beside
+Blud, 65 to 91% beside `pkg/http`, and full beside `epoll` in 4 of 6 runs. A faster server then only takes smaller
+turns, and its CPU per request stays.
+
+### Commit 1: the client's own CPU, and a load below capacity
+
+- `bench/load.c`: next to `c0` and `c1`, `own0` and `own1` from `cpu_ns(getpid())`, printed at the end as
+  `client_cores=%.2f`, `(own1 - own0) / 1e9 / el`. `bench/run.sh`: a column `client` behind `cores`, and a sentence on
+  it.
+- `.github/workflows/bench.yml`: `RUN: 3`, `timeout-minutes: 25`, and
+
+  ```yaml
+  BUILDS: >-
+    base=b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca
+    p10=fb9c9086513bcc6f6a244d32d8d1196dd10db2a2dbc27256c114ecd4c0fcbdda
+    prev=607dc7a1ae46074f22a48e1e1a845dc8901c20fb534e3edfa2154541851eb622
+    order=THE_HASH_OF_COMMIT_2
+  # RATE becomes 60% of what this machine serves.
+  LOADS: 1 16 1;1 64 1;1 256 1;1 64 1 RATE;1 64 16
+  ```
+
+  In "Build", `cc -O2 -o /tmp/blud/probe bench/probe.c` and `cc -O2 -pthread -o /tmp/blud/load bench/load.c -lm`. At
+  the start of "Benchmark":
+
+  ```sh
+  taskset -c 0 /tmp/blud/app 19000 1 & pid=$!
+  sleep 0.3
+  rps=$(taskset -c 1 /tmp/blud/load 19000 "$pid" 1 64 1 1 | sed 's/^rps=\([0-9]*\).*/\1/')
+  kill "$pid"
+  LOADS=${LOADS//RATE/$((rps * 6 / 10000 * 1000))}
+  ```
+- Two steps behind it, each with `continue-on-error: true`:
+
+  ```sh
+  # Patterns, which std can do all
+  SERVER_CPUS=0 CLIENT_CPUS=1 bench/run.sh 6 0.7 "1 16 1;1 64 1;1 256 1" "reread=/tmp/blud/probe reread %P" \
+    "mshot=/tmp/blud/probe mshot %P" "poll-sys=/tmp/blud/probe poll-sys %P" "epoll-et=/tmp/blud/probe epoll-et %P"
+  # Profile of `blud`, pid and load started as above for "1 64 1": kernel and user (not tried on a runner)
+  sudo apt-get install -y "linux-tools-$(uname -r)"
+  sudo perf record -e cpu-clock -F 5000 -g -p "$pid" -o /tmp/blud/perf -- sleep 2
+  sudo perf report -i /tmp/blud/perf --stdio --no-children -g none | head -60
+  sudo perf report -i /tmp/blud/perf --stdio --children -g none | head -80
+  ```
+
+  Multishot receive, `send` beside the ring and edge-triggered `epoll` were rejected on the noisy VM only
+  (ARCHITECTURE.md, sections 1 and 3). `epoll-et` in `probe.c` reads once per event, where the prototype read until
+  nothing was left. This is their one rerun.
+
+### Commit 2, `order`: first the polls, then those just answered
+
+`sent` notes the connection down, and the turn reads it at its end. `Conn` gets `owed: bool = false` (reset in
+`close_slot`), which `pump_once` clears before it reads, so that a connection read for its poll is not read twice.
+`Loop` gets `again: Vec<u64> = []`.
+
+```blood
+// the end of `sent`
+if w.ring.is_empty() { return pump(mut w, slot, handle) }
+// The next request is usually already there, but those that the polls of this turn report came before it.
+w.conns[slot].owed = true
+w.again.push(user_data(OP_SEND, w.conns[slot].gen, slot))
+
+// `run`, behind the loop over the completions
+for i in 0..w.again.len() {
+    let .Some(slot) = slot_of(w, w.again[i]) else { continue }
+    if w.conns[slot].owed && !w.conns[slot].busy && !w.conns[slot].closing && !w.conns[slot].resume { pump(mut w, slot, handle) }
+}
+w.again.clear()
+```
+
+### Commit 3, `events`: read only what an event reported
+
+It replaces commit 2: no list, and no read in the hope that something is there. With the extra waits of phase 11 every
+connection that has something is reported in each turn, so the read behind a `SEND` finds what the next wait would
+bring, or nothing. Phase 11 tried this before it had those waits, when a turn brought 40 polls.
+
+- `Conn`: `hup: bool` as in `4aa0a62`, and `owed: bool`, "The socket may hold something that no later event reports".
+  Both are reset in `close_slot`. `POLL_END` also comes from `4aa0a62`. Nothing else of it: no direct send.
+- `pump_once`: `drained` says that the last read was shorter than `RECV_MAX` or found nothing. Behind
+  `w.conns[slot].ready = ready`:
+
+  ```blood
+  w.conns[slot].owed = ready || !drained || w.conns[slot].hup
+  ```
 - `worker.blood`:
 
   ```blood
-  /// After a turn of at most this many completions a reply is sent at once and not through the ring.
-  priv const QUIET: u64 = 2
-  /// `POLLRDHUP`, `POLLHUP` and `POLLERR`.
-  priv const POLL_END: i32 = 0x2018
-
-  // `polled`, before `busy` is looked at
+  // `polled`, where it returns for a busy slot today
   if result > 0 && (result & POLL_END) != 0 { w.conns[slot].hup = true }
-  // `run`, in the branch `op >= OP_ACCEPT`: a timer is no sign of work
-  if op == OP_TIMER { handled -= 1 }
+  if w.conns[slot].busy {
+      w.conns[slot].owed = true
+      return
+  }
+  // the end of `sent`
+  // What came since the last read is an event, and its turn comes behind those that are here already.
+  if w.ring.is_empty() || w.conns[slot].owed { pump(mut w, slot, handle) }
   ```
+- `w.handled` becomes `w.deferred`: it counts only `OP_POLL` and `OP_ACCEPT`, which the kernel puts off, and not the
+  `SEND`s. A wait that submits brings 40 of them and not 20 (counted), each other one 20. Of the extra waits today 79%
+  bring nothing at 16 connections and 60% at 64. `TURN_MAX` keeps its local `handled`.
 
-  Without the last line the timers that `late` queues after a silence count as work, and the server stays on the ring (seen).
-- `pump.blood`: in `settle` the condition becomes `w.ring.is_empty() || w.handled <= QUIET || w.res.part.fd != NO_FILE`.
-  `pump` loses its test of `ring.is_empty() && !ready`, which `pump_once` now does, with a local `drained = false`:
+Both were built and ran on `607dc7a`: `bench/check.sh` passes with each, `check_end_with_request` and `busy` included
+(a new connection beside 1000 busy ones within 49 and 31 ms on the ring or `epoll`), and `events` takes 250
+instructions less per request at 16 connections. (Afterwards only the unused `handled` was taken out of `events`, which
+then passed check and lint.) The patches are in `/tmp/blud/owner13`, if that still exists. Single runs of 0.7 s had a
+p99 of 69 us with `events` at 16 connections beside 97 and 98 for `main`, and at 64 183 beside 277 and 278. While the
+host was busy the same binary had 187 and 456. **So its speed is not measured.**
 
-  ```blood
-  let from = w.rx.len()
-  let got = read_some(w.conns, slot, mut w.rx)
-  ...
-  reads += 1
-  drained = w.rx.len() - from < RECV_MAX
-  ...
-  // the end of `pump_once`
-  let file = settle(mut w, slot, had, reads > 0 && !had, last, eof)
-  // `epoll` is level-triggered. On the ring a short read took all there was, except for an end that came along.
-  if !ready && (w.ring.is_empty() || (drained && !w.conns[slot].hup)) { return .None }
-  file
-  ```
+### Acceptance and stop rules
 
-### Commit 3: a new connection is read before it is polled
+`bench/check.sh` passes at each commit, and at depth 16 each costs at most 5 instructions more per request under
+callgrind. Then one run on both runners, a second one of `prev`, `order` and `blud` for whatever decides, three at
+most. A rule counts only if **both machines of a run agree.** Busy loads are 16, 64 and 256 connections and RATE.
 
-`accepted` (`accept.blood`) gets `handle`, needs `Io`, and calls this where it calls `arm_poll` today:
+| What | Stays if |
+|---|---|
+| Commit 1 | in any case |
+| `order` or `events` | p99 at 16 connections at least 20% below `prev`, and at no load over 1.5% more CPU. Or at least 2% less CPU at two busy loads, and no p99 over 5% higher |
+| Which of them | the one with 1% less CPU over the busy loads, else `events`, which has less code |
 
-```blood
-/// Reads a new connection before it is polled, because its request is usually here: one that ends with its
-/// reply never needs a poll. On `epoll` the registration comes first, as `await_room` only changes it.
-priv fn greet(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { Io } {
-    if w.ring.is_empty() {
-        arm_poll(mut w, slot)
-        if !w.conns[slot].armed { return }
-    }
-    pump(mut w, slot, handle)
-    // A busy one gets its poll when the reply is out, see `sent`.
-    if w.conns[slot].fd is .Some(_) && !w.conns[slot].armed && !w.conns[slot].busy { arm_poll(mut w, slot) }
-}
-```
+- **A load where `client` is 0.97 or more for Blud does not compare the two servers.** RATE and depth 16 do. RESULTS.md
+  says so at phases 12 and 13 then, and README.md where it names the lead.
+- **A pattern** that is 5% below `reread` at 16 and at 64 connections becomes a phase. Else ARCHITECTURE.md gets the
+  numbers of the runners and the matter is closed.
+- **The 1 to 4% since v0.2.0.** By the counts they are the extra waits, which also bring every poll where v0.2.0 left
+  many to merge (1.0 a request and not 0.7 at 64). `p10` is the last commit without them: if it is level with `base`,
+  that is the price of phase 11, commit 3 gets a part back, and nobody looks further. If it is 2% above `base` at depth
+  16 on both machines, one try: the header loop of v0.2.0 with the count of `Host`, `@inline(always)`, which won
+  `bench/micro` by 5 to 30 ns and tied on the VM (RESULTS.md, phase 10). It stays with 2% at depth 16 on both.
 
-`start_close` already closes an unarmed slot without a cancel. A poll that is armed after the read reports at once what came in
-between, the end included.
+If a busy load gets dearer with `events`, the likely cause is smaller turns. Then `order`, and no third form.
 
-### Acceptance
+**Out, because `std.sys.Uring` cannot do it** (`std/sys/uring.blood`, `uring_open_with_entries` and the `push_`
+functions): `SQPOLL` and every other setup flag, registered descriptors, buffers or ring, `SEND` without a completion,
+linked entries, a one-shot poll on a socket, multishot accept, a larger SQ. Socket options need `Ffi`. **Out for other
+reasons:** `submit_and_wait` for more than one completion, because one client that does not read would hold up all
+others. Draining the polls only every few turns, as `pkg/http` in effect does: by the prices above under 2%, and the
+p99 at 256 connections doubled (one run).
 
-1. `bench/check.sh` passes, `worker.blood` has under 300 lines.
-2. `strace -f -c -p PID` over 1000 requests shows the right column above, for the ring within 0.05. Ask for two seconds first: for up
-   to a second after a silence `late` queues a timer, which costs one more wait per request. That stays.
-3. Callgrind as in "From phases 8 and 9", `GET /` at depth 16: each commit at most 5 instructions more per request.
-4. Nothing else on the machine, 14 rounds of 0.7 s. `prev` is `a43af16`, `one` commit 2, `two` commit 3:
-
-| | Loads | Contenders |
-|---|---|---|
-| Q | `"1 1 1;3 64 1 20000"` | `prev`, `one`, `two`, `prev-again`, `two-again`, `rival`, `noring` (`two` on `epoll`) |
-| S | `"1 64 1 5000 close;1 64 1 10000 close"` | the same |
-| A | `"3 16 1;3 64 1;3 256 1;3 64 16"` | `prev`, `one`, `two`, `prev-again`, `two-again` |
-
-**Stop rules,** by the medians of CPU per request:
-
-- Commit 2 stays if `one` is at least 8% below both `prev` at both loads of Q.
-- Commit 3 stays if `two` is at least 15% below both `prev` at 5000 connections a second. At 10000 a row with a missed rate does not
-  count.
-- A commit goes if it is over 5% above both `prev` at a load of A. Run that load again with 40 rounds first (phase 11b: such a gap did
-  not come back). If 16 connections are dearer because of commit 2, try one thing: send at once only for the first two completions
-  of the turn as well, with a field that the loop sets before each completion.
-- Commit 1 stays in any case.
-
-Then RESULTS.md, CHANGELOG and PROGRESS.md. The owner changes "Pattern" and "Waiting" in ARCHITECTURE.md, section 3.
+Files: `bench/load.c`, `bench/run.sh`, `bench.yml`, `conn.blood`, `pump.blood`, `worker.blood`, RESULTS.md, CHANGELOG,
+PROGRESS.md. The owner then changes sections 1 and 3 of ARCHITECTURE.md.
 
 ---
 
-## Phases 14 to 17: outline
+## Phases 16, 14 and 15: outline
 
 Each is for one coder and one session. The owner details a phase when the one before it is done.
 
-### Phase 14: connections spread evenly over the workers
-
-**Goal.** When a pool has connected, no worker has more than one connection above another.
-
-**How.** `Port` gets the number of connections of its worker as an atomic. A worker that accepts reads those of the others. If
-one has at least two fewer, the descriptor goes there, through that worker's `Port` and its wake. Only an accept pays, and
-most of it only when a connection moves. One listener for all workers would be simpler, but it is no more even than the
-hash: with 16 connections on 4 rings the busiest had 1.75 and 1.50 times its share (C, 60 sets each).
-
-**Files.** `accept.blood`, `helper.blood`, `app.blood`, `bench/accept`. **Check.** Counted through `/worker`, 16 connections on 4
-workers are 4 each in 9 of 10 sets, on the ring and on `epoll`. Two workers with 16 connections: p99 at 60% of the
-capacity, and the highest rate that is held, against `prev`. **Stop rule.** Drop it if neither improves by 10%, or if a short
-connection costs over 3% more.
-
 ### Phase 16: a Unix socket behind a proxy
 
-**Goal.** Less kernel work per request where a proxy on the same machine does TLS. One request and its reply took 2312 to
-2942 ns of CPU over loopback and 886 to 1280 over a Unix socket, both ends together and without a wait (C, three runs). A
-request costs the server about 3800 ns, so 15 to 20% is expected there, unmeasured, and the proxy saves as well.
+**Goal.** Less kernel work per request where a proxy on the same machine does TLS, which is how one gets TLS here. This
+is the only known way around the three quarters of a request that are TCP. One request and its reply took 2312 to 2942
+ns of CPU over loopback and 886 to 1280 over a Unix socket, both ends together and without a wait (C, three runs). By
+that the server saves 20 to 45% of a request, unmeasured, and the proxy saves as well.
 
-**How.** `Options.unix: Option<..>` with the path, and `std.sys.Unix` joins `blud.Io`. All workers share one listener, so the
-spreading of phase 14 is needed first. **Files.** `app.blood`, `accept.blood`, `bench/load.c`, `bench/accept`, README.
-**Check.** The accept modes `plain`, `helpers` and `stop` also pass over it. **Stop rule.** Screen with `bench/probe.c` before any
-Blood is written, and stop if the server saves less than 12% at 16 or at 64 connections.
+**How.** `Options.unix: Option<..>` with the path, and `std.sys.Unix` joins `blud.Io`. All workers share one listener,
+and on it each keeps one accept in flight and not 32, or the first worker takes them all. That spreads connections
+about as the hash of `SO_REUSEPORT` does (1.50 to 1.75 times the fair share), so phase 14 is no condition. **Files.**
+`app.blood`, `accept.blood`, `bench/load.c`, `bench/accept`, README. **Check.** The accept modes `plain`, `helpers` and
+`stop` also pass over it. **Stop rule.** First `bench/probe.c` and `bench/load.c` get a Unix socket, for one run on the
+runners. Stop there if the server saves less than 20% at 16 or at 64 connections on either machine.
 
-### Phase 17: bursts of blocking jobs
+### Phase 14: connections spread evenly over the workers
 
-**Goal.** The tail of phase 8 for handlers that block, with the CPU of phase 9 for those that do not.
+**Goal.** When a pool has connected, no worker has more than one connection above another. It makes no request cheaper.
+It raises what several workers hold together with a small pool, where the busiest has 1.5 times its share. Fewer
+workers or a larger pool do the same without code, which is why it comes second.
 
-**How.** Helpers note how long handlers take. While recent ones took over 50 us, a worker calls one helper per job: those jobs
-cost a context switch each in any case. Otherwise one call per turn, as now. **Files.** `helper.blood`, and a client for bursts
-in `bench/`. **Check and stop rule.** 32 `/slow/5` at once beside a saturated `/`: the p90 is back under 6.7 ms, and `/pass` with
-4 and with 16 helpers stays within 3%. Else drop it.
+**How.** `Port` gets the number of connections of its worker as an atomic. A worker that accepts reads those of the
+others. If one has at least two fewer, the descriptor goes there, through that worker's `Port` and its wake. Only an
+accept pays, and most of it only when a connection moves. One listener for all workers would be simpler, but it is no
+more even than the hash: with 16 connections on 4 rings the busiest had 1.75 and 1.50 times its share (C, 60 sets
+each).
+
+**Files.** `accept.blood`, `helper.blood`, `app.blood`, `bench/accept`. **Check.** Counted through `/worker`, 16
+connections on 4 workers are 4 each in 9 of 10 sets, on the ring and on `epoll`. Two workers with 16 connections: p99
+at 60% of the capacity, and the highest rate that is held, against `prev`. The runners have too few CPUs for it, so
+this is the VM's, with 40 rounds. **Stop rule.** Drop it if neither improves by 10%, or if a short connection costs
+over 3% more.
 
 ### Phase 15: replies in parts
 
@@ -640,13 +610,14 @@ instructions per request under callgrind. If that cannot be held, a stream lives
 | The client's address | `std.sys.Net` has no call for it. `std.os.peer_addr` knows IPv4 only and needs `Ffi`, which every application would have to allow. Behind a proxy the address is the proxy's anyway, and `req.header("x-forwarded-for")` has the client's | A call in `std.sys.Net`. Not an extra package before someone asks |
 | Multipart forms | They can be parsed from `req.body()`, and a server without forms should not carry it. Nothing in `pkg` does it either | An application that needs it: then a package of its own |
 | WebSocket | Frames, masks and a second direction are a protocol of their own. Streams and a `POST` cover most of it | An application that needs it, after phase 15 |
-| TLS, HTTP/2, compression on the fly | A proxy in front does all three. Phase 16 makes it cheaper | An application that cannot have a proxy |
+| TLS, HTTP/2, compression on the fly | A proxy in front does all three. Phase 16 makes that cheaper | An application that cannot have a proxy |
 | Middleware as a feature | A function called before the `match` is one already, and the compiler can inline it | A case that this cannot express |
 | The route table and the `match` generated by `@derive` | A deriver sees its target, the trait and the types they name, not the functions of a module (tried), and a function takes no attribute of its own. An enum whose variants carry the patterns would work, but it is comfort: walking the routes takes about 30 of the 425 ns of a request at depth 16 | Reflection over a module in Blood, or a user who mixes up route ids |
 | Looking for the end of an unfinished head only in the new bytes | A scan covers 16 KiB at most, about 2 us by the micro benchmark (computed), and the packet that causes it costs the kernel about as much. It would need a field per connection and a second scanner | A load in which it shows |
+| Bursts of blocking jobs (phase 17): one call per job while handlers block, one per turn otherwise | It would take about a millisecond off the p90 of a 5 ms job, beside workers that are saturated anyway, for a rule that has to guess what a handler will do. Applications with such handlers can raise `helpers` | An application whose bursts of slow requests miss a deadline |
 | Files that are not in the page cache | On this disk they delayed `/` by about a millisecond more than a warm file. `std.sys.advise_file` with `.WillNeed`, from a helper before the reply, would be the cheapest way out | A disk on which `/` beside a cold file has a p99 over 10 ms |
 | Large bodies from memory without a copy | Sending them by reference saved 7 to 13% at 100 and 250 KB in C (6 rounds), because the kernel still copies | `SEND_ZC` in `std.sys.Uring` |
-| The I/O pattern once more | Two searches in C (phases 0 and 6) found nothing 10% better. Both ran in a closed loop and with the limit of phase 11 | `mshot` or `park` wins at an equal rate |
+| The I/O pattern once more | Two searches in C (phases 0 and 6) found nothing 10% better, on the noisy VM. Phase 18 runs those that `std` can do once on the runners | One of them is 5% below `reread` at 16 and at 64 connections on both |
 
 ---
 
