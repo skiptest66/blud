@@ -10,6 +10,10 @@
     python3 -I bench/accept PORT limits APP the same: slow and vanished clients, bounds, start and end
     python3 -I bench/accept PORT bursts APP the same: many connects at once, at the bounds and around SIGTERM
     python3 -I bench/accept PORT busy APP LOAD  the same, beside 1000 busy connections of `bench/load.c`, built as LOAD
+    python3 -I bench/accept PATH unix APP  the same, on a Unix socket: its file, and what else can be at the path
+
+A `PORT` that is not a number is the path of a Unix socket, for the server that runs and for the checks that start
+their own.
 """
 import sys
 
@@ -23,6 +27,7 @@ import busy
 import files
 import limits
 import stop
+import unix
 import waiting
 
 match sys.argv[2:]:
@@ -46,6 +51,8 @@ match sys.argv[2:]:
         busy.run(app, load)
     case ["files", app]:
         files.run(app)
+    case ["unix", app]:
+        unix.run(app)
     case ["rival", port]:
         basic.check_rival(int(port))
     case _:

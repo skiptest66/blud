@@ -3,11 +3,13 @@
 // closes and aborts. Run it after a change to the event loop. A 503 or an early close can also be a limit of the
 // server that was reached: raise it and run the same SEED again. Mode 2 asks for small replies only.
 //     c++ -O2 -std=c++20 -o stress bench/stress.cc
+// PORT with a `/` in it is the path of a Unix socket, for both.
 //     app PORT WORKERS 60 4 DIR &  stress PORT CONNS SECONDS SEED [MODE: 1 no big files, 2 small only, 8 reads refusals fast]
 // DIR has f1, f60k, f300k and f3m of 1, 60000, 300000 and 3000000 bytes, byte i being i*7 + (i>>8)*13 + (i>>16)*31:
 //     python3 -c "for n,l in ('f1',1),('f60k',60000),('f300k',300000),('f3m',3000000): open('DIR/'+n,'wb').write(bytes((i*7+(i>>8)*13+(i>>16)*31)&255 for i in range(l)))"
 #include <bits/stdc++.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -30,7 +32,7 @@ struct Conn{
   ll nextSend=0,nextRead=0,last=0; int end=0; /*0 half close,1 conn close,2 abrupt,3 refused,4 half close glued*/
   bool shut=false,slow=false; int segmode=0; ll n=0; size_t abruptAt=0; int id; bool opened=false; deque<string> hist; bool sendDead=false;
 };
-static int port,mode; static map<string,ll> cnt; static ll bytesIn=0,replies=0,conns=0; static int fails=0;
+static int port,mode; static const char*path=0; static map<string,ll> cnt; static ll bytesIn=0,replies=0,conns=0; static int fails=0;
 static void fillreq(Conn&c){
   c.out.clear();c.at=0;c.barrier.clear();c.bar=0;c.exp.clear();c.done=0;c.total=0;c.in.clear();c.head=true;c.shut=false;c.hist.clear();c.sendDead=false;
   int k=rnd(10); c.end = k<5?0:k<6?4:k<8?1:k<9?2:3;
@@ -76,10 +78,11 @@ static void fillreq(Conn&c){
   if(c.end==2) c.abruptAt=rnd(c.out.size()+1);
 }
 static void dial(Conn&c){
-  c.fd=socket(AF_INET,SOCK_STREAM,0); int one=1; setsockopt(c.fd,IPPROTO_TCP,TCP_NODELAY,&one,4);
+  c.fd=socket(path?AF_UNIX:AF_INET,SOCK_STREAM,0); int one=1; if(!path)setsockopt(c.fd,IPPROTO_TCP,TCP_NODELAY,&one,4);
   if(c.slow){int b=4096;setsockopt(c.fd,SOL_SOCKET,SO_RCVBUF,&b,4);}
   sockaddr_in a{};a.sin_family=AF_INET;a.sin_port=htons(port);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-  if(connect(c.fd,(sockaddr*)&a,sizeof a)){cnt["refused-connect"]++;c.end=9;c.last=now()+(ll)1e15;c.out.clear();c.barrier.clear();c.exp.clear();close(c.fd);c.fd=-1;return;}
+  sockaddr_un u{};u.sun_family=AF_UNIX;if(path)strncpy(u.sun_path,path,sizeof u.sun_path-1);
+  if(path?connect(c.fd,(sockaddr*)&u,sizeof u):connect(c.fd,(sockaddr*)&a,sizeof a)){cnt["refused-connect"]++;c.end=9;c.last=now()+(ll)1e15;c.out.clear();c.barrier.clear();c.exp.clear();close(c.fd);c.fd=-1;return;}
   fcntl(c.fd,F_SETFL,O_NONBLOCK); c.last=now();c.nextSend=c.nextRead=0;conns++;
 }
 static void restart(Conn&c){if(c.fd>=0)close(c.fd);fillreq(c);dial(c);}
@@ -87,7 +90,7 @@ static void fail(Conn&c,const string&why){
   int q=0;ioctl(c.fd,FIONREAD,&q); sockaddr_in me{};socklen_t l=sizeof me;getsockname(c.fd,(sockaddr*)&me,&l);
   printf("FAIL conn=%d lport=%d %s: sent %zu/%zu replies %zu/%zu bar=%zu end=%d shut=%d seg=%d slow=%d inq=%d next=%s\n",c.id,ntohs(me.sin_port),why.c_str(),c.at,c.out.size(),c.done,c.total,c.bar,c.end,c.shut,c.segmode,c.slow,q,c.head?(c.exp.size()?c.exp[0].what.c_str():"-"):c.cur.what.c_str());
   for(auto&h:c.hist)printf("   %s\n",h.c_str());
-  if(why=="HANG"){char b[200];sprintf(b,"ss -tnoi 'sport = :%d or dport = :%d'",ntohs(me.sin_port),ntohs(me.sin_port));fflush(stdout);(void)!system(b);}
+  if(why=="HANG"&&!path){char b[200];sprintf(b,"ss -tnoi 'sport = :%d or dport = :%d'",ntohs(me.sin_port),ntohs(me.sin_port));fflush(stdout);(void)!system(b);}
   fflush(stdout);fails++; if(fails>=5)exit(1); restart(c);
 }
 static void note(Conn&c,string s){if(c.hist.size()>11)c.hist.pop_front();c.hist.push_back(to_string(now()/1000%100000000)+" "+s);}
@@ -136,7 +139,8 @@ static bool step(Conn&c,ll t){if(c.fd<0)return false; // true if did something
   return did;
 }
 int main(int n,char**a){
-  port=atoi(a[1]);int C=atoi(a[2]);double S=atof(a[3]);R.seed(atoll(a[4]));mode=n>5?atoi(a[5]):0; signal(SIGPIPE,SIG_IGN);
+  if(strchr(a[1],'/'))path=a[1];else port=atoi(a[1]);
+  int C=atoi(a[2]);double S=atof(a[3]);R.seed(atoll(a[4]));mode=n>5?atoi(a[5]):0; signal(SIGPIPE,SIG_IGN);
   vector<Conn> v(C); for(int i=0;i<C;i++){v[i].id=i;restart(v[i]);}
   ll end=now()+(ll)(S*1e9);
   while(now()<end){bool did=false;for(auto&c:v)did|=step(c,now()); if(!did)usleep(20);}

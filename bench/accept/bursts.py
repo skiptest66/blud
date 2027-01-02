@@ -6,7 +6,7 @@ import signal
 import threading
 import time
 
-from client import GET, OK, dial
+from client import GET, GONE, OK, dial
 from stop import Server, until_closed
 
 
@@ -126,7 +126,7 @@ def connects(port, ends):
                     if not data:
                         break
                     got += data
-        except ConnectionRefusedError:
+        except GONE:
             ends.append((answered, b""))
             return
         except ConnectionError:

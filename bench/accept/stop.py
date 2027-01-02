@@ -6,18 +6,18 @@ import subprocess
 import threading
 import time
 
-from client import GET, OK, PORT, dial, reply
+from client import GET, GONE, OK, at, dial, reply
 
 
 class Server:
     """`app PORT WORKERS IDLE_SECS HELPERS [DIR]`, on a port of its own."""
-    last = PORT
+    last = 0
     started = []
 
     def __init__(self, app, workers=1, helpers=0, port=None, idle=60, directory=(), descriptors=None, env={}):
         if port is None:
             Server.last += 1
-            port = Server.last
+            port = at(Server.last)
         self.port = port
         limit = ["prlimit", f"--nofile={descriptors}"] if descriptors else []
         command = [*limit, *app.split(), str(port), str(workers), str(idle), str(helpers), *directory]
@@ -98,7 +98,7 @@ def check_drain(app, workers, sig):
         try:
             dial(server.port).close()
             raise AssertionError("a new connection was accepted while stopping")
-        except ConnectionRefusedError:
+        except GONE:
             pass
     for s in quiet:
         assert until_closed(s) == b"", "bytes on a quiet connection"
@@ -120,7 +120,7 @@ def check_drain(app, workers, sig):
 def hammer(port, depth, counts, stop):
     """Sends `depth` requests at a time until a reply announces the close."""
     try:
-        s = socket.create_connection(("127.0.0.1", port), 5)
+        s = dial(port)
     except OSError:
         counts.append((0, "refused"))
         return
@@ -169,7 +169,7 @@ def pipeline(port, counts):
     answered = 0
     told = False
     try:
-        with socket.create_connection(("127.0.0.1", port), 5) as s, s.makefile("rb") as f:
+        with dial(port) as s, s.makefile("rb") as f:
             s.sendall(big * 4)
             while not told:
                 got = reply(f)[1]

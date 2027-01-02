@@ -5,8 +5,9 @@
 #     bench/check.sh            OUT (default /tmp/blud/check) gets the binary and the logs
 #
 # The acceptance modes run at the same time, each against its own server on its own port, and all of them
-# twice: on the ring, and on `epoll` under `noring`, which blocks io_uring as a container does. `busy`, which
-# loads the machine, runs after them.
+# twice: on the ring, and on `epoll` under `noring`, which blocks io_uring as a container does. Then the modes
+# that a Unix socket changes run again over one, so that the load on the machine stays what the checks are made
+# for. `busy`, which loads the machine, runs after them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=${OUT:-/tmp/blud/check}
@@ -28,8 +29,12 @@ step "cc bench/noring.c bench/load.c"
 cc -O2 -Wall -o "$out/noring" bench/noring.c
 cc -O2 -Wall -pthread -o "$out/load" bench/load.c -lm
 
+# listening PORT: whether something listens there. A PORT with a `/` is the path of a Unix socket.
 listening() {
-    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+    case $1 in
+        */*) [ -S "$1" ] ;;
+        *) (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null ;;
+    esac
 }
 
 # mode PORT NAME SERVER_ARGS...: starts `app PORT SERVER_ARGS`, runs the checks of NAME against it,
@@ -83,11 +88,37 @@ for run in ring epoll; do
 done
 
 failed=()
-for i in "${!names[@]}"; do
-    wait "${pids[$i]}" || failed+=("${names[$i]}")
-    step "${names[$i]}"
-    cat "$out/${names[$i]}.log"
+# Waits for the modes that were started and shows what they said.
+collect() {
+    for i in "${!names[@]}"; do
+        wait "${pids[$i]}" || failed+=("${names[$i]}")
+        step "${names[$i]}"
+        cat "$out/${names[$i]}.log"
+    done
+    names=()
+    pids=()
+}
+collect
+
+step "bench/accept over a Unix socket: plain, workers, helpers, stop, files, bursts and unix on the ring, and" \
+    "workers, stop, bursts and unix on epoll"
+# Of a run before.
+rm -rf "$out/sock"
+mkdir -p "$out/sock"
+for run in sock-ring sock-epoll; do
+    if [ $run = sock-ring ]; then app=$out/app epoll=0; else app="$out/noring $out/app" epoll=1; fi
+    at=$out/sock/$run
+    start workers mode "$at-workers" workers 2
+    start stop timeout -s INT 120 python3 -I bench/accept "$at-stop" stop "$app"
+    start bursts timeout -s INT 120 python3 -I bench/accept "$at-bursts" bursts "$app"
+    start unix timeout -s INT 120 python3 -I bench/accept "$at-unix" unix "$app"
+    if [ $run = sock-ring ]; then
+        start plain mode "$at-plain" plain 1
+        start helpers mode "$at-helpers" helpers 1 1 4
+        start files timeout -s INT 120 python3 -I bench/accept "$at-files" files "$app"
+    fi
 done
+collect
 
 for run in ring epoll; do
     if [ $run = ring ]; then app=$out/app port=24690; else app="$out/noring $out/app" port=24790; fi

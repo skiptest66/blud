@@ -1,16 +1,28 @@
-"""The HTTP client the checks share. `PORT` is the server's port, from the command line."""
+"""The HTTP client the checks share. `PORT` is the server's port, or the path of its Unix socket, from the command
+line."""
 import re
 import socket
 import sys
 
-PORT = int(sys.argv[1])
+PORT = int(sys.argv[1]) if sys.argv[1].isdigit() else sys.argv[1]
+GONE = (ConnectionRefusedError, FileNotFoundError)
 GET = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
 DATE = rb"Date: \w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d GMT"
 OK = re.compile(rb"HTTP/1\.1 200 OK\r\n" + DATE + rb"\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")
 
 
+def at(n):
+    """The `n`th address after the one on the command line."""
+    return PORT + n if isinstance(PORT, int) else f"{PORT}.{n}"
+
+
 def dial(port=PORT):
-    return socket.create_connection(("127.0.0.1", port), 5)
+    if isinstance(port, int):
+        return socket.create_connection(("127.0.0.1", port), 5)
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(5)
+    s.connect(port)
+    return s
 
 
 def reply(f, head_only=False):
