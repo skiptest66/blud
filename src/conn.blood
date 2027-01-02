@@ -29,6 +29,8 @@ priv struct Conn {
     busy: bool = false
     /// `tail` may already hold a whole request.
     ready: bool = false
+    /// The slot waits in `Loop.again` and has not been read since.
+    owed: bool = false
     /// Close once the reply is out.
     last: bool = false
     closing: bool = false
@@ -77,6 +79,7 @@ priv fn close_slot(mut conns: Vec<Conn>, mut free: Vec<u32>, slot: u64) needs { 
     conns[slot].armed = false
     conns[slot].busy = false
     conns[slot].ready = false
+    conns[slot].owed = false
     conns[slot].last = false
     conns[slot].closing = false
     conns[slot].body = Body {}

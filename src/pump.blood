@@ -45,6 +45,7 @@ priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Optio
     } else {
         w.rx.clear()
     }
+    w.conns[slot].owed = false
     let ready = w.conns[slot].ready
     let reads: u64 = 0
     let eof = false

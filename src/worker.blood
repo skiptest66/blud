@@ -52,6 +52,8 @@ priv linear struct Loop {
     lingering: u64 = 0
     /// The completions of the last turn. Many mean that more are ready than one wait brings.
     handled: u64 = 0
+    /// The slots to read at the end of this turn.
+    again: Vec<u64>
     /// The descriptors that the table in `res` names.
     opened: std.sync.Shared<Opened>
 }
@@ -84,6 +86,7 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
         pool: pool_new(),
         conns: [],
         free: [],
+        again: Vec.with_capacity(TURN_MAX),
         helpers: move helpers,
         port: move port,
         opened: move opened,
@@ -172,6 +175,13 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
                 resumed(mut w, slot, handle)
             }
         }
+        // The slots that `sent` put off, unless a poll of this turn has had them read. A slot closed since then,
+        // reused or not, has `owed` cleared.
+        for i in 0..w.again.len() {
+            let slot = w.again[i]
+            if w.conns[slot].owed && !w.conns[slot].busy && !w.conns[slot].closing && !w.conns[slot].resume { pump(mut w, slot, handle) }
+        }
+        w.again.clear()
         w.handled = handled
         if !w.ring.is_empty() { w.ring[0].commit_cq() }
         if ticked {
@@ -240,8 +250,11 @@ priv fn sent(mut w: Loop, slot: u64, result: i32, handle: (Req, mut Res) -> ()) 
         arm_poll(mut w, slot)
         if !w.conns[slot].armed { return }
     }
-    // The next request is usually already there.
-    pump(mut w, slot, handle)
+    // The next request is usually already there. `epoll` sends and reads in the order of its events.
+    if w.ring.is_empty() { return pump(mut w, slot, handle) }
+    // On the ring this completion is ahead of the polls, and those report requests that came earlier.
+    w.conns[slot].owed = true
+    w.again.push(slot)
 }
 
 /// Queues `buf[from..]` on `slot`, or closes the connection if the ring takes nothing.
