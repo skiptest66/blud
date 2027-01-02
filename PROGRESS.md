@@ -26,7 +26,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 11 Many connections | done, measured and reviewed, 11b too |
 | 12 A second machine, and arm64 | done, one run read |
 | 13 Quiet servers and short connections | measured on the runners: both changes missed their rules and are out |
-| 16 A Unix socket | worth it by a screening in C on the runners; next |
+| 16 A Unix socket | built and checked here; the runners decide whether it stays |
 | 14, 15 | outlined in PLAN.md |
 | 18 The busy loop | done, measured on the runners and reviewed |
 
@@ -49,7 +49,8 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. What comes next is in PLAN.md: phase 16.
+2. The runners' run of phase 16: push a change of `.github/workflows/bench.yml` to the benchmark branch, and read it
+   by the stop rule in PLAN.md.
 
 Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
 
@@ -97,6 +98,72 @@ Deviations:
   larger, so it is not the measured binary byte for byte. The step also runs `apt-get update` first.
 - The benchmark step fails if the client gave no rate, which would else run the load without one.
 - One step more than PLAN.md has: the C probe over TCP and over a Unix socket, for phase 16.
+
+## Phase 16: the Unix socket
+
+`Options.unix` and `unix_mode` (`src/listen.blood`), `bench/accept PATH unix APP`, the checks over a socket, and the
+workflow. **Its speed is not measured**: the runners decide. Here (4-CPU virtual machine, Linux 6.18.44):
+
+```sh
+flock /tmp/blud/check.lock env OUT=/tmp/blud/chk_16 bench/check.sh
+```
+
+```
+ok listed=0 picked=62 executed=47 passed=62 failed=0 skipped=0 refused=0 cached=15
+ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=55 refused=0
+...
+all passed  (73s)
+```
+
+Of the checks over the socket, `unix` on the ring:
+
+```
+== unix-sock-ring  (63s)
+ok  the file is a socket with mode 0666 under `umask 077`, a second server exits with 1, and behind `kill -9` a new one answers after 32 ms
+ok  an ordinary file, a link to nowhere and a directory at the path: exit 1, and they stay as they were
+ok  a path of 107 bytes works, one of 108 is an error
+ok  SIGTERM while a helper works: the file goes at once, a new server takes the path, and its file stays
+ok  16 connections 5 ms apart on 2 workers: 8 and 8
+```
+
+The same `check.sh` under `taskset -c 0,1`, as on a machine with 2 CPUs, passed in 78 s. `unix` fails with 32 accepts per
+worker (`Counter({b'0': 16})`) and with the file removed after the drain.
+
+`bench/stress.cc`, 200 connections for 60 s, `app PATH WORKERS 60 4 DIR`, on the socket with 1 and 2 workers, two seeds
+each, and once over TCP: no failure, the server alive at the end and exit status 0 on SIGTERM.
+
+| | Seeds | Connections | Replies |
+|---|---|---|---|
+| Socket, ring, 1 and 2 workers | 101 to 104 | 65,487 | 1,468,020 |
+| Socket, `epoll`, 1 and 2 workers | 105 to 108 | 68,239 | 1,533,377 |
+| TCP, ring, 1 worker | 201 | 13,161 | 295,980 |
+
+Instructions per request over TCP, `GET /` on the ring under callgrind 3.22, 8 connections, batches of DEPTH with 10 ms
+between two rounds. `prev` is 5465092:
+
+| Depth | prev | phase 16 |
+|---|---|---|
+| 16 | 826.45 | 826.23 |
+| 1 | 2243.41 | 2242.44 |
+
+nginx 1.24.0 and Caddy 2.6.2 with the blocks of README.md (a port in place of `example.com`) answered 2000 requests of 2000
+through the socket, and 20 of 20 after a restart of Blud.
+
+The steps `Build` to `Proxy` of the workflow ran here with one round, paths of their own and no `apt-get` or `perf`, on 4
+CPUs and, but for `Build` and `Kernel and parser`, under `taskset -c 0,1`: all with status 0 and no failed row. By the step
+times of run 53223680410 and one round here, a job is expected to take about 15 minutes, of the 25 that it may.
+
+Deviations from PLAN.md:
+
+- `bench/app` does not give a path a placeholder port, and `bench/rival` refuses more than one shard with a path.
+- `BACKLOG` is one constant for ports and the socket.
+- `unix` skips the check of how workers share when the server holds no ring.
+- `prev` in the workflow is 5465092, `main` before this phase.
+- The `Proxy` step runs `apt-get update` first and names each line, and `Patterns` fails without a rate.
+
+Not verified: the workflow on a runner, `apt-get` and `perf` in it, a proxy with TLS, a `RuntimeDirectory`, a proxy
+whose connect meets a full backlog, and a `unix_mode` without the owner's write bit (a file left behind would then stay,
+as the connect is refused with `EACCES`; root is not refused).
 
 ## Phase 16: screening a Unix socket
 
@@ -828,7 +895,13 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - A request behind a TCP urgent byte (`MSG_OOB`) is not read until the client sends more: `recv` stops short at the
   urgent mark, and `pump_once` takes a short read for an empty socket. The idle sweep reads before it closes and answers it
   then (3.8 to 4.0 s with `idle_secs` 3), if other traffic keeps the worker awake. No HTTP client sends such a byte, and only its own connection waits.
-  Whether a short read means an empty socket on a Unix socket too is not checked.
+  On a Unix socket the same holds behind a message that carries descriptors (`SCM_RIGHTS`), which the kernel closes.
+- A Unix socket has one listener for all workers, so a burst of new connections spreads less evenly than over a port.
+  Its address as `ss -lx` shows it is that of the staging file, `.bsXXXXXXXX/s` in the same directory.
+- A second server on a path waits while the first one's backlog is full, and fails when it accepts again (tried with
+  the first one stopped: `std.sys.Unix` has no connect that does not block).
+- Two servers that start at the same instant over a file left behind can both start, and one is then without a path.
+- A proxy whose connect meets a full backlog (4096, or `net.core.somaxconn`) gets `EAGAIN` at once, not a wait.
 
 ## Open questions
 

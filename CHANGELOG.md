@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New: `Options.unix` listens on a Unix socket in place of a port, for a proxy on the same machine, and `unix_mode`
+  (0666) sets the permissions of its file. A stop removes the file, and a file that a killed server left is replaced.
+- **`Options` is no longer `Copy`**: code that copied one writes `.clone()`.
+- **`serve` and `serve_with` need `std.sys.Unix`**: a function of your own that calls one of them adds it to its
+  `needs`. A `main` that provides `std.sys.Host` changes nothing.
 - On the ring a connection is read behind a reply only if something may be left on it. What arrives later is answered
   in the order of its events, so a connection that was just answered no longer goes first. On GitHub's runners the p99 is 40% lower at 16 connections
   and 45% at 64, and the CPU per request 2 to 5% lower or the same. With 16 requests pipelined the p99 is 4 to 13% higher.

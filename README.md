@@ -78,17 +78,18 @@ A handler that blocks stops its whole worker: see "Handlers that wait".
 - `blud.answer(routes, request, handler)` returns the bytes a server would send, to test a handler without a socket.
   Bodies need `Content-Length`, `later` does nothing, `file` finds nothing, and `Date` is 1970.
 
-`Options` has `addr` (127.0.0.1), `addr6` (none), `port` (8080), `workers` (1), `helpers` (0), `max_conns` per worker
-(16384), `max_body` (1 MiB), `stop_secs` (10), and:
+`Options` has `addr` (127.0.0.1), `addr6` (none), `port` (8080), `unix` (none), `workers` (1), `helpers` (0),
+`max_conns` per worker (16384), `max_body` (1 MiB), `stop_secs` (10), and:
 
 | Option | Default | Does |
 |---|---|---|
+| `unix_mode` | 0666 | The permissions of the file of `unix`: who may write to it may connect |
 | `idle_secs` | 75 | Closes a quiet connection. A request must arrive whole within it; a larger one also counts as traffic each 64 KiB. While a reply is sent it is 8 times this |
 | `queue_max` | 1024 | Requests that may wait for a helper; one more is answered 503 and closed. At least 1 |
 | `queue_secs` | 10 | A request that waited longer for a helper is answered 503 without the handler. 0 = no limit |
 | `max_buffered` | 256 MiB | Bytes of unfinished request bodies per worker; a request that goes over is answered 503 and closed. One body above it gets 503 even if `max_body` allows it. 0 = no limit |
 
-`serve` fails if something already listens on the port, after trying for a second. It warns on stderr when `ulimit -n`
+`serve` fails if something already listens on the port or on the path of `unix`, after trying for a second. It warns on stderr when `ulimit -n`
 is too low for `max_conns`. A server that loses a worker, or all its helpers, drains and returns an error, also when
 their functions returned `Ok`.
 
@@ -98,7 +99,7 @@ machine has no IPv6.
 
 A worker function says `needs { blud.Io }`: the group of services that Blud uses, today `std.sys.Net`, `Clock`, `Fs`,
 `Poll` and `Stdio`. What Blud needs later is added to the group, so the line stays. A function of your own that calls `serve` or
-`serve_with` needs `{ blud.Io, std.sys.Threads, std.sys.Signals }`; `main` with `provide { std.sys.Host,
+`serve_with` needs `{ blud.Io, std.sys.Unix, std.sys.Threads, std.sys.Signals }`; `main` with `provide { std.sys.Host,
 std.sys.Threads.Live }` has them all.
 
 ## Running it
@@ -116,6 +117,45 @@ a client can send one itself: the proxy must replace the header, not add to it (
 **Load balancer.** Keep `idle_secs` (75) above the time for which the balancer or proxy keeps an idle connection to Blud,
 often 60 s, so that the other side closes first. Else it can send a request on a connection that Blud is closing. Not
 tried with a balancer.
+
+**A proxy on the same machine.** Over a Unix socket a server needs less CPU per request than over 127.0.0.1: a C server
+with Blud's socket pattern took 46 to 63% less on GitHub's runners ([bench/RESULTS.md](bench/RESULTS.md), "Phase 18").
+What Blud and a proxy save is not measured yet. `blud.Options { unix: .Some("/run/app/http.sock") }` listens there and
+not on a port:
+
+```nginx
+upstream app {
+    server unix:/run/app/http.sock;
+    keepalive 32;                       # without this nginx connects anew for every request
+    keepalive_timeout 60s;              # below `idle_secs`
+}
+server {
+    location / {
+        proxy_pass http://app;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+```
+
+```caddy
+example.com {
+    reverse_proxy unix//run/app/http.sock {
+        transport http {
+            keepalive 60s               # the default of 2 minutes is above `idle_secs`
+        }
+    }
+}
+```
+
+Whoever may write to the file may connect: `unix_mode` is 0666, and the proxy's user must be able to enter the directory.
+Blud's user must be able to write to that directory, and only that user should be, as in a `RuntimeDirectory` of systemd
+(not tried). The path may have 107 bytes and its directory 93. A file that a killed server left is replaced, and any
+other file at the path is an error. SIGTERM removes it. Use few workers: they share one
+listener, so a burst of new connections spreads less evenly than over a port. Ran with nginx 1.24.0 and Caddy 2.6.2,
+without TLS.
 
 **Descriptors.** On the ring a worker holds 3, the process a few more, and then there is one per connection, one per file
 over 36 KiB and what your code opens. `serve` warns when `ulimit -n` is below `workers * (max_conns + 4) + 8`, and does
@@ -400,7 +440,7 @@ allows.
 | `src/` | The library |
 | `examples/hello/` | A small application |
 | `examples/items/` | A JSON API over SQLite, with a helper thread |
-| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks (`accept/www.py` writes the files for them and for the benchmark), `check.sh` what CI runs, `noring.c` blocks io_uring for a command, `docker.sh` runs the app in a container (CI), `load.c` client, `run.sh` driver, `headers.txt` browser headers for it, `micro/` `answer_all` without sockets, `probe.c` C reference server |
+| `bench/` | `app/` measured server, `rival/` the same on `pkg/http`, `table/` their 40 routes and JSON object, `accept/` checks (`accept/www.py` writes the files for them and for the benchmark), `check.sh` what CI runs, `noring.c` blocks io_uring for a command, `nginx.conf` the proxy that the benchmark workflow measures, `docker.sh` runs the app in a container (CI), `load.c` client, `run.sh` driver, `headers.txt` browser headers for it, `micro/` `answer_all` without sockets, `probe.c` C reference server |
 
 ## Build and run
 
@@ -409,7 +449,7 @@ From the repository root, with the toolchain below on `PATH`:
 ```sh
 mkdir -p /tmp/blud
 blood check
-bench/check.sh    # check, lint, tests and the accept modes but `rival`, each on the ring and on epoll, as CI runs them
+bench/check.sh    # check, lint, tests and the accept modes but `rival`, on the ring and on epoll, some on a Unix socket too, as CI
 
 # any server without io_uring: noring [-n] COMMAND [ARGUMENTS...], with EPERM, or ENOSYS after -n
 cc -O2 -o /tmp/blud/noring bench/noring.c
@@ -433,6 +473,9 @@ python3 -I bench/accept 8080 rival 8081   # app PORT 1 and rival 8081
 python3 -I bench/accept 24000 stop /tmp/blud/app
 python3 -I bench/accept 24000 files /tmp/blud/app
 python3 -I bench/accept 24000 bursts /tmp/blud/app
+
+# on a Unix socket: a PORT with a `/` is its path, for the checks above too
+python3 -I bench/accept /tmp/blud/check.sock unix /tmp/blud/app
 
 # beside 1000 busy connections of the load client, which it starts too
 cc -O2 -pthread -o /tmp/blud/load bench/load.c -lm
