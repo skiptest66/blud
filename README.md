@@ -3,22 +3,23 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: before 1.0, phases 1 to 12 of [PLAN.md](PLAN.md).** Routes with path parameters, handlers that can do I/O,
+**State: before 1.0, phases 1 to 13 and 18 of [PLAN.md](PLAN.md).** Routes with path parameters, handlers that can do I/O,
 reply headers, an idle timeout, JSON in and out, large replies, several workers, helper threads for handlers that wait,
 decoded parameters and cookies, chunked request bodies, `Expect: 100-continue`, a graceful stop, files from a directory
 with ranges, limits on what clients can hold, counts of refusals and a fallback to `epoll` where io_uring is blocked
 run. [CHANGELOG.md](CHANGELOG.md) lists what came after v0.2.0. Measured
 against `pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).
 
-**How much less depends on the machine.** CPU per request for `/`, against `pkg/http` on its ring, one worker, 14 rounds:
+**How much less depends on the machine.** CPU per request for `/`, against `pkg/http` on its ring, one worker:
 
-| | 16 conns | 64 conns | 256 conns | 64 conns, 16 pipelined |
-|---|---|---|---|---|
-| AMD EPYC 7763 (GitHub runner, phase 12) | -14% | -7% | -6% | -19% |
-| Neoverse-V3, arm64 (GitHub runner, phase 12) | -11% | -8% | -6% | -25% |
-| 2.3 GHz Xeon (virtual machine, phase 8) | -31% | -54% | -43% | -44% |
+| | 16 conns | 64 conns | 256 conns | 64 conns at 60% load | 64 conns, 16 pipelined |
+|---|---|---|---|---|---|
+| AMD EPYC 9V45 (GitHub runner, phase 18) | -14% | -9% | -5% | -11% | -18% |
+| Neoverse-V3, arm64 (GitHub runner, phase 18) | -13% | -9% | -8% | -14% | -25% |
+| 2.3 GHz Xeon (virtual machine, phase 8) | -31% | -54% | -43% | | -44% |
 
-The p99 is often higher than that of `pkg/http`, above all at 16 connections.
+The p99 on the two runners is lower as well: 16 to 19, 36 to 37 and 17% in the first three columns, 9 to 13% and 35 to 38% in the
+last two. The client was the limit in the first three columns, so they say less than the last two.
 
 ## Example
 

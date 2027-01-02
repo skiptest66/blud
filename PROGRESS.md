@@ -26,8 +26,9 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 11 Many connections | done, measured and reviewed, 11b too |
 | 12 A second machine, and arm64 | done, one run read |
 | 13 Quiet servers and short connections | measured on the runners: both changes missed their rules and are out |
-| 14 to 16 | outlined in PLAN.md |
-| 18 The busy loop | coded, `bench/check.sh` passes, **not yet measured on the runners** |
+| 16 A Unix socket | worth it by a screening in C on the runners; next |
+| 14, 15 | outlined in PLAN.md |
+| 18 The busy loop | done and measured on the runners, under review |
 
 ## Done
 
@@ -48,14 +49,15 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
    name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
    v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. What comes next is in PLAN.md: the owner plans it again from the numbers of the runners.
+2. What comes next is in PLAN.md: phase 16.
 
 Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
 
 ## Phase 18: the busy loop
 
 Commits: the client's own CPU and the workflow, then `order`, then `events`, which replaces `order` and is what `main`
-holds. Nothing of its speed is measured: the runners decide. `bench/check.sh` passes at `order` and at `events`, with
+holds. One run on the runners decided: bench/RESULTS.md, "Phase 18". `events` stays, the p99 is below that of `pkg/http` at
+every load there, and the Unix socket of phase 16 is worth building. `bench/check.sh` passes at `order` and at `events`, with
 `blood check` and `blood lint` clean:
 
 ```
@@ -97,7 +99,7 @@ Deviations:
 
 `bench/probe.c` and `bench/load.c` take the path of a Unix socket (an address with a `/`) in place of a port. In
 `bench/run.sh` a contender whose command says `%S` gets a socket path there, and its client connects to it. No Blood code
-yet: the stop rule of PLAN.md waits for the runners.
+yet. On the runners the socket took 46 to 63% less server CPU than TCP, where the stop rule asked for 20.
 
 Here, as a sanity check only (shared VM, Xeon 2.30 GHz, 4 CPUs, Linux 6.18.44, server on CPU 0, client on CPU 1,
 `probe reread`, 10 rounds of 0.7 s, `cc -O2`). Median server CPU ns per request, `tcp` and `tcp-again` beside `unix`:
