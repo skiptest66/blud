@@ -55,7 +55,7 @@ The user creates the tags, which this session may not (403):
 ```sh
 git tag v0.1.0 0e0406fb00fea6a43704583b5cc2367fdb6fea5510defb408886ea2b09fa9d82
 git tag v0.2.0 b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca
-git tag v0.3.0 COMMIT
+git tag v0.3.0 7cd38c5e53e345ba76b981f073afef5d7919233f7730939065e1d27d2afe952a
 git push origin v0.1.0 v0.2.0 v0.3.0
 ```
 

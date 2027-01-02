@@ -1,7 +1,6 @@
 # Blud plan
 
-**The plan is at its end.** One step is left, "Release v0.3.0" below. After it nothing is open here, and only the user can
-do the rest: create the tags (PROGRESS.md, "Next"). Phase 15 waits until an application asks for it. What was weighed and
+**The plan is at its end.** Nothing is open here. Only the user can do the rest: create the tags (PROGRESS.md, "Next"). Phase 15 waits until an application asks for it. What was weighed and
 left out, and what would change that, is under "Not planned".
 
 ARCHITECTURE.md holds the reasons. This file says what was built, in which order, and how one could tell that it was done.
@@ -18,7 +17,7 @@ Notation: "turn" is one pass of the event loop, "slot" is one connection's index
 | 13 | Quiet servers and short connections | stopped by its rules |
 | 18 | The busy loop: whose turn it is, and no read that finds nothing | done |
 | 16 | A Unix socket behind a proxy | done |
-| | **Release v0.3.0** | specified, the last step |
+| | **Release v0.3.0** | done |
 | 15 | Replies in parts: streams and server-sent events | only when an application asks |
 | 14, 17 | Connections spread evenly over the workers; bursts of blocking jobs | dropped, see "Not planned" |
 
@@ -41,80 +40,11 @@ less at depth 16, over a Unix socket 11 to 25% and 37 to 42% less, with a lower 
 
 ---
 
-## Release v0.3.0: the last step
+## Release v0.3.0: done
 
-**Goal.** What came after v0.2.0 can be used from another repository. Nothing in `src/` changes.
-
-**Today it cannot.** `blud.Io` holds `std.sys.Stdio` since phase 10 (`313375d`), for the warning about `ulimit -n`. Blud's own
-`package.blood` does not allow `.Stdio`, so the compiler refuses every application that fetches Blud, whatever caps that
-application gives (tried with `9100b47` from GitHub; v0.2.0 builds). `blood check` and CI did not show it, because the
-examples are members of the workspace. With the manifests below an application outside builds and answers. That was tried
-on a local copy of the tree, with the `hello` of v0.2.0 unchanged but for its caps.
-
-| File | Change |
-|---|---|
-| `package.blood` | `version: "0.3.0"`, and `.Stdio` in `caps` |
-| `examples/hello/package.blood`, `examples/items/package.blood`, `bench/app/package.blood` | `.Stdio` in the `caps` of the `Dep` for `blud`. Their own versions stay |
-| `bench/check.sh` | The step below, behind the release build |
-| CHANGELOG.md | `## v0.3.0` in place of `## Unreleased`. First "**Breaking.**" with the list below, then what was added, changed and fixed. `addr6` did run on a machine with IPv6, on GitHub's runners |
-| README.md | The `blood pkg add` line ends in `,Stdio`, and the text below it says what `.Stdio` is for. "State" and the sentence on v0.2.0's commit name v0.3.0 |
-| bench/RESULTS.md, "Phase 16" | On the Xeon CPU 2 is the second thread of CPU 0's core (`lscpu -e` in the log), so one client thread shared the server's core there. On the Neoverse-N2 the four are cores. The result stands, because both machines agree |
-| `.github/workflows/bench.yml` | Its comment says that CPUs 2 and 3 share no core with CPU 0, which holds on the EPYC and not on the Xeon. The line below picks two that do not |
-| PROGRESS.md | The state, and "Next" with the user's part only |
-
-For `bench.yml`, in place of `clients=2-3`. It gives 1,3 for the Xeon's layout and 2,3 for the EPYC's (tried with both):
-
-```sh
-clients=$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, 'NR==1{c=$2} $2!=c{print $1}' | head -2 | paste -sd,)
-```
-
-**The check,** as a step of `bench/check.sh`. It reads the caps from README.md, so it checks that line too. It failed on
-`9100b47` and passed with the change, in 1.5 s:
-
-```sh
-step "an application in another repository"
-rm -rf "$out/outside" && mkdir -p "$out/outside/blud" "$out/outside/app"
-git ls-files -z package.blood src | xargs -0 cp --parents -t "$out/outside/blud"
-# `blood pkg add` cannot fetch SHA-256 objects, which this repository has, from a `file://` address.
-(cd "$out/outside/blud" && git init -q --object-format=sha1 && git add . \
-    && git -c user.name=check -c user.email=check@localhost commit -qm check)
-cp examples/hello/main.blood "$out/outside/app/"
-printf '/// From outside.\nPackage { name: "hello", version: "0.1.0", entry: "hello.main" }\n' > "$out/outside/app/package.blood"
-caps=$(sed -n 's/^blood pkg add .*--caps //p' README.md)
-(cd "$out/outside/app" && blood pkg add "file://$out/outside/blud" --rev "$(git -C "$out/outside/blud" rev-parse HEAD)" \
-    --caps "$caps" && blood build hello.main -o "$out/outside/hello")
-```
-
-**From v0.2.0 to v0.3.0,** for CHANGELOG.md. Each of the first four was tried:
-
-1. `.Stdio` joins the `caps` of the `Dep` for Blud, and the package's own `caps` if it lists them.
-2. A function of your own that calls `serve` or `serve_with` adds `std.sys.Unix` to its `needs`.
-3. A `main` that lists its layers in place of `std.sys.Host` adds `std.sys.Unix.Live` and `std.sys.SystemStdio`.
-4. `Options` is not `Copy` any more. Where the compiler refuses to give away one that is only borrowed, write `.clone()`.
-   `let other = options` still compiles.
-5. Nothing to write, but it behaves differently: `idle_secs` is 75, HTTP/1.1 without exactly one `Host` gets 400, a path whose
-   best pattern lacks the method goes on to the next pattern that has it, `res.header` no longer adds a second
-   `Content-Type`, `Date` or `Connection`, a second server on a port fails to start, and a server that loses a worker or all
-   its helpers stops with an error.
-
-**In this order.**
-
-1. One commit with the table above. `bench/check.sh` passes, `blood lint` has no findings. Push, and CI is green.
-2. In an empty directory: a `package.blood` and `main.blood` as in the check, README's line with the pushed commit in place
-   of v0.2.0's, `blood build`, and one request that is answered.
-3. A second commit puts that commit's id, all 64 digits, into README.md and PROGRESS.md.
-4. **The user** creates the tags, because this session may not (403). PROGRESS.md gets the lines with the ids filled in:
-
-   ```sh
-   git tag v0.1.0 0e0406fb00fea6a43704583b5cc2367fdb6fea5510defb408886ea2b09fa9d82
-   git tag v0.2.0 b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca
-   git tag v0.3.0 COMMIT
-   git push origin v0.1.0 v0.2.0 v0.3.0
-   ```
-
-   From then on `github:skiptest66/blud@v0.3.0` should work in README's line. That cannot be tried before.
-
-Whoever does the step marks it done in the table at the top. Then the plan is finished.
+Commit `7cd38c5e53e3`. An application in an empty directory fetched it from GitHub, built and answered. Before it nobody outside
+this repository could use `main`: the manifest did not allow `.Stdio`, which `blud.Io` holds since phase 10. `bench/check.sh`
+now builds such an application. The tags are the user's: PROGRESS.md, "Next".
 
 ---
 

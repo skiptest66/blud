@@ -392,15 +392,15 @@ Tried without a password and without TLS.
 ## Using Blud from another project
 
 ```sh
-blood pkg add github:skiptest66/blud@b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca --caps Clock,Fs,Net,Process,Scheduler,Stdio
+blood pkg add github:skiptest66/blud@7cd38c5e53e345ba76b981f073afef5d7919233f7730939065e1d27d2afe952a --caps Clock,Fs,Net,Process,Scheduler,Stdio
 ```
 
 Blud needs `.Process` to take over the two signals, `.Fs` for files and `.Stdio` for a warning about `ulimit -n`. A package
 that lists its own `caps` adds them there.
 
-The commit is the one of v0.2.0: once the tag exists on GitHub, `@v0.2.0` works in its place. v0.1.0 is commit
-`0e0406fb00fea6a43704583b5cc2367fdb6fea5510defb408886ea2b09fa9d82`, and [CHANGELOG.md](CHANGELOG.md) has the two lines
-that an application changes between them. Blud alone is fetched, not what the examples need. While this repository is
+The commit is the one of v0.3.0: once the tag exists on GitHub, `@v0.3.0` works in its place. v0.2.0 is commit
+`b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca`, and [CHANGELOG.md](CHANGELOG.md) says what an
+application changes between them. Blud alone is fetched, not what the examples need. While this repository is
 private, `gh auth setup-git` is needed too.
 
 ## JSON and large replies
