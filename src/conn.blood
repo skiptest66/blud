@@ -25,11 +25,13 @@ priv struct Conn {
     sent: u64 = 0
     /// A multishot `POLL` names this descriptor. On `epoll`: it is registered for reading.
     armed: bool = false
+    /// The client has shut its side, or the connection is broken: no later event may say so again.
+    hup: bool = false
     /// Someone else holds the reply: a `SEND` names this descriptor, or a helper has the request.
     busy: bool = false
     /// `tail` may already hold a whole request.
     ready: bool = false
-    /// The slot waits in `Loop.again` and has not been read since.
+    /// The socket may hold something that no later event reports.
     owed: bool = false
     /// Close once the reply is out.
     last: bool = false
@@ -77,6 +79,7 @@ priv fn close_slot(mut conns: Vec<Conn>, mut free: Vec<u32>, slot: u64) needs { 
     conns[slot].tail = std.bytes.Bytes.new()
     conns[slot].sent = 0
     conns[slot].armed = false
+    conns[slot].hup = false
     conns[slot].busy = false
     conns[slot].ready = false
     conns[slot].owed = false

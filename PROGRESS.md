@@ -26,7 +26,8 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 11 Many connections | done, measured and reviewed, 11b too |
 | 12 A second machine, and arm64 | done, one run read |
 | 13 Quiet servers and short connections | measured on the runners: both changes missed their rules and are out |
-| 14 to 17 | outlined in PLAN.md |
+| 14 to 16 | outlined in PLAN.md |
+| 18 The busy loop | coded, `bench/check.sh` passes, **not yet measured on the runners** |
 
 ## Done
 
@@ -50,6 +51,47 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 2. What comes next is in PLAN.md: the owner plans it again from the numbers of the runners.
 
 Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
+
+## Phase 18: the busy loop
+
+Commits: the client's own CPU and the workflow, then `order`, then `events`, which replaces `order` and is what `main`
+holds. Nothing of its speed is measured: the runners decide. `bench/check.sh` passes at `order` and at `events`, with
+`blood check` and `blood lint` clean:
+
+```
+ok listed=0 picked=62 executed=47 passed=62 failed=0 skipped=0 refused=0 cached=15
+ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=55 refused=0
+...
+all passed  (46s)
+```
+
+Instructions per request, `GET /` on the ring under callgrind 3.22, batches of DEPTH with 10 ms between two rounds
+(`/tmp/blud/p18/cg.py`, release builds, Linux 6.18.44). `prev` is 607dc7a:
+
+| Depth, connections | prev | order | events |
+|---|---|---|---|
+| 16, 1 | 909.1 | 913.2 | 883.1 |
+| 16, 8 | 852.4 | 855.7 | 826.6 |
+| 16, 16 | 846.1 | 849.1 | 819.8 |
+| 1, 1 | 3572 | 3646 | 3158 |
+| 1, 8 | 2667 | 2742 | 2243 |
+| 1, 16 | 2558 | 2644 | 2140 |
+
+The workflow's steps ran once here with one round and paths of their own, all with status 0. RATE came out as 96000.
+`perf` and `apt-get` were only printed. By the durations of the runs of phase 13 (1.2 s for a contender, load and
+round) a job is expected to take about 16 minutes.
+
+A client that shuts its side behind 1, 3, 50 or 2000 requests got every reply and the end, with `prev`, `order` and
+`events` (also on `epoll`). `events` without `hup` got 134 of these connections wrong, so it is needed.
+
+Deviations:
+- `Loop.again` of `order` holds slot numbers, not `user_data`: `close_slot` clears `owed`, so an entry for a closed or
+  reused slot does nothing. With `user_data` and `slot_of` it was 5.3 to 5.6 instructions more a request at depth 16,
+  over the 5 of the acceptance. It is allocated at start-up.
+- The profile step builds `app_sym` with `--symbols` and profiles that: a release binary is stripped. Its code is 7.6 KB
+  larger, so it is not the measured binary byte for byte. The step also runs `apt-get update` first.
+- The benchmark step fails if the client gave no rate, which would else run the load without one.
+- One step more than PLAN.md has: the C probe over TCP and over a Unix socket, for phase 16.
 
 ## Phase 16: screening a Unix socket
 
@@ -777,6 +819,11 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - Not run: the fallback under `kernel.io_uring_disabled` or on a kernel before 6.0. It ran with
   the three io_uring calls blocked by a seccomp filter (`bench/noring.c`).
 - A worker that loses its ring after the probe fails with "io_uring is unavailable" and does not fall back.
+
+- A request behind a TCP urgent byte (`MSG_OOB`) is not read until the client sends more: `recv` stops short at the
+  urgent mark, and `pump_once` takes a short read for an empty socket. The idle sweep reads before it closes, so it
+  is expected to be answered then (not run). No HTTP client sends such a byte, and only its own connection waits.
+  Whether a short read means an empty socket on a Unix socket too is not checked.
 
 ## Open questions
 

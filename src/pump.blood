@@ -45,9 +45,10 @@ priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Optio
     } else {
         w.rx.clear()
     }
-    w.conns[slot].owed = false
     let ready = w.conns[slot].ready
     let reads: u64 = 0
+    // The last read took all there was, so what comes later is a new event.
+    let drained = false
     let eof = false
     let last = false
     let waits = had && w.conns[slot].body.step != .None
@@ -55,12 +56,15 @@ priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Optio
         if !ready {
             if reads >= READS_MAX && resume_later(mut w, slot) { break }
             // A multishot poll reports a new event, not remaining data, so read until none is left.
+            let from = w.rx.len()
             let got = read_some(w.conns, slot, mut w.rx)
             if got <= 0 {
                 eof = got < 0
+                drained = got == 0
                 break
             }
             reads += 1
+            drained = w.rx.len() - from < RECV_MAX
         }
         if waits {
             let status = more_body(mut w, slot)
@@ -97,6 +101,7 @@ priv fn pump_once(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) -> Optio
         break
     }
     w.conns[slot].ready = ready
+    w.conns[slot].owed = ready || !drained || w.conns[slot].hup
     settle(mut w, slot, had, reads > 0 && !had, last, eof)
 }
 

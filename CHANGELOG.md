@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On the ring a connection is read behind a reply only if something may be left on it. What arrives later is answered
+  in the order of its events, so a connection that was just answered no longer goes first.
 - New and quiet connections no longer wait behind busy ones on the ring: beside 256 busy ones a new one waits a median
   4 ms instead of 21.
 - A worker on the ring takes up to 32 new connections per turn instead of one: beside 256 busy ones 5000 new connections
