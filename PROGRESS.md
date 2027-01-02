@@ -26,7 +26,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 11 Many connections | done, measured and reviewed, 11b too |
 | 12 A second machine, and arm64 | done, one run read |
 | 13 Quiet servers and short connections | measured on the runners: both changes missed their rules and are out |
-| 16 A Unix socket | built and checked here; the runners decide whether it stays |
+| 16 A Unix socket | done, measured on the runners and reviewed, findings fixed |
 | 14, 15 | outlined in PLAN.md |
 | 18 The busy loop | done, measured on the runners and reviewed |
 
@@ -102,7 +102,7 @@ Deviations:
 ## Phase 16: the Unix socket
 
 `Options.unix` and `unix_mode` (`src/listen.blood`), `bench/accept PATH unix APP`, the checks over a socket, and the
-workflow. **Its speed is not measured**: the runners decide. Here (4-CPU virtual machine, Linux 6.18.44):
+workflow. It stays: on the runners it takes 35 to 62% of the CPU off a request (bench/RESULTS.md, "Phase 16"). Here (4-CPU virtual machine, Linux 6.18.44):
 
 ```sh
 flock /tmp/blud/check.lock env OUT=/tmp/blud/chk_16 bench/check.sh

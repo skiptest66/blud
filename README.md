@@ -3,7 +3,7 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: before 1.0, phases 1 to 13 and 18 of [PLAN.md](PLAN.md).** Routes with path parameters, handlers that can do I/O,
+**State: before 1.0, phases 1 to 13, 16 and 18 of [PLAN.md](PLAN.md).** Routes with path parameters, handlers that can do I/O,
 reply headers, an idle timeout, JSON in and out, large replies, several workers, helper threads for handlers that wait,
 decoded parameters and cookies, chunked request bodies, `Expect: 100-continue`, a graceful stop, files from a directory
 with ranges, limits on what clients can hold, counts of refusals and a fallback to `epoll` where io_uring is blocked
@@ -14,12 +14,14 @@ against `pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).
 
 | | 16 conns | 64 conns | 256 conns | 64 conns at 60% load | 64 conns, 16 pipelined |
 |---|---|---|---|---|---|
-| AMD EPYC 9V45 (GitHub runner, phase 18) | -14% | -9% | -5% | -11% | -18% |
-| Neoverse-V3, arm64 (GitHub runner, phase 18) | -13% | -9% | -8% | -14% | -25% |
+| Intel Xeon 6975P-C (GitHub runner, phase 16) | -11% | -7% | -8% | -14% | -27% |
+| Neoverse-N2, arm64 (GitHub runner, phase 16) | -14% | -11% | -8% | -15% | -25% |
+| The same Xeon, both over a Unix socket | -22% | -19% | -16% | -22% | -42% |
+| The same Neoverse, both over a Unix socket | -11% | -16% | -13% | -25% | -37% |
 | 2.3 GHz Xeon (virtual machine, phase 8) | -31% | -54% | -43% | | -44% |
 
-The p99 on the two runners is lower as well: 16 to 19, 36 to 37 and 17% in the first three columns, 9 to 13% and 35 to 38% in the
-last two. The client was the limit in the first three columns, so they say less than the last two.
+On the two runners the p99 is lower as well in every column, but for one: 256 connections over a Unix socket on the Neoverse. A
+Unix socket takes 35 to 62% of Blud's own CPU per request off, see "A proxy on the same machine".
 
 ## Example
 
@@ -118,10 +120,9 @@ a client can send one itself: the proxy must replace the header, not add to it (
 often 60 s, so that the other side closes first. Else it can send a request on a connection that Blud is closing. Not
 tried with a balancer.
 
-**A proxy on the same machine.** Over a Unix socket a server needs less CPU per request than over 127.0.0.1: a C server
-with Blud's socket pattern took 46 to 63% less on GitHub's runners ([bench/RESULTS.md](bench/RESULTS.md), "Phase 18").
-What Blud and a proxy save is not measured yet. `blud.Options { unix: .Some("/run/app/http.sock") }` listens there and
-not on a port:
+**A proxy on the same machine.** Over a Unix socket Blud takes 35 to 62% less CPU per request than over 127.0.0.1, and nginx
+served 16 to 20% more requests with the same CPU ([bench/RESULTS.md](bench/RESULTS.md), "Phase 16").
+`blud.Options { unix: .Some("/run/app/http.sock") }` listens there and not on a port:
 
 ```nginx
 upstream app {
