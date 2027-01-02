@@ -438,6 +438,9 @@ python3 -I bench/accept 24000 bursts /tmp/blud/app
 cc -O2 -pthread -o /tmp/blud/load bench/load.c -lm
 python3 -I bench/accept 24000 busy /tmp/blud/app /tmp/blud/load
 
+# random traffic that checks every reply, for changes to the event loop: see the top of the file
+c++ -O2 -std=c++20 -o /tmp/blud/stress bench/stress.cc
+
 # the server it is compared with: rival PORT [SHARDS [DIR]], 1 shard by default
 bench/rival/stage.sh /tmp/blood /tmp/blud/rival
 /tmp/blud/rival 8081

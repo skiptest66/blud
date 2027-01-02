@@ -8,7 +8,7 @@ priv const RECV_MAX: u64 = 16_384
 priv const READS_MAX: u64 = 16
 /// One wait brings at most this many polls and accepts: the kernel (6.18) puts them off and runs 20 at a time.
 priv const WAIT_STEP: u64 = 20
-/// The waits of one turn after the first. Without them, connections read after their `SEND` overtake the rest.
+/// The waits of one turn after the first, so that whoever is ready gets its turn before the others get a second.
 priv const WAITS_MAX: u64 = 16
 /// The completions of one turn on the ring, the rest stays in the CQ. Without a bound a full SQ submits inside
 /// the turn, what that brings joins it, and above some 500 busy connections the turn does not end.
@@ -52,7 +52,8 @@ priv linear struct Loop {
     halt: bool = false
     /// Slots that are `lingering`.
     lingering: u64 = 0
-    /// The polls and accepts of the last turn. Many mean that more are ready than one wait brings.
+    /// The polls and accepts of the last turn. Many mean that more are ready than one wait brings. The `SEND`s that
+    /// waited for room count towards that limit too, but are not told apart.
     deferred: u64 = 0
     /// The descriptors that the table in `res` names.
     opened: std.sync.Shared<Opened>

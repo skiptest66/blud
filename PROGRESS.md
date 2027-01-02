@@ -28,7 +28,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 13 Quiet servers and short connections | measured on the runners: both changes missed their rules and are out |
 | 16 A Unix socket | worth it by a screening in C on the runners; next |
 | 14, 15 | outlined in PLAN.md |
-| 18 The busy loop | done and measured on the runners, under review |
+| 18 The busy loop | done, measured on the runners and reviewed |
 
 ## Done
 
@@ -54,6 +54,9 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
 
 ## Phase 18: the busy loop
+
+**Review:** no fault found. `bench/stress.cc`, written for it, checked about 21 million replies on 950,000 connections of `events`
+on the ring and on `epoll` without a hang, and hung within 20 s on each of three builds with a condition of `owed` or `hup` left out.
 
 Commits: the client's own CPU and the workflow, then `order`, then `events`, which replaces `order` and is what `main`
 holds. One run on the runners decided: bench/RESULTS.md, "Phase 18". `events` stays, the p99 is below that of `pkg/http` at
@@ -823,8 +826,8 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - A worker that loses its ring after the probe fails with "io_uring is unavailable" and does not fall back.
 
 - A request behind a TCP urgent byte (`MSG_OOB`) is not read until the client sends more: `recv` stops short at the
-  urgent mark, and `pump_once` takes a short read for an empty socket. The idle sweep reads before it closes, so it
-  is expected to be answered then (not run). No HTTP client sends such a byte, and only its own connection waits.
+  urgent mark, and `pump_once` takes a short read for an empty socket. The idle sweep reads before it closes and answers it
+  then (3.8 to 4.0 s with `idle_secs` 3), if other traffic keeps the worker awake. No HTTP client sends such a byte, and only its own connection waits.
   Whether a short read means an empty socket on a Unix socket too is not checked.
 
 ## Open questions

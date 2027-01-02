@@ -21,7 +21,7 @@ priv fn resume_later(mut w: Loop, slot: u64) -> bool {
     true
 }
 
-/// The turn that `resume_later` asked for. A busy slot is read when its reply is out.
+/// The turn that `resume_later` asked for. A busy slot is read when its reply is out, if it is `owed`.
 priv fn resumed(mut w: Loop, slot: u64, handle: (Req, mut Res) -> ()) needs { Io } {
     w.conns[slot].resume = false
     if !w.conns[slot].busy && !w.conns[slot].closing { pump(mut w, slot, handle) }
