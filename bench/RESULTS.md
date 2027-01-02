@@ -5,8 +5,8 @@ phases 12, 13 and 18 on one shared 4-CPU virtual machine: it compares servers wi
 
 ### Phase 18: read only what an event reported
 
-GitHub's runners, commit `82020fc`, run 53223680410: an AMD EPYC 9V45 and a Neoverse-V3, 2 CPUs each, server on CPU 0, client on
-CPU 1, 10 rounds of 0.7 s. `base` is v0.2.0, `p10` `fb9c908`, `prev` `607dc7a`, `order` `fd252f6`, `blud` `events`
+GitHub's runners, commit `82020fc`, run 53223680410: an AMD EPYC 9V45 and a Neoverse-V3, 4 CPUs each, server on CPU 0, client on
+CPU 1, 10 rounds of 0.7 s. **On x86-64 these two are threads of one core,** so each slows the other. On arm64 they are cores. `base` is v0.2.0, `p10` `fb9c908`, `prev` `607dc7a`, `order` `fd252f6`, `blud` `events`
 (`93b820f`), `rival` `pkg/http`, `noring` `blud` on `epoll`. The load with a fourth number is 60% of what the machine serves.
 No contender missed that rate in any round.
 
@@ -393,7 +393,8 @@ to 68, 45 to 68 and 30 to 56 ms, a new connection within 39 to 76, 39 to 53 and 
 
 GitHub's runners for private repositories, 2 CPUs each, Linux 7.0.0-1020-azure, commit `d071809`, run 53213561853 of
 `.github/workflows/bench.yml`. `base` is v0.2.0. Server on CPU 0, client on CPU 1, 14 rounds of 0.7 s. **These numbers and those
-of the sections below are from different machines: compare only inside one table.**
+of the sections below are from different machines: compare only inside one table.** On x86-64
+the two CPUs are threads of one core, here and in phase 13, so server and client slow each other.
 
 - **Blud takes less CPU than `pkg/http` at every load, but not half as much.** On the AMD EPYC 7763 14% less at 16
   connections, 7 at 64, 6 at 256 and 19 at depth 16. On the Neoverse-V3 (arm64) 11, 8, 6 and 25. The gap of about half at 64
