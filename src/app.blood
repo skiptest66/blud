@@ -5,13 +5,16 @@ namespace blud
 pub layer Io = { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio }
 
 /// How `serve` listens and what it accepts.
-@derive(Copy)
 pub struct Options {
     /// IPv4 address, `127.0.0.1` by default.
     pub addr: u32 = 2130706433
     /// IPv6 address. If set, `addr` is not used, and `Ipv6Addr.UNSPECIFIED` takes IPv4 too.
     pub addr6: Option<std.sys.Ipv6Addr> = .None
     pub port: u16 = 8080
+    /// Path of a Unix socket to listen on, in place of `addr`, `addr6` and `port`.
+    pub unix: Option<str> = .None
+    /// The permissions of its file. Who may write to it may connect.
+    pub unix_mode: u32 = 0o666
     pub workers: u64 = 1
     /// Per worker.
     pub max_conns: u64 = 16_384
@@ -38,7 +41,7 @@ pub struct Options {
 /// What one worker thread serves with. The application's worker function gets it.
 pub linear struct Worker {
     priv id: u64
-    priv listener: std.os.Fd
+    priv listener: std.sync.Shared<std.os.Fd>
     priv options: Options
     priv routes: Routes
     priv helpers: ToHelpers
@@ -82,33 +85,7 @@ pub fn Worker.close(move w: Worker) needs { std.sys.Net, std.sys.Poll } {
     release_opened(move opened)
     to_release(move helpers)
     port_release(move port)
-    std.sys.Net.close_quiet(move listener)
-}
-
-priv fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
-    listeners.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
-}
-
-/// One `SO_REUSEPORT` listener per worker, all bound before any thread starts.
-priv fn bind_all(options: Options, workers: u64) -> Vec<std.os.Fd> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let addr = match options.addr6 {
-        .Some(ip) => std.sys.SocketAddr.v6(ip, options.port)
-        .None => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(options.addr), options.port)
-    }
-    // `addr6` takes IPv4 too where its address allows it, as `::` does.
-    let v6_only: Option<bool> = if options.addr6 is .Some(_) { .Some(false) } else { .None }
-    port_free(addr, v6_only)?
-    let listeners: Vec<std.os.Fd> = []
-    for _ in 0..workers {
-        match (try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: workers > 1, backlog: 4096, v6_only })) {
-            .Ok(fd) => listeners.push(move fd)
-            .Err(e) => {
-                close_listeners(move listeners)
-                fail e
-            }
-        }
-    }
-    listeners
+    release_listener(move listener)
 }
 
 priv fn no_helper(move h: Helper) -> Result<(), std.sys.IoError> {
@@ -173,7 +150,8 @@ priv fn attend(
     helpers: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
     jobs: std.sync.Channel<Job>,
     failed: bool,
-) -> bool needs { std.sys.Signals } {
+    mut door: Option<Door>,
+) -> bool needs { std.sys.Signals, std.sys.Fs, std.sys.Net } {
     let until: Option<u64> = .None
     let early = false
     let idle: u64 = 5_000_000
@@ -193,6 +171,7 @@ priv fn attend(
         let lost = until is .None && !failed && (any_ended(threads) || (!helpers.is_empty() && all_ended(helpers)))
         if lost { early = true }
         if got is .Some(_) || lost {
+            close_door(std.mem.replace(mut door, .None))
             tell(ports, DRAIN)
             until = .Some(std.perf.now_ns() + std.num.min(stop_secs, 1_000_000_000) * 1_000_000_000)
         }
@@ -262,7 +241,7 @@ priv fn wake_new(listener: std.os.Fd, ring: bool) -> (Option<std.sys.Poller>, Wa
 priv fn start_workers(
     options: Options,
     routes: Routes,
-    mut listeners: Vec<std.os.Fd>,
+    mut listeners: Vec<std.sync.Shared<std.os.Fd>>,
     sink: std.sync.Sink<Job>,
     call: std.sync.Sink<bool>,
     jobs_cap: u64,
@@ -273,22 +252,23 @@ priv fn start_workers(
     mut threads: Vec<std.sys.Thread<Result<(), std.sys.IoError>>>,
     mut failure: Option<std.sys.IoError>,
 ) needs { std.sys.Net, std.sys.Threads, std.sys.Poll } {
-    let ring = !listeners.is_empty() && ring_works(listeners[0])
+    let ring = !listeners.is_empty() && std.sync.Shared.with<std.os.Fd, bool>(listeners[0]) { l => ring_works(l) }
     for id in 0..listeners.len() {
         if failure is .Some(_) { break }
         let listener = match (try listeners.pop()) {
             .Ok(fd) => fd
             .Err(_) => break
         }
-        match move (try wake_new(listener, ring)) {
+        let made = std.sync.Shared.with<std.os.Fd, Result<(Option<std.sys.Poller>, Wake), std.sys.IoError>>(listener) { l => try wake_new(l, ring) }
+        match move made {
             .Err(e) => {
-                std.sys.Net.close_quiet(move listener)
+                release_listener(move listener)
                 failure = .Some(move e)
             }
             .Ok((poller, wake)) => {
                 let port = port_new(move wake, jobs_cap)
                 ports.push(port.share())
-                let args = Worker { id, listener: move listener, options, routes: routes.clone(), helpers: ToHelpers { jobs: sink.share(), calls: call.share() }, port: move port, files: site.files.clone(), opened: site.opened.share(), poller: move poller, stats: stats_share(stats) }
+                let args = Worker { id, listener: move listener, options: options.clone(), routes: routes.clone(), helpers: ToHelpers { jobs: sink.share(), calls: call.share() }, port: move port, files: site.files.clone(), opened: site.opened.share(), poller: move poller, stats: stats_share(stats) }
                 // `worker` itself is the entry: a thread entry captures nothing, callbacks included.
                 match std.sys.Thread.spawn(move args, worker) {
                     .Ok(t) => threads.push(move t)
@@ -311,12 +291,12 @@ pub fn serve_with(
     worker: (move Worker) -> Result<(), std.sys.IoError>,
     helper: (move Helper) -> Result<(), std.sys.IoError>,
 )
-    needs { Io, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError }
+    needs { Io, std.sys.Unix, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError }
 {
     if routes.bad is .Some(pattern) { fail std.sys.IoError { kind: .Invalid, path: pattern.clone() } }
     let site = load_site(routes.dir)?
-    let listeners = match (try bind_all(options, std.num.max(options.workers, 1))) {
-        .Ok(bound) => bound
+    let (listeners, door) = match move (try bind_all(options, std.num.max(options.workers, 1))) {
+        .Ok((bound, file)) => (move bound, move file)
         .Err(e) => {
             release_site(move site)
             fail e
@@ -325,7 +305,8 @@ pub fn serve_with(
     // Before any thread starts, because threads inherit the blocked signals.
     let signals = std.sys.Signals.open([.Term, .Int]) catch {
         std.sys.IoError { kind, path } => {
-            close_listeners(move listeners)
+            close_door(move door)
+            release_listeners(move listeners)
             release_site(move site)
             fail std.sys.IoError { kind, path }
         }
@@ -347,11 +328,12 @@ pub fn serve_with(
     let out = queue.saturating_add(options.helpers)
     start_workers(options, routes, mut listeners, sink, call, out, worker, site, stats, mut ports, mut threads, mut failure)
     stats.close()
-    close_listeners(move listeners)
+    release_listeners(move listeners)
     to_release(ToHelpers { jobs: move sink, calls: move call })
     // A server that could not start whole does not start at all.
     if failure is .Some(_) { tell(ports, HALT) }
-    let early = attend(signals, options.stop_secs, ports, threads, helpers, jobs, failure is .Some(_))
+    let early = attend(signals, options.stop_secs, ports, threads, helpers, jobs, failure is .Some(_), mut door)
+    close_door(move door)
     // From here a further signal ends the process.
     match (try std.sys.Signals.close(move signals)) {
         .Err(e) => if failure is .None { failure = .Some(e) }
@@ -374,13 +356,14 @@ pub fn serve_with(
 }
 
 /// Runs `worker` on `options.workers` threads, each with its own listener and ring, or `epoll` where
-/// io_uring is blocked. Returns after SIGTERM or SIGINT, once the workers have drained. A worker that
-/// ends before that stops the others in the same way, and then this is an error. There are no helpers:
-/// `Res.later` does nothing.
+/// io_uring is blocked. With `options.unix` they share one listener, and its file is removed when a stop
+/// begins. Returns after SIGTERM or SIGINT, once the workers have drained. A worker that ends before that
+/// stops the others in the same way, and then this is an error. There are no helpers: `Res.later` does
+/// nothing.
 pub fn serve(options: Options, routes: Routes, worker: (move Worker) -> Result<(), std.sys.IoError>)
-    needs { Io, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError }
+    needs { Io, std.sys.Unix, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError }
 {
-    let alone = options
+    let alone = options.clone()
     alone.helpers = 0
     serve_with(alone, routes, worker, no_helper)?
 }

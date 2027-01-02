@@ -13,7 +13,7 @@ priv fn arm_accept(mut w: Loop) needs { std.sys.Net } {
         w.short = false
         w.epoll[0].due.push(user_data(OP_ACCEPT, 0, 0))
     } else if !w.res.draining {
-        for _ in w.accepting..ACCEPTS { queue_accept(mut w) }
+        for _ in w.accepting..w.accepts { queue_accept(mut w) }
     } else if w.accepting == 0 && w.listener is .Some(_) {
         last_accept(mut w)
     }
@@ -21,14 +21,22 @@ priv fn arm_accept(mut w: Loop) needs { std.sys.Net } {
 
 priv fn queue_accept(mut w: Loop) needs { std.sys.Net } {
     if w.listener is .Some(l) {
-        if std.sys.Net.native_fd(l) is .Some(native) {
+        if push_accept(mut w.ring[0], l) { w.accepting += 1 }
+    }
+}
+
+/// Queues one accept on `l`, and says whether the ring took it.
+priv fn push_accept(mut ring: std.sys.Uring, l: std.sync.Shared<std.os.Fd>) -> bool needs { std.sys.Net } {
+    std.sync.Shared.with<std.os.Fd, bool>(l) { fd =>
+        if std.sys.Net.native_fd(fd) is .Some(native) {
             let ud = user_data(OP_ACCEPT, 0, 0)
-            if !w.ring[0].push_accept(native, ud) {
-                let _ = w.ring[0].submit_and_wait(0)
-                if !w.ring[0].push_accept(native, ud) { return }
+            if ring.push_accept(native, ud) {
+                true
+            } else {
+                let _ = ring.submit_and_wait(0)
+                ring.push_accept(native, ud)
             }
-            w.accepting += 1
-        }
+        } else { false }
     }
 }
 
@@ -83,6 +91,10 @@ priv fn accepted(mut w: Loop, result: i32) needs { std.sys.Net, std.sys.Poll } {
     if result >= 0 {
         if w.ring.is_empty() { arm_accept(mut w) } else { last_accept(mut w) }
     } else if w.accepting == 0 && !(w.short && w.live > 0) {
-        close_fd(std.mem.replace(mut w.listener, .None))
+        drop_listener(std.mem.replace(mut w.listener, .None))
     }
+}
+
+priv fn drop_listener(move l: Option<std.sync.Shared<std.os.Fd>>) needs { std.sys.Net } {
+    if move l is .Some(last) { release_listener(move last) }
 }

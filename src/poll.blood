@@ -31,13 +31,19 @@ priv fn epoll_close(move e: Epoll) needs { std.sys.Net, std.sys.Poll } {
 
 /// Watches the listener. Edge-triggered, so that it is quiet while no descriptor is left for a connection.
 priv fn watch_listener(mut w: Loop) -> Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
-    let .Some(l) = w.listener else { return .Ok(()) }
-    match (try std.sys.Net.set_nonblocking(l, true)) {
-        .Ok(_) => ()
-        .Err(e) => return .Err(e)
+    if w.listener is .Some(l) { watch(mut w.epoll[0].poller, l) } else { .Ok(()) }
+}
+
+priv fn watch(mut poller: std.sys.Poller, listener: std.sync.Shared<std.os.Fd>) -> Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.with<std.os.Fd, Result<(), std.sys.IoError>>(listener) { l =>
+        match (try std.sys.Net.set_nonblocking(l, true)) {
+            .Ok(_) => {
+                let token = std.sys.Token { raw: user_data(OP_ACCEPT, 0, 0) }
+                try std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(l), token, std.sys.Interest.of(.Readable).with(.Edge))
+            }
+            .Err(e) => .Err(e)
+        }
     }
-    let token = std.sys.Token { raw: user_data(OP_ACCEPT, 0, 0) }
-    try std.sys.Poll.register_fd(mut w.epoll[0].poller, std.os.Fd.borrow(l), token, std.sys.Interest.of(.Readable).with(.Edge))
 }
 
 /// Wakes the worker for as long as `slot` has something to read, from the start or after `await_room`.
@@ -115,8 +121,9 @@ priv fn poll_next(mut w: Loop) -> std.sys.UringCqe needs { std.sys.Net, std.sys.
 
 /// Takes one connection. Nothing to report if none waits: the next one is an event.
 priv fn try_accept(mut w: Loop) -> std.sys.UringCqe needs { std.sys.Net } {
-    let .Some(l) = w.listener else { return std.sys.UringCqe {} }
-    let res: i32 = match (try std.sys.Net.accept_nonblocking(l)) {
+    let .Some(shared) = w.listener else { return std.sys.UringCqe {} }
+    let got = std.sync.Shared.with<std.os.Fd, Result<std.os.Fd, std.sys.IoError>>(shared) { l => try std.sys.Net.accept_nonblocking(l) }
+    let res: i32 = match move got {
         .Ok(fd) => {
             close_fd(std.mem.replace(mut w.epoll[0].taken, .Some(move fd)))
             0

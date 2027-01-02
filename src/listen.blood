@@ -1,0 +1,89 @@
+/// What `serve` listens on: a port, with one `SO_REUSEPORT` listener per worker, or a Unix socket, with one
+/// listener for all of them.
+namespace blud
+
+priv const BACKLOG: i32 = 4096
+
+/// The file of the Unix socket, and a reference to its listener: while that is held the path answers, and no
+/// other server takes the file for one that was left behind.
+priv linear struct Door {
+    path: str
+    listener: std.sync.Shared<std.os.Fd>
+}
+
+/// Lets go of a listener, and closes it with its last user.
+priv fn release_listener(move l: std.sync.Shared<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Shared.release_with<std.os.Fd>(move l) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn release_listeners(move listeners: Vec<std.sync.Shared<std.os.Fd>>) needs { std.sys.Net } {
+    listeners.drain_with { move l => release_listener(move l) }
+}
+
+/// Removes the socket file, and then lets go of the listener. Who waits to be accepted still is, and nobody
+/// new can connect.
+priv fn close_door(move door: Option<Door>) needs { std.sys.Fs, std.sys.Net } {
+    if move door is .Some(d) {
+        let Door { path, listener } = move d
+        let _ = (try std.sys.Fs.remove(path)).is_ok()
+        release_listener(move listener)
+    }
+}
+
+/// Whether `path` is a socket on which nobody listens, as a killed server leaves it. To connect to any other
+/// file fails the same way, so the kind decides too.
+priv fn left_behind(path: str, e: std.sys.IoError) -> bool needs { std.sys.Fs } {
+    let refused = match e.kind { .Other { code } => code == std.os.ECONNREFUSED, _ => false }
+    if !refused { return false }
+    match (try std.sys.Fs.stat(path)) { .Ok(st) => (st.mode & 0xf000) == 0xc000, .Err(_) => false }
+}
+
+/// Listens on the Unix socket `path`. A file left behind is replaced, anything else there is an error, like a
+/// server that listens. As for a port that one is tried for a second: a killed server holds its listener on the
+/// ring for some hundred milliseconds.
+priv fn bind_unix(path: str, mode: u32) -> std.os.Fd
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    for _ in 0..40 {
+        match (try std.sys.Unix.connect(path)) {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd)
+            .Err(e) => {
+                if left_behind(path, e) { std.sys.Fs.remove(path)? }
+                break
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    std.sys.Unix.listen_with_mode(path, BACKLOG, mode)?
+}
+
+/// The listener of each worker, all bound before any thread starts, and the file if it is a Unix socket.
+priv fn bind_all(options: Options, workers: u64) -> (Vec<std.sync.Shared<std.os.Fd>>, Option<Door>)
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    if options.unix is .Some(path) {
+        let fd = bind_unix(path, options.unix_mode)?
+        let one = std.sync.Shared.new<std.os.Fd>(move fd)
+        let listeners: Vec<std.sync.Shared<std.os.Fd>> = []
+        for _ in 0..workers { listeners.push(one.share()) }
+        return (move listeners, .Some(Door { path: path.clone(), listener: move one }))
+    }
+    let addr = match options.addr6 {
+        .Some(ip) => std.sys.SocketAddr.v6(ip, options.port)
+        .None => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(options.addr), options.port)
+    }
+    // `addr6` takes IPv4 too where its address allows it, as `::` does.
+    let v6_only: Option<bool> = if options.addr6 is .Some(_) { .Some(false) } else { .None }
+    port_free(addr, v6_only)?
+    let listeners: Vec<std.sync.Shared<std.os.Fd>> = []
+    for _ in 0..workers {
+        match (try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: workers > 1, backlog: BACKLOG, v6_only })) {
+            .Ok(fd) => listeners.push(std.sync.Shared.new<std.os.Fd>(move fd))
+            .Err(e) => {
+                release_listeners(move listeners)
+                fail e
+            }
+        }
+    }
+    (move listeners, .None)
+}

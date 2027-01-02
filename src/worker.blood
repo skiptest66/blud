@@ -23,7 +23,9 @@ priv linear struct Loop {
     ring: Vec<std.sys.Uring>
     epoll: Vec<Epoll>
     /// Gone once the worker drains.
-    listener: Option<std.os.Fd>
+    listener: Option<std.sync.Shared<std.os.Fd>>
+    /// The accepts that the ring keeps in flight.
+    accepts: u32
     options: Options
     routes: Routes
     res: Res
@@ -67,19 +69,18 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
     let epoll: Vec<Epoll> = []
     if move poller is .Some(p) {
         epoll.push(epoll_new(move p))
-    } else if std.sys.Net.native_fd(listener) is .Some(native) {
-        if move std.sys.Uring.open(native) is .Some(made) {
-            // Accepted sockets inherit TCP_NODELAY from the listener.
-            made.tune_tcp(native)
-            ring.push(move made)
-        }
+    } else if move open_ring(listener) is .Some(made) {
+        ring.push(move made)
     }
+    let poll_based = ring.is_empty()
     let res = res_new(options.helpers > 0, .Some(move stats))
     res.files = move files
     let lp = Loop {
         ring: move ring,
         epoll: move epoll,
         listener: .Some(move listener),
+        // The workers of a Unix socket share one listener, and the first would take whole bursts with more.
+        accepts: if poll_based || (options.unix is .Some(_) && options.workers > 1) { 1 } else { ACCEPTS },
         options,
         routes,
         res,
@@ -100,6 +101,18 @@ priv fn worker_main(move w: Worker, handle: (Req, mut Res) -> ()) -> Result<(), 
     ended
 }
 
+priv fn open_ring(listener: std.sync.Shared<std.os.Fd>) -> Option<std.sys.Uring> needs { std.sys.Net } {
+    std.sync.Shared.with<std.os.Fd, Option<std.sys.Uring>>(listener) { l =>
+        if std.sys.Net.native_fd(l) is .Some(native) {
+            if move std.sys.Uring.open(native) is .Some(made) {
+                // Accepted sockets inherit TCP_NODELAY from the listener. A Unix socket refuses it.
+                made.tune_tcp(native)
+                .Some(move made)
+            } else { .None }
+        } else { .None }
+    }
+}
+
 priv fn shut_down(move w: Loop) needs { std.sys.Net, std.sys.Poll } {
     let Loop { ring, epoll, listener, res, conns, helpers, port, opened, .. } = move w
     res_close(move res)
@@ -107,7 +120,7 @@ priv fn shut_down(move w: Loop) needs { std.sys.Net, std.sys.Poll } {
     ring.drain_with { move r => std.sys.Uring.close(move r) }
     epoll.drain_with { move e => epoll_close(move e) }
     release_opened(move opened)
-    close_fd(move listener)
+    drop_listener(move listener)
     conns.drain_with { move c =>
         let Conn { fd, .. } = move c
         close_fd(move fd)
@@ -126,11 +139,10 @@ priv fn run(mut w: Loop, handle: (Req, mut Res) -> ()) -> Result<(), std.sys.IoE
         match watch_listener(mut w) { .Ok(_) => (), .Err(e) => return .Err(e) }
     }
     arm_accept(mut w)
-    let accepts: u32 = if w.ring.is_empty() { 1 } else { ACCEPTS }
     loop {
         if !w.waking { w.waking = w.ring.is_empty() || arm_wake(mut w.ring[0], w.port) }
         // These wait for a later turn, and nothing else may wake the worker.
-        let tick = w.accepting < accepts || !w.waking || w.late > 0 || w.lingering > 0
+        let tick = w.accepting < w.accepts || !w.waking || w.late > 0 || w.lingering > 0
         if w.ring.is_empty() {
             match poll_wait(mut w, if tick { .Some(500_000_000u64) } else { .None }) { .Ok(_) => (), .Err(e) => return .Err(e) }
         } else {
