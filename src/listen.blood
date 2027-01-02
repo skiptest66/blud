@@ -8,6 +8,7 @@ priv const BACKLOG: i32 = 4096
 /// other server takes the file for one that was left behind.
 priv linear struct Door {
     path: str
+    file: Option<std.sys.FileId>
     listener: std.sync.Shared<std.os.Fd>
 }
 
@@ -20,12 +21,17 @@ priv fn release_listeners(move listeners: Vec<std.sync.Shared<std.os.Fd>>) needs
     listeners.drain_with { move l => release_listener(move l) }
 }
 
-/// Removes the socket file, and then lets go of the listener. Who waits to be accepted still is, and nobody
-/// new can connect.
+/// Which file is at `path`, if there is one. It is not another one later, because a listener keeps its file.
+priv fn file_at(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) { .Ok(st) => st.file_id(), .Err(_) => .None }
+}
+
+/// Removes the socket file, unless another server has put its own there, and then lets go of the listener. Who
+/// waits to be accepted still is, and nobody new can connect.
 priv fn close_door(move door: Option<Door>) needs { std.sys.Fs, std.sys.Net } {
     if move door is .Some(d) {
-        let Door { path, listener } = move d
-        let _ = (try std.sys.Fs.remove(path)).is_ok()
+        let Door { path, file, listener } = move d
+        if file is .Some(_) && file_at(path) == file { let _ = (try std.sys.Fs.remove(path)).is_ok() }
         release_listener(move listener)
     }
 }
@@ -66,7 +72,7 @@ priv fn bind_all(options: Options, workers: u64) -> (Vec<std.sync.Shared<std.os.
         let one = std.sync.Shared.new<std.os.Fd>(move fd)
         let listeners: Vec<std.sync.Shared<std.os.Fd>> = []
         for _ in 0..workers { listeners.push(one.share()) }
-        return (move listeners, .Some(Door { path: path.clone(), listener: move one }))
+        return (move listeners, .Some(Door { path: path.clone(), file: file_at(path), listener: move one }))
     }
     let addr = match options.addr6 {
         .Some(ip) => std.sys.SocketAddr.v6(ip, options.port)

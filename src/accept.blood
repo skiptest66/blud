@@ -1,7 +1,8 @@
 /// Taking connections, and the end of that.
 namespace blud
 
-/// The accepts that the ring keeps in flight, so that as many connections are taken in a turn.
+/// The accepts that the ring keeps in flight on a listener of its own, so that as many connections are taken in a
+/// turn. See `Loop.accepts`.
 priv const ACCEPTS: u32 = 32
 
 /// Queues the accepts that are not in flight. While draining that is `last_accept` on the ring, for

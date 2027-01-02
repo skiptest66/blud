@@ -901,6 +901,8 @@ Weak spots: at 256 connections on one core the ranges overlap, and on two cores 
 - A second server on a path waits while the first one's backlog is full, and fails when it accepts again (tried with
   the first one stopped: `std.sys.Unix` has no connect that does not block).
 - Two servers that start at the same instant over a file left behind can both start, and one is then without a path.
+- On a Unix socket a full worker on `epoll` closes a connection that another one has room for (`max_conns`), and on the ring
+  one new connection can wait for a worker that is blocked in a handler while another is free (2.8 s beside a handler of 3 s).
 - A proxy whose connect meets a full backlog (4096, or `net.core.somaxconn`) gets `EAGAIN` at once, not a wait.
 
 ## Open questions

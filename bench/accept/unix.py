@@ -107,6 +107,19 @@ def check_handover(app, d):
     print("ok  SIGTERM while a helper works: the file goes at once, a new server takes the path, and its file stays")
 
 
+def check_foreign(app, d):
+    """A stop leaves the file alone if it is that of another server by now."""
+    p = f"{d}.foreign"
+    old = Server(app, port=p).ready()
+    os.unlink(p)
+    new = Server(app, port=p).ready()
+    old.end(old.signal())
+    assert os.path.exists(p), "the file of the new server is gone"
+    answers(p)
+    end(new)
+    print("ok  a server whose file was replaced by that of another one leaves it there when it stops")
+
+
 def check_spread(app, d):
     """With 32 accepts each one worker took all of them."""
     server = Server(app, workers=2, port=f"{d}.spread").ready()
@@ -138,6 +151,7 @@ def run(app):
         check_others(app, f"{d}/b")
         check_length(app, f"{d}/c")
         check_handover(app, f"{d}/d")
+        check_foreign(app, f"{d}/f")
         check_spread(app, f"{d}/e")
     finally:
         for process in Server.started:
