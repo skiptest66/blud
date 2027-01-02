@@ -3,7 +3,9 @@
 #   bench/run.sh ROUNDS SECONDS "CLIENT_THREADS CONNS PIPELINE [RATE [close]][;...]" NAME[@PATH]=COMMAND...
 # A load with a RATE is asked that many requests a second (LOAD_RATE of load.c), without one as fast as it answers.
 # With `close` each of them has a connection of its own (LOAD_CLOSE), and CONNS bounds those open at once.
-# In COMMAND, %P becomes the port. A contender with @PATH is asked for that path instead of LOAD_PATH; the
+# In COMMAND, %P becomes the port. %S becomes the path of a Unix socket instead, and the clients of that
+# contender connect to it, so TCP and the socket can run interleaved.
+# A contender with @PATH is asked for that path instead of LOAD_PATH; the
 # path may not hold a `=`. SERVER_CPUS (default 0) and CLIENT_CPUS (default 1-3) set the pinning,
 # LOAD_PATH (default /) the path that is requested, LOAD_BODY (unset by default) a JSON body to POST there.
 # LOAD_HEADERS (unset by default) names a file whose lines replace the three default request headers:
@@ -43,16 +45,17 @@ echo "$(lscpu | sed -n 's/^ *Model name: *//p' | head -1), $(nproc) cpus, Linux 
 for _ in $(seq "$ROUNDS"); do for load in "${LOADS[@]}"; do for c in "$@"; do
     PORT=$((PORT + 1)); label=${c%%=*}; cmd=${c#*=}; name=${label%%@*}
     path=$LOAD_PATH; if [[ $label == *@* ]]; then path=${label#*@}; fi
+    at=$PORT; if [[ $cmd == *%S* ]]; then at=$BIN/$PORT.sock; cmd=${cmd//%S/$at}; fi
     taskset -c "$SERVER_CPUS" ${cmd//%P/$PORT} > /dev/null 2>&1 & pid=$!
     sleep 0.2
     if [ -n "$ALSO_CONNS" ]; then
         env -u LOAD_BODY -u LOAD_RATE -u LOAD_CLOSE -u LOAD_TAIL ${ALSO_RATE:+LOAD_RATE=$ALSO_RATE} ${ALSO_CLOSE:+LOAD_CLOSE=1} \
-            taskset -c "$ALSO_CPUS" "$BIN/load" "$PORT" "$pid" 1 "$ALSO_CONNS" 1 "$SECS" "$ALSO_PATH" > "$BIN/also" 2>&1 & also=$!
+            taskset -c "$ALSO_CPUS" "$BIN/load" "$at" "$pid" 1 "$ALSO_CONNS" 1 "$SECS" "$ALSO_PATH" > "$BIN/also" 2>&1 & also=$!
         sleep 0.05
     fi
     read -r threads conns depth rate close <<< "$load"
     row=$(env -u LOAD_RATE -u LOAD_CLOSE -u LOAD_TAIL ${rate:+LOAD_RATE=$rate} ${close:+LOAD_CLOSE=1} ${ALSO_CONNS:+LOAD_TAIL=0.5} \
-        taskset -c "$CLIENT_CPUS" "$BIN/load" "$PORT" "$pid" "$threads" "$conns" "$depth" "$SECS" "$path" 2>&1)
+        taskset -c "$CLIENT_CPUS" "$BIN/load" "$at" "$pid" "$threads" "$conns" "$depth" "$SECS" "$path" 2>&1)
     echo "$load|$name|$rate|$row" >> "$OUT"
     if [ -n "$ALSO_CONNS" ]; then wait "$also"; echo "$load|$name+|$ALSO_RATE|$(cat "$BIN/also")" >> "$OUT"; fi
     kill "$pid" 2> /dev/null; wait "$pid" 2> /dev/null

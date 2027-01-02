@@ -26,6 +26,7 @@
 //     maccept : multishot accept
 //     regring : registered ring descriptor
 // Build: cc -O2 -o probe probe.c     Run: ./probe MODE PORT
+// A PORT with a `/` in it is the path of a Unix stream socket, which is removed again on SIGTERM.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -40,6 +41,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -65,20 +67,31 @@ static unsigned char busy[MAXFD], again[MAXFD], gone[MAXFD], closing[MAXFD];
 static char scratch[BUFSZ];
 
 static unsigned long enters, recvs, empties, sends_, reqs; // printed on SIGTERM
+static const char *path; // of the Unix socket, if it is one
 static void bye(int sig) {
     (void)sig;
+    if (path) unlink(path);
     fprintf(stderr, "per 1000 requests: waits=%lu recv=%lu recv_empty=%lu send=%lu\n", enters * 1000 / reqs, recvs * 1000 / reqs, empties * 1000 / reqs, sends_ * 1000 / reqs);
     _exit(0);
 }
 static void die(const char *w) { perror(w); exit(1); }
 static unsigned long now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ul + t.tv_nsec; }
 
-static int listener(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), on = 1;
-    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+static int listener(const char *at) {
+    struct sockaddr_in in = {.sin_family = AF_INET, .sin_port = htons(atoi(at)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_un un = {.sun_family = AF_UNIX};
+    struct sockaddr *a = (void *)&in;
+    socklen_t len = sizeof in;
+    if (strchr(at, '/')) {
+        if (strlen(at) >= sizeof un.sun_path) { fprintf(stderr, "socket path too long\n"); exit(2); }
+        strcpy(un.sun_path, at);
+        unlink(path = at); // a stale one
+        a = (void *)&un; len = sizeof un;
+    }
+    int fd = socket(a->sa_family, SOCK_STREAM | SOCK_NONBLOCK, 0), on = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
-    if (bind(fd, (void *)&a, sizeof a) || listen(fd, 1024)) die("listen");
+    if (bind(fd, a, len) || listen(fd, 1024)) die("listen");
     return fd;
 }
 
@@ -346,7 +359,7 @@ static void set_options(char *names) {
 
 int main(int argc, char **argv) {
     if (argc < 3) return fprintf(stderr, "usage: probe MODE PORT\n"), 2;
-    int l = listener(atoi(argv[2]));
+    int l = listener(argv[2]);
     signal(SIGTERM, bye);
     const char *m = argv[1];
     if (!strncmp(m, "reread+", 7)) { set_options(argv[1] + 7); run_ring(l, 1, M_BARE); }

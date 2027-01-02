@@ -51,6 +51,28 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 
 Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
 
+## Phase 16: screening a Unix socket
+
+`bench/probe.c` and `bench/load.c` take the path of a Unix socket (an address with a `/`) in place of a port. In
+`bench/run.sh` a contender whose command says `%S` gets a socket path there, and its client connects to it. No Blood code
+yet: the stop rule of PLAN.md waits for the runners.
+
+Here, as a sanity check only (shared VM, Xeon 2.30 GHz, 4 CPUs, Linux 6.18.44, server on CPU 0, client on CPU 1,
+`probe reread`, 10 rounds of 0.7 s, `cc -O2`). Median server CPU ns per request, `tcp` and `tcp-again` beside `unix`:
+
+| Load | tcp / tcp-again | unix |
+|---|---|---|
+| 1 16 1 | 2438 / 2856 | 1570 |
+| 1 64 1 | 3169 / 3709 | 1969 |
+| 1 256 1 | 2890 / 4180 | 1402 |
+| 1 64 16 | 286 / 287 | 141 |
+
+```sh
+cc -O2 -o /tmp/blud/probe bench/probe.c
+SERVER_CPUS=0 CLIENT_CPUS=1 bench/run.sh 10 0.7 "1 16 1;1 64 1;1 256 1;1 64 16" \
+    "tcp=/tmp/blud/probe reread %P" "unix=/tmp/blud/probe reread %S" "tcp-again=/tmp/blud/probe reread %P"
+```
+
 ## Phase 13: quiet servers and short connections
 
 Both changes saved less CPU on the runners than their rules asked (bench/RESULTS.md, "Phase 13") and were reverted: a direct

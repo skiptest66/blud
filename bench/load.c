@@ -18,6 +18,7 @@
 // percent of one CPU, and the requests a second that were due. Server CPU per request stays meaningful even
 // when this client is the bottleneck.
 // Build: cc -O2 -pthread -o load load.c -lm   Run: ./load PORT SERVER_PID THREADS CONNS PIPELINE SECONDS [PATH]
+// A PORT with a `/` in it is the path of a Unix stream socket.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -28,6 +29,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <math.h>
@@ -36,7 +38,7 @@
 struct conn { int fd, asked; long want, got; unsigned long t0; };
 struct worker { pthread_t th; int id, conns; unsigned long reqs; double start; unsigned hist[BUCKETS], lag[BUCKETS]; };
 
-static int port, pipe_, closing;
+static int pipe_, closing;
 static long reply_len;
 static char req[65536];
 static int req_len;
@@ -68,13 +70,21 @@ static const char *header_file(const char *name) {
 }
 static unsigned long now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ul + t.tv_nsec; }
 
-static struct sockaddr_in server(void) {
-    return (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+static union { struct sockaddr sa; struct sockaddr_in in; struct sockaddr_un un; } server;
+static socklen_t server_len;
+static void server_at(const char *at) {
+    if (!strchr(at, '/')) {
+        server.in = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(atoi(at)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        server_len = sizeof server.in;
+        return;
+    }
+    if (strlen(at) >= sizeof server.un.sun_path) { fprintf(stderr, "socket path too long\n"); exit(2); }
+    server.un.sun_family = AF_UNIX; strcpy(server.un.sun_path, at);
+    server_len = sizeof server.un;
 }
 static int dial(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
-    struct sockaddr_in a = server();
-    if (connect(fd, (void *)&a, sizeof a)) die("connect");
+    int fd = socket(server.sa.sa_family, SOCK_STREAM, 0), on = 1;
+    if (connect(fd, &server.sa, server_len)) die("connect");
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
     return fd;
 }
@@ -84,10 +94,9 @@ static void fire(struct conn *c) {
 }
 // Starts a connection for one request; it is sent when the socket turns writable.
 static void dial_async(int ep, struct conn *c) {
-    struct sockaddr_in a = server();
-    c->fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0); c->got = 0; c->asked = 0;
+    c->fd = socket(server.sa.sa_family, SOCK_STREAM | SOCK_NONBLOCK, 0); c->got = 0; c->asked = 0;
     if (c->fd < 0) die("socket");
-    if (connect(c->fd, (void *)&a, sizeof a) && errno != EINPROGRESS) die("connect");
+    if (connect(c->fd, &server.sa, server_len) && errno != EINPROGRESS) die("connect");
     struct epoll_event e = {.events = EPOLLOUT, .data.ptr = c};
     epoll_ctl(ep, EPOLL_CTL_ADD, c->fd, &e);
 }
@@ -198,7 +207,7 @@ static unsigned long cpu_ns(int pid) {
 }
 int main(int argc, char **argv) {
     if (argc < 7) return fprintf(stderr, "usage: load PORT SERVER_PID THREADS CONNS PIPELINE SECONDS [PATH]\n"), 2;
-    port = atoi(argv[1]); int pid = atoi(argv[2]), T = atoi(argv[3]), C = atoi(argv[4]); pipe_ = atoi(argv[5]);
+    server_at(argv[1]); int pid = atoi(argv[2]), T = atoi(argv[3]), C = atoi(argv[4]); pipe_ = atoi(argv[5]);
     double secs = atof(argv[6]); const char *path = argc > 7 ? argv[7] : "/";
     static char one[8192];
     const char *body = getenv("LOAD_BODY");
