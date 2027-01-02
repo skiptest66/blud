@@ -60,6 +60,14 @@ priv layer App.Ok(dir: str): http.App needs { std.sys.Fs } {
     }
 }
 
+/// The listener on the Unix socket `path`, for one shard.
+priv fn bind_path(path: str) -> Vec<std.os.Fd> needs { std.sys.Unix } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.listen(path, 1024)?
+    let listeners: Vec<std.os.Fd> = []
+    listeners.push(move fd)
+    listeners
+}
+
 /// `SHARDS` listeners on one port. One shard alone takes it without `SO_REUSEPORT`.
 priv fn bind(port: u16, shards: u64) -> Vec<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
     let listeners: Vec<std.os.Fd> = []
@@ -137,11 +145,13 @@ priv fn serve(move listeners: Vec<std.os.Fd>, dir: str)
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args: Vec<str> = std.os.args()
-        let port: u16 = if args.len() >= 1 { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
+        let unix = args.len() >= 1 && args[0].contains("/")
+        let port: u16 = if unix { 1 } else if args.len() >= 1 { std.num.parse_u16(args[0]) ?? 0 } else { 0 }
         let shards: u64 = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 0 } else { 1 }
         let dir: str = if args.len() == 3 { args[2].clone() } else { "" }
-        if port == 0 || shards == 0 || args.len() > 3 {
-            std.sys.Stdio.eprintln("usage: rival PORT [SHARDS [DIR]]")
+        // A path has one listener, so one shard.
+        if port == 0 || shards == 0 || args.len() > 3 || (unix && shards > 1) {
+            std.sys.Stdio.eprintln("usage: rival PORT [SHARDS [DIR]], or a PATH with a `/` for one shard")
             return 2
         }
         // A shard past the carriers would never run, and its connections would wait for ever.
@@ -150,7 +160,8 @@ pub fn main() -> u8 {
             return 2
         }
         std.sys.Process.ignore_sigpipe()
-        match move (try bind(port, shards)) {
+        let bound = if unix { (try bind_path(args[0])) } else { (try bind(port, shards)) }
+        match move bound {
             .Ok(listeners) => serve(move listeners, dir)
             .Err(_) => std.sys.Stdio.eprintln("rival: cannot serve on port $port")
         }
