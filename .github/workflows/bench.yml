@@ -16,14 +16,16 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUN: 2
+  RUN: 3
   # NAME=COMMIT of the builds to compare, next to the commit that runs, which is `blud`.
   BUILDS: >-
-    prev=729319407f2e5df17e40a791c575c24647d2e2bab785cd56d4084ca2c5f90d91
-    one=4aa0a626ed4d659e77be7dcaa8ab53da9c774c2dc2ec1ac74cef10cf72c0290c
+    base=b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca
+    p10=fb9c9086513bcc6f6a244d32d8d1196dd10db2a2dbc27256c114ecd4c0fcbdda
+    prev=607dc7a1ae46074f22a48e1e1a845dc8901c20fb534e3edfa2154541851eb622
   # ROUNDS * loads * (builds + 4) * 1.3 s should stay under 10 minutes.
   ROUNDS: 10
-  LOADS: 1 1 1;1 64 1 20000;1 64 1 5000 close;1 16 1;1 64 1;1 256 1;1 64 16
+  # RATE becomes 60% of what this machine serves.
+  LOADS: 1 16 1;1 64 1;1 256 1;1 64 1 RATE;1 64 16
 
 jobs:
   bench:
@@ -32,7 +34,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,6 +68,8 @@ jobs:
           bench/rival/stage.sh /tmp/blood /tmp/blud/rival
           bench/micro/build.sh /tmp/blud/micro
           cc -O2 -Wall -o /tmp/blud/waits bench/waits.c && cc -O2 -Wall -o /tmp/blud/noring bench/noring.c
+          cc -O2 -o /tmp/blud/probe bench/probe.c
+          cc -O2 -pthread -o /tmp/blud/load bench/load.c -lm
       - name: Kernel and parser
         if: ${{ !cancelled() }}
         run: |
@@ -76,8 +80,47 @@ jobs:
         # A round of one contender and one load takes about 1.3 s.
         if: ${{ !cancelled() }}
         run: |
+          taskset -c 0 /tmp/blud/app 19000 1 & pid=$!
+          sleep 0.3
+          rps=$(taskset -c 1 /tmp/blud/load 19000 "$pid" 1 64 1 1 | sed 's/^rps=\([0-9]*\).*/\1/')
+          kill "$pid"
+          # Without a number the load with a rate would run as one without.
+          test "$rps" -gt 0
+          LOADS=${LOADS//RATE/$((rps * 6 / 10000 * 1000))}
           contenders=()
           for b in $BUILDS; do contenders+=("${b%%=*}=/tmp/blud/app_${b%%=*} %P 1"); done
           SERVER_CPUS=0 CLIENT_CPUS=1 bench/run.sh "$ROUNDS" 0.7 "$LOADS" "${contenders[@]}" \
             "blud=/tmp/blud/app %P 1" "blud-again=/tmp/blud/app %P 1" \
             "rival=/tmp/blud/rival %P" "noring=/tmp/blud/noring /tmp/blud/app %P 1"
+      - name: Patterns
+        # I/O patterns that std can do, in C (bench/probe.c).
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          SERVER_CPUS=0 CLIENT_CPUS=1 bench/run.sh 6 0.7 "1 16 1;1 64 1;1 256 1" "reread=/tmp/blud/probe reread %P" \
+            "mshot=/tmp/blud/probe mshot %P" "poll-sys=/tmp/blud/probe poll-sys %P" "epoll-et=/tmp/blud/probe epoll-et %P"
+      - name: Unix socket
+        # The C probe over loopback and over a Unix socket, for phase 16.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          SERVER_CPUS=0 CLIENT_CPUS=1 bench/run.sh 10 0.7 "1 16 1;1 64 1;1 256 1;1 64 16" "tcp=/tmp/blud/probe reread %P" \
+            "unix=/tmp/blud/probe reread %S" "tcp-again=/tmp/blud/probe reread %P"
+      - name: Profile
+        # Where `blud` spends its time under the load `1 64 1`, kernel and user. The binary that is measured has no
+        # symbols, so this is one built with them.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y "linux-tools-$(uname -r)"
+          blood build bench_app.main --release --symbols -o /tmp/blud/app_sym
+          taskset -c 0 /tmp/blud/app_sym 19000 1 & pid=$!
+          sleep 0.3
+          taskset -c 1 /tmp/blud/load 19000 "$pid" 1 64 1 4 & load=$!
+          sleep 0.5
+          sudo perf record -e cpu-clock -F 5000 -g -p "$pid" -o /tmp/blud/perf -- sleep 2
+          sudo perf report -i /tmp/blud/perf --stdio --no-children -g none | head -60
+          sudo perf report -i /tmp/blud/perf --stdio --children -g none | head -80
+          wait "$load"
+          kill "$pid"

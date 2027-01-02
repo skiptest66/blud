@@ -15,8 +15,8 @@
 // Prints one line: requests/s, server CPU ns per request (the CPU clock of SERVER_PID), server cores, p50/p99
 // batch latency, reply bytes, p99.9 and largest latency, the p99 of the lag (how late the client sent, from
 // when the request was due and a connection free), the CPU time the host took from all CPUs meanwhile, in
-// percent of one CPU, and the requests a second that were due. Server CPU per request stays meaningful even
-// when this client is the bottleneck.
+// percent of one CPU, the requests a second that were due, and the busy cores of this client itself. Server CPU
+// per request stays meaningful even when this client is the bottleneck.
 // Build: cc -O2 -pthread -o load load.c -lm   Run: ./load PORT SERVER_PID THREADS CONNS PIPELINE SECONDS [PATH]
 // A PORT with a `/` in it is the path of a Unix stream socket.
 #define _GNU_SOURCE
@@ -239,9 +239,9 @@ int main(int argc, char **argv) {
     struct worker *w = calloc(T, sizeof *w);
     for (int i = 0; i < T; i++) { w[i].id = i; w[i].conns = C / T + (i < C % T); pthread_create(&w[i].th, 0, rate > 0 ? run_rate : run, &w[i]); }
     usleep(300000);
-    unsigned long s0 = steal_ticks(), c0 = cpu_ns(pid); t0 = now(); phase = 1;
+    unsigned long s0 = steal_ticks(), c0 = cpu_ns(pid), own0 = cpu_ns(getpid()); t0 = now(); phase = 1;
     usleep(secs * 1e6);
-    unsigned long c1 = cpu_ns(pid); t1 = now(); unsigned long s1 = steal_ticks(); phase = 2;
+    unsigned long c1 = cpu_ns(pid), own1 = cpu_ns(getpid()); t1 = now(); unsigned long s1 = steal_ticks(); phase = 2;
     const char *tail = getenv("LOAD_TAIL");
     if (tail) usleep(atof(tail) * 1e6);
     phase = 3;
@@ -257,5 +257,5 @@ int main(int argc, char **argv) {
         unsigned short seed[3] = {1, 2, i};
         for (double d = w[i].start; d < t1; d += gap(seed)) due += d >= t0;
     }
-    printf("rps=%.0f cpu_ns_per_req=%.0f server_cores=%.2f p50_us=%ld p99_us=%ld reply_bytes=%ld p999_us=%ld max_us=%ld lag99_us=%ld steal_pct=%.1f due_rps=%.0f\n", reqs / el, cpu * 1e9 / reqs, cpu / el, bucket_us(p50), bucket_us(p99), reply_len, bucket_us(p999), bucket_us(max), bucket_us(l99), steal, due / el);
+    printf("rps=%.0f cpu_ns_per_req=%.0f server_cores=%.2f p50_us=%ld p99_us=%ld reply_bytes=%ld p999_us=%ld max_us=%ld lag99_us=%ld steal_pct=%.1f due_rps=%.0f client_cores=%.2f\n", reqs / el, cpu * 1e9 / reqs, cpu / el, bucket_us(p50), bucket_us(p99), reply_len, bucket_us(p999), bucket_us(max), bucket_us(l99), steal, due / el, (own1 - own0) / 1e9 / el);
 }

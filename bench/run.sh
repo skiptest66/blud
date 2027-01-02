@@ -17,10 +17,12 @@
 # CPU belongs to both.
 #   bench/run.sh 14 0.7 "3 64 1;3 64 16" "floor=/tmp/blud/probe poll %P" "blud=/tmp/blud/bench %P 1"
 # Prints machine, then median [min-max] of CPU ns per request and requests/s, median p99, median busy server
-# cores (below the number of server CPUs, the client was the bottleneck) and the reply size, then median p50, the
-# range of p99, median p99.9 and median steal (percent of one CPU). Below, for each contender and load with a
-# rate: in how many rounds the replies differed from the requests due by over 2%, more being a backlog answered
-# late, or the p99 of the client's lag was over 200 us. Such a round says nothing about latency.
+# cores (below the number of server CPUs, the client was the bottleneck), median `client` and the reply size, then
+# median p50, the range of p99, median p99.9 and median steal (percent of one CPU). `client` is the busy cores of the
+# load generator: near 1 a thread, it and not the server sets requests/s. With a rate it spins and is always there.
+# Below, for each contender and load with a rate: in how many rounds the replies differed from the requests due by
+# over 2%, more being a backlog answered late, or the p99 of the client's lag was over 200 us. Such a round says
+# nothing about latency.
 set -u
 ROUNDS=$1 SECS=$2; IFS=';' read -ra LOADS <<< "$3"; shift 3
 SERVER_CPUS=${SERVER_CPUS:-0} CLIENT_CPUS=${CLIENT_CPUS:-1-3} PORT=${PORT:-$((20000 + RANDOM % 8000))}
@@ -75,11 +77,11 @@ def span(v, k): x = [r[k] for r in v]; return f"{st.median(x):.0f} [{min(x):.0f}
 def mid(v, k): return st.median(r[k] for r in v)
 def first(kv): return kv[0][0]
 wide = max([10] + [len(load) for load, _ in runs])
-print(f"{'load':<{wide}} {'name':<12} {'n':>2}  {'cpu ns/request':<24} {'requests/s':<32} {'p99 us':<7} {'cores':<5} {'reply bytes':<11} {'p50 us':<7} {'p99 min-max':<15} {'p99.9 us':<8} steal %")
+print(f"{'load':<{wide}} {'name':<12} {'n':>2}  {'cpu ns/request':<24} {'requests/s':<32} {'p99 us':<7} {'cores':<5} {'client':<6} {'reply bytes':<11} {'p50 us':<7} {'p99 min-max':<15} {'p99.9 us':<8} steal %")
 for (load, name), v in sorted(runs.items(), key=first):
     size = "/".join(sorted({f"{r['reply_bytes']:.0f}" for r in v}))
     p99 = [r["p99_us"] for r in v]
-    print(f"{load:<{wide}} {name:<12} {len(v):>2}  {'-' if name.endswith('+') else span(v, 'cpu_ns_per_req'):<24} {span(v, 'rps'):<32} {mid(v, 'p99_us'):<7.0f} {mid(v, 'server_cores'):<5.2f} {size:<11} {mid(v, 'p50_us'):<7.0f} {f'{min(p99):.0f}-{max(p99):.0f}':<15} {mid(v, 'p999_us'):<8.0f} {mid(v, 'steal_pct'):.1f}")
+    print(f"{load:<{wide}} {name:<12} {len(v):>2}  {'-' if name.endswith('+') else span(v, 'cpu_ns_per_req'):<24} {span(v, 'rps'):<32} {mid(v, 'p99_us'):<7.0f} {mid(v, 'server_cores'):<5.2f} {mid(v, 'client_cores'):<6.2f} {size:<11} {mid(v, 'p50_us'):<7.0f} {f'{min(p99):.0f}-{max(p99):.0f}':<15} {mid(v, 'p999_us'):<8.0f} {mid(v, 'steal_pct'):.1f}")
 for (load, name), v in sorted(rated.items(), key=first):
     missed, late = sum(abs(r["rps"] - r["due_rps"]) > 0.02 * r["due_rps"] for r in v), sum(r["lag99_us"] > 200 for r in v)
     print(f"{load:<{wide}} {name:<12} rate missed by over 2% in {missed} of {len(v)} rounds, lag p99 over 200 us in {late}")
