@@ -1,6 +1,6 @@
 # Blud architecture
 
-Written against Blood v0.0.30 and checked with it. Phases 1 to 12 and 18 are in the code and measured
+Written against Blood v0.0.30 and checked with it. Phases 1 to 12, 16 and 18 are in the code and measured
 (bench/RESULTS.md).
 What is still open is marked **UNVERIFIED** and listed at the end.
 Paths without a prefix are in the Blood repository.
@@ -74,6 +74,20 @@ In the first three columns the client was full (0.98 to 1.00 cores), so the last
 | The ring around the `SEND`s | 6% | 6% |
 | Blud, `std` and libc | 5% | 3% |
 
+**Over a Unix socket** the kernel's TCP is gone. GitHub's runners again, `53c1615`, one worker, 10 rounds of 0.7 s, medians
+(phase 16). CPU ns per request; the C floor is `reread` of `bench/probe.c`:
+
+| | 16 conns | 64 conns | 256 conns | 64 conns at 60% of the capacity | 64 conns, 16 pipelined |
+|---|---|---|---|---|---|
+| Xeon 6975P-C, Blud over TCP | 4059 | 3981 | 4178 | 4890 | 313 |
+| Over the socket: Blud / `pkg/http` / C floor | 1803 / 2306 / 1574 | 1665 / 2046 / 1474 | 1595 / 1902 / 1436 | 3157 / 4061 / 2644 | 162 / 279 / 140 |
+| Neoverse-N2, Blud over TCP | 5302 | 5215 | 5522 | 6429 | 449 |
+| Over the socket: Blud / `pkg/http` / C floor | 2683 / 3000 / 2232 | 2208 / 2626 / 1908 | 2607 / 2996 / 2236 | 3609 / 4808 / 3216 | 242 / 383 / 182 |
+
+On the Xeon one of the two client threads ran on the second thread of the server's core, on the Neoverse-N2 none did.
+There `perf` (4115 samples, 64 connections) finds 87% in the kernel: `recv` 45%, `io_uring_enter` with the `SEND`s 45%,
+answering the requests 5%, the rest of Blud and `std` 5%. On the Xeon it recorded nothing.
+
 **Other patterns, screened on that machine** (8 rounds of 0.5 s, so a direction only, CPU ns per request):
 
 | Pattern | 64 conns | 256 conns |
@@ -92,8 +106,11 @@ What this means:
 - **For small fixed replies over TCP the work is done.** What remains is the kernel's TCP path. Phase 6 tried ten changes
   to our pattern in C (registered descriptors, `SEND` without a completion, `recv` through the ring, multishot accept and
   others; the promising ones in 14 rounds, bench/RESULTS.md). None was 10% cheaper at two loads.
-- **The way around it is no TCP.** Over a Unix socket the C server takes 57 to 63% less CPU on the x86-64 runner and 46
-  to 54% less on arm64. That helps where a proxy on the same machine is the client: phase 16, not built yet.
+- **The way around it is no TCP.** Over a Unix socket Blud takes 35 to 62% less CPU, and nginx in front serves 16 to 20%
+  more requests. That helps where a proxy on the same machine is the client (section 2).
+- **Over the socket the work is done too.** What lies between Blud and the C floor is parsing, routing and bookkeeping in
+  many small pieces (PLAN.md, "Not planned"), and no other pattern is 5% below `reread` at 16 and at 64 connections on
+  both machines.
 - **The gains were in other replies.** Phase 3 took those in replies that take work to make: about 30% below `pkg/http`
   for JSON at depth 16 and 14 to 21% for 100 KB bodies. Phase 5 took the one in handlers that wait (section 7). What is
   left is in large bodies that exist already (files, section 8) and in the hand-over to helpers.
@@ -123,7 +140,7 @@ is no atomic on the request path.
 |---|---|
 | `fork` on `std.tasks.PoolTasks` (what `pkg/grpc` and sharded `pkg/http` do) | Inside a live task scope every ring wait is sliced, with two more clock reads, and an empty `recv` costs an extra `fcntl` (read from the source). Dedicated threads take the short path in both functions. For `pkg/http` itself the choice made no difference that six rounds could show. |
 | One acceptor handing sockets to workers | A cross-thread hand-over per connection and a shared queue, for a balance that the kernel nearly gives already (next table). |
-| One listener that all workers accept from | No more even than the hash. With 16 connections on 4 rings the busiest had 1.75 times its share while idle and 1.50 when each accept was followed by 50 us of work (C, 60 sets each), against 1.50 below. |
+| One listener that all workers accept from, on a port | No more even than the hash. With 16 connections on 4 rings the busiest had 1.75 times its share while idle and 1.50 when each accept was followed by 50 us of work (C, 60 sets each), against 1.50 below. |
 | One reactor plus a worker pool for every request | Two thread hops per request, about 3 us of CPU under load and far more on an idle server, when a whole request for `/` costs 3.6. Only requests that wait take that way (section 7). |
 
 **How even `SO_REUSEPORT` is.** The connections of the busiest worker over its fair share, 60 sets of connections
@@ -135,8 +152,30 @@ each, counted through the `/worker` route of `bench/app` (median, and what 9 of 
 | 4 | 1.50, 2.00 | 1.25, 1.44 | 1.14, 1.20 |
 
 That is what a random hash gives. It is poor only for a few connections on many workers, such as a proxy with a small
-pool in front: then the answer is fewer workers or more connections in that pool. Phase 14 passes a new connection
-on to the worker that has the fewest.
+pool in front: then the answer is fewer workers or more connections in that pool. Passing a new connection on to the
+worker that has the fewest was planned as phase 14 and dropped (PLAN.md, "Not planned").
+
+**A Unix socket has one listener for all workers,** because `SO_REUSEPORT` is for ports. It is a
+`std.sync.Shared<std.os.Fd>` that each worker holds, and a port's listener is the same type with one holder, so there
+is one path through the code and nothing of it on the path of a request. With several workers each keeps one accept in
+flight and not 32: with 32 one worker took all of 16 connections. On the ring, connections that come 1 ms apart then
+spread evenly. In a burst the busiest worker has, as in the table above (30 sets, prototype), 1.4 and 1.8 times its
+share for 16 connections on 2 workers, 2.0 and 3.0 for 16 on 4, and 1.4 and 2.0 for 64 on 4. On `epoll` a new
+connection wakes all workers, and the busiest has 1.25 to 2.75 times its share at the median. Behind a proxy one
+worker goes far: with small replies nginx on a full core used 0.38 to 0.48 cores of Blud on the Xeon and 0.23 to 0.24
+on the Neoverse-N2.
+
+The file of the socket (`listen.blood`): it is bound beside its path with the final mode and renamed, which `std` does. At
+the first signal `serve` removes it, lets go of its own reference and only then tells the workers to drain, so nobody
+new can come, who waits is still answered, and a new server can start while the old one drains.
+
+| Alternative | Why it loses |
+|---|---|
+| A port and a socket at once | A second kind of listener in each worker, with accepts and an end of its own. Nobody asked, and `curl --unix-socket` does a health check. |
+| One socket per worker, for the proxy to choose from | Even, with 32 accepts each, but the proxy's configuration then depends on the number of workers. An application can have it with one process for each. |
+| A file left by a killed server recognised by a `flock` beside it, not by a refused connect | One more file, and a server without the lock is not noticed. |
+| The mode of the `umask`, not 0666 | The proxy runs as another user and needs the right to write. 127.0.0.1 is open to all local users too. |
+| Sockets from systemd, names without a file (`@name`) | `std` can neither take over a descriptor without `Ffi` nor bind such a name. |
 
 **What a second core costs.** With 16 pipelined requests, where the CPU is ours, two workers need about 14% more CPU per
 request than one (270 and 278 against 241 ns, `fa488bb`). Nothing is shared between them, so the cause is not known.
@@ -212,7 +251,7 @@ depth 16.
 |---|---|
 | A read behind each `SEND`, at once (`reread`) or at the end of the turn (`order`) | `reread` is the table above. `order` has the same p99 as `events` and saves no CPU: it still reads where nothing is. |
 | Multishot receive with provided buffers | Measured slower at 3 of 4 loads on the VM, on the runners within 5%. `std` offers only `copy_buf_into`, a second copy. 128 buffers per ring fail with `ENOBUFS` under bursts. Backpressure needs cancel and re-arm. |
-| `std.sys.Poll` (`epoll`) with `send` | One more syscall per reply, slower in the table at every load. On the runners 1 to 8% dearer at depth 1 and 1 and 15% at depth 16, but 1 to 4% cheaper at 60% of the capacity. It is the fallback where io_uring is blocked, see below. |
+| `std.sys.Poll` (`epoll`) with `send` | One more syscall per reply, slower in the table at every load. On the runners 1 to 8% dearer at depth 1 and 1 and 15% at depth 16, but 1 to 4% cheaper at 60% of the capacity, 6 and 9% over a Unix socket. It is the fallback where io_uring is blocked, see below. |
 | Our own ring binding | It could drop the completion of each `SEND`, poll only idle sockets and use fixed files. It needs `std.Unsafe`, which Blood refuses in fetched packages, so applications could not depend on Blud normally. Phase 6 measured in C what it would bring: at most 5 to 9% at 16 connections and nothing elsewhere. |
 | `SQPOLL` | Burns a core per ring. |
 
@@ -583,7 +622,7 @@ with its reply. A decoded parameter is a `str` of its own, which allocates above
 | 13 | More workers than cores is good enough for handlers that block | Does not hold, see section 7 |
 | 14 | `Job`, with its `Shared` port and two `Bytes`, can cross threads, and `UringWake` wakes `submit_and_wait` | Holds |
 | 15 | `SO_REUSEPORT` balances well enough | Holds, see section 2 |
-| 16 | An application in another repository can depend on Blud and on `bsqlite` | Holds: by Git revision or tag, and with `source: .Blood`. Tried with a local Git repository |
+| 16 | An application in another repository can depend on Blud and on `bsqlite` | Holds: by Git revision or tag, and with `source: .Blood`. Broken since phase 10 and mended by the release step of PLAN.md, which adds a check: every service in `blud.Io` needs its capability in Blud's own `package.blood` and in the application's `Dep`, and inside the workspace nothing checks the first |
 | 17 | Helper threads cost the direct path nothing | Holds within the noise, see section 7 |
 | 18 | A signal reaches the workers, and a cancelled accept still takes the connections that wait | Holds: the process ends within 20 ms under load, and no request is lost |
 | 19 | `pg` works inside a helper | Holds, without a password and without TLS. `main` has to provide the layers, see section 7 |
@@ -599,11 +638,12 @@ with its reply. A decoded parameter is a `str` of its own, which allocates above
 | 29 | Other kernels have the limit of 20 polls per wait too | Holds on 7.0 on both runners (`bench/waits.c`) |
 | 30 | `addr6` works on a kernel with IPv6 | Holds on CI's runner: `::` answers on 127.0.0.1 and ::1 |
 | 31 | A `recv` shorter than asked for has emptied the socket | Holds on TCP but for an urgent byte, which no HTTP client sends. On a Unix socket in 3000 of 3000 random cases, but for an urgent byte and a message with descriptors |
+| 32 | Over a Unix socket Blud saves about what the C server does, 46 to 63% of the CPU | Holds with one request per connection and a full server, 49 to 62%. At 60% of the capacity 35 and 44% |
+| 33 | The advantage of `epoll` on a quiet server is its plain `send` | Does not hold: a `send` in place of the ring's `SEND` after small turns changed nothing beyond the noise (PLAN.md, "Not planned") |
 
 Still **UNVERIFIED**:
 
 | Assumption | How to check | If it is wrong |
 |---|---|---|
-| Over a Unix socket Blud saves about what the C server does, 46 to 63% of the CPU | The run of phase 16 | PLAN.md, phase 16, stop rule |
 | `pg` with a password (SCRAM) and with TLS, which need `crypto.awslc` and `tls.awslc` | When someone needs it | One connection thread behind a channel |
 | Docker's default profile blocks io_uring and allows what the fallback calls (`epoll`, `eventfd2`, `signalfd4`, `sendfile`), and a profile with the three calls gives the ring | `docker run` with `bench/app`, on a machine with a Docker daemon | The blocked call is in the message of `serve` or in `strace`; the README names it |

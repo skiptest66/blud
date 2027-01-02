@@ -4,7 +4,7 @@ Toolchain pin: Blood **v0.0.30** (source read at tag `v0.0.30`, commit `c28f090`
 the install. It was installed from the official installer on a cloud machine (Ubuntu 24.04, Clang 18.1.3), where a new
 `blood new` project checks, tests and runs. A new machine needs the steps in README.md.
 
-Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no findings and the release binaries build.
+**v0.3.0 is done, and the plan is at its end.** `bench/check.sh` passes: check, lint, tests and acceptance.
 
 ## State
 
@@ -17,7 +17,7 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 4 Several workers | done, measured and reviewed |
 | 5 Handlers that wait | done, measured and reviewed. The review fixes below are not in the measurements |
 | 5b What applications still lack | done, measured and reviewed |
-| 5c First tagged release, with tests | done and CI is green, except for the tag: see "Next" |
+| 5c First tagged release, with tests | done, except for the tag: see "Next" |
 | 6 The last percent | done: both parts stopped by their rules |
 | 7 Files without a copy | done, measured and reviewed, findings fixed |
 | 8 Running where io_uring is blocked | done, measured and reviewed: one finding in the docs, none in the code |
@@ -27,7 +27,8 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 | 12 A second machine, and arm64 | done, one run read |
 | 13 Quiet servers and short connections | measured on the runners: both changes missed their rules and are out |
 | 16 A Unix socket | done, measured on the runners and reviewed, findings fixed |
-| 14, 15 | outlined in PLAN.md |
+| 14, 17 | dropped, see "Not planned" in PLAN.md |
+| 15 Streams | only when an application asks |
 | 18 The busy loop | done, measured on the runners and reviewed |
 
 ## Done
@@ -46,13 +47,19 @@ Phases 1 to 5b, 7 and 8 are written: `blood check` passes, `blood lint` has no f
 
 ## Next
 
-1. The user creates the tags: `v0.1.0` on commit `0e0406fb00fe`, and `v0.2.0` on commit `b9a4b79fca1a`. This session may push branches but not tags (403). Then check `blood pkg add` with each tag from an empty directory and
-   name the tag in README.md. With the commits it was checked: v0.1.0's `examples/hello`, fetched from GitHub, became a
-   v0.2.0 application with the two lines of CHANGELOG.md and answered on the ring and under `bench/noring`.
-2. The runners' run of phase 16: push a change of `.github/workflows/bench.yml` to the benchmark branch, and read it
-   by the stop rule in PLAN.md.
+**Nothing is open but the user's part.** PLAN.md is at its end, and the user asked to stop there. Do not start a new phase
+unasked: what was weighed and left out is in PLAN.md, "Not planned".
 
-Phase 9 is in `main` only, not in v0.2.0 (CHANGELOG.md, "Unreleased").
+The user creates the tags, which this session may not (403):
+
+```sh
+git tag v0.1.0 0e0406fb00fea6a43704583b5cc2367fdb6fea5510defb408886ea2b09fa9d82
+git tag v0.2.0 b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca
+git tag v0.3.0 COMMIT
+git push origin v0.1.0 v0.2.0 v0.3.0
+```
+
+Then `github:skiptest66/blud@v0.3.0` should work in the `blood pkg add` line of README.md, which names the commit until then.
 
 ## Phase 18: the busy loop
 

@@ -3,5 +3,5 @@ Package {
     name: "hello"
     version: "0.1.0"
     entry: "hello.main"
-    deps: [Dep { name: "blud", caps: [.Clock, .Fs, .Net, .Process, .Scheduler] }]
+    deps: [Dep { name: "blud", caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio] }]
 }

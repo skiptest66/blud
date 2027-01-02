@@ -25,6 +25,18 @@ for command in "blood check" "blood lint" "blood test" "blood test --fuzz 100" \
     $command
 done
 
+step "an application in another repository"
+# The examples are members of the workspace, which hides a cap that Blud's own manifest does not allow.
+rm -rf "$out/outside" && mkdir -p "$out/outside/blud" "$out/outside/app"
+git ls-files -z package.blood src | xargs -0 cp --parents -t "$out/outside/blud"
+# `blood pkg add` cannot fetch SHA-256 objects, which this repository has, from a `file://` address.
+(cd "$out/outside/blud" && git init -q --object-format=sha1 && git add . \
+    && git -c user.name=check -c user.email=check@localhost commit -qm check)
+cp examples/hello/main.blood "$out/outside/app/"
+printf '/// From outside.\nPackage { name: "hello", version: "0.1.0", entry: "hello.main" }\n' > "$out/outside/app/package.blood"
+caps=$(sed -n 's/^blood pkg add .*--caps //p' README.md)
+(cd "$out/outside/app" && blood pkg add "file://$out/outside/blud" --rev "$(git -C "$out/outside/blud" rev-parse HEAD)" \
+    --caps "$caps" && blood build hello.main -o "$out/outside/hello")
 step "cc bench/noring.c bench/load.c"
 cc -O2 -Wall -o "$out/noring" bench/noring.c
 cc -O2 -Wall -pthread -o "$out/load" bench/load.c -lm

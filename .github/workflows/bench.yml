@@ -78,9 +78,8 @@ jobs:
         # A round of one contender and one load takes about 1.3 s.
         if: ${{ !cancelled() }}
         run: |
-          # With 4 CPUs the client gets two of its own, which on GitHub's runners share no core with the server's, so
-          # that it is not the limit.
-          if [ "$(nproc)" -ge 4 ]; then clients=2-3 T=2; else clients=1 T=1; fi
+          # With 4 CPUs the client gets two that share no core with the server's, so that it is not the limit.
+          if [ "$(nproc)" -ge 4 ]; then clients=$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, 'NR==1{c=$2} $2!=c{print $1}' | head -2 | paste -sd,) T=2; else clients=1 T=1; fi
           lscpu -e
           taskset -c 0 /tmp/blud/app 19000 1 & pid=$!
           sleep 0.3

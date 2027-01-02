@@ -3,11 +3,11 @@
 An HTTP/1.1 server framework for [Blood](https://github.com/anomalyco/blood). One goal: fewer CPU nanoseconds per
 request than Blood's own `pkg/http`.
 
-**State: before 1.0, phases 1 to 13, 16 and 18 of [PLAN.md](PLAN.md).** Routes with path parameters, handlers that can do I/O,
+**State: v0.3.0, before 1.0. [PLAN.md](PLAN.md) is at its end.** Routes with path parameters, handlers that can do I/O,
 reply headers, an idle timeout, JSON in and out, large replies, several workers, helper threads for handlers that wait,
 decoded parameters and cookies, chunked request bodies, `Expect: 100-continue`, a graceful stop, files from a directory
 with ranges, limits on what clients can hold, counts of refusals and a fallback to `epoll` where io_uring is blocked
-run. [CHANGELOG.md](CHANGELOG.md) lists what came after v0.2.0. Measured
+run. [CHANGELOG.md](CHANGELOG.md) lists what each version brought. Measured
 against `pkg/http` in [bench/RESULTS.md](bench/RESULTS.md).
 
 **How much less depends on the machine.** CPU per request for `/`, against `pkg/http` on its ring, one worker:
@@ -392,11 +392,11 @@ Tried without a password and without TLS.
 ## Using Blud from another project
 
 ```sh
-blood pkg add github:skiptest66/blud@b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca --caps Clock,Fs,Net,Process,Scheduler
+blood pkg add github:skiptest66/blud@b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca --caps Clock,Fs,Net,Process,Scheduler,Stdio
 ```
 
-Blud needs `.Process` to take over the two signals and `.Fs` for files. A package that lists its own `caps` adds both
-there.
+Blud needs `.Process` to take over the two signals, `.Fs` for files and `.Stdio` for a warning about `ulimit -n`. A package
+that lists its own `caps` adds them there.
 
 The commit is the one of v0.2.0: once the tag exists on GitHub, `@v0.2.0` works in its place. v0.1.0 is commit
 `0e0406fb00fea6a43704583b5cc2367fdb6fea5510defb408886ea2b09fa9d82`, and [CHANGELOG.md](CHANGELOG.md) has the two lines

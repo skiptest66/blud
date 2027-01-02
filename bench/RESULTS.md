@@ -6,7 +6,8 @@ phases 12, 13, 16 and 18 on one shared 4-CPU virtual machine: it compares server
 ### Phase 16: a Unix socket
 
 GitHub's runners, commit `53c1615`, run 53230160487: an Intel Xeon 6975P-C and a Neoverse-N2, 4 CPUs each, server on CPU 0, client
-with two threads on CPUs 2 and 3, 10 rounds of 0.7 s. `prev` is `5465092`, `unix` is `blud` over the socket, `rival-unix`
+with two threads on CPUs 2 and 3, 10 rounds of 0.7 s. On the Xeon CPU 2 is the second thread of CPU 0's core, so one client
+thread shared the server's core there. On the Neoverse the four are cores, and both machines agree. `prev` is `5465092`, `unix` is `blud` over the socket, `rival-unix`
 `pkg/http` over one, `floor-unix` the C probe, `noring-unix` `unix` on `epoll`. The fourth number is 60% of what the machine
 serves over TCP.
 
