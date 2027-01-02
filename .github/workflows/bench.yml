@@ -22,6 +22,7 @@ env:
     base=b9a4b79fca1af03c23554272390b2f803d050a7de70941c725704377144680ca
     p10=fb9c9086513bcc6f6a244d32d8d1196dd10db2a2dbc27256c114ecd4c0fcbdda
     prev=607dc7a1ae46074f22a48e1e1a845dc8901c20fb534e3edfa2154541851eb622
+    order=fd252f6ef6660c50fb6b17b1dfb3aae886c3499e8cb690a049a1328eb4cf9344
   # ROUNDS * loads * (builds + 4) * 1.3 s should stay under 10 minutes.
   ROUNDS: 10
   # RATE becomes 60% of what this machine serves.
